@@ -108,14 +108,14 @@ def valid(
 ):
     if not isinstance(cmd, str):
         return False
-    if direct and recording and cmd in ("capturepanel", "stopcapture"):
+    if direct and recording and cmd in ("capturepanel", "stopcapture", "quickrecord"):
         return True
     if direct and cmd.startswith("wheel "):
         match = re.fullmatch(r"wheel ([0-9]{1,4}) ([0-9]{1,3}) (-?[0-9]{1,2}) (-?[0-9]{1,2})", cmd)
         return bool(match and int(match[1]) < 1024 and int(match[2]) < 768)
     if direct and cmd in {
         "tab", "backtab", "arrowleft", "arrowright", "arrowup", "arrowdown",
-        "space", "find", "save", "new", "undo", "spotlight"
+        "space", "find", "save", "new", "undo", "spotlight", "helpmenu", "location", "goto", "saveas"
     }:
         return True
     if web and cmd.startswith("text "):

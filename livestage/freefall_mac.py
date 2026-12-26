@@ -30,6 +30,12 @@ KEYS = {
     "cmd+space": "spotlight",
     "cmd+shift+a": "apps",
     "cmd+shift+u": "utilities",
+    "cmd+shift+/": "helpmenu",
+    "cmd+shift+?": "helpmenu",
+    "cmd+control+n": "quickrecord",
+    "cmd+l": "location",
+    "cmd+shift+g": "goto",
+    "cmd+shift+s": "saveas",
     "cmd+shift+5": "capturepanel",
     "cmd+control+esc": "stopcapture",
     "delete": "delete",
@@ -89,9 +95,9 @@ def consent(cmd, verdict, field, recording=False, query=None):
     if cmd.verb != "press":
         return False
     wire = command(cmd)
-    if wire in {"spotlight", "apps", "utilities"}:
+    if wire in {"spotlight", "apps", "utilities", "helpmenu"}:
         return True
-    if recording and wire in {"capturepanel", "stopcapture"}:
+    if recording and wire in {"capturepanel", "stopcapture", "quickrecord"}:
         return True
     if not field or field["role"] == "AXSecureTextField":
         return False

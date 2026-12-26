@@ -102,6 +102,19 @@ while let line = readLine() {
   case "open": key(31, .maskCommand)
   case "spotlight": key(49, .maskCommand); usleep(400000)
   case "settings": key(43, .maskCommand)
+  case "helpmenu": key(44,[.maskCommand,.maskShift])
+  case "quickrecord":
+    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.QuickTimePlayerX"
+    else { print("unavailable"); fflush(stdout); continue }
+    key(45,[.maskCommand,.maskControl])
+  case "location":
+    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.Safari"
+    else { print("unavailable"); fflush(stdout); continue }
+    key(37,.maskCommand)
+  case "goto":
+    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder"
+    else { print("unavailable"); fflush(stdout); continue }
+    key(5,[.maskCommand,.maskShift])
   case "capturepanel": key(23,[.maskCommand,.maskShift])
   case "stopcapture": key(53,[.maskCommand,.maskControl])
   case "tab": key(48)
@@ -111,7 +124,7 @@ while let line = readLine() {
   case "arrowright": key(124)
   case "arrowdown": key(125)
   case "arrowup": key(126)
-  case "find", "save", "new", "undo":
+  case "find", "save", "saveas", "new", "undo":
     guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
           ["com.apple.Automator", "com.apple.ScriptEditor2", "com.apple.finder", "com.apple.Safari", "com.apple.Notes", "com.apple.TextEdit",
            "com.apple.Preview", "com.apple.iWork.Pages", "com.apple.iWork.Numbers",
@@ -119,7 +132,7 @@ while let line = readLine() {
       print("unavailable"); fflush(stdout); continue
     }
     let codes: [String: UInt16] = ["find":3, "save":1, "new":45, "undo":6]
-    key(codes[line]!, .maskCommand)
+    if line == "saveas" { key(1,[.maskCommand,.maskShift]) } else { key(codes[line]!, .maskCommand) }
   case "return": key(36)
   case "esc": key(53)
   case "select": key(0, .maskCommand)
