@@ -197,6 +197,8 @@ def main():
             # A LiveAgent delegation can acquire the same desktop lock as a foreground task.
             from livestage.interruption import events, inventory
 
+            missing = []
+            consecutive = 0
             for suite, src, items in (
                 ("cekura", "realtime-action", inventory()),
                 ("fdb", "fdb", events()),
@@ -214,9 +216,16 @@ def main():
                     + live
                 )
                 for key in items:
-                    if not run(out, suite, base + ["--case", key], retry=True):
-                        return False
-            return True
+                    cmd = base + ["--case", key]
+                    if run(out, suite, cmd, retry=True):
+                        consecutive = 0
+                    else:
+                        missing.append((suite, cmd))
+                        consecutive += 1
+                        if consecutive >= 3:
+                            return False
+            # An incomplete live connection has no committed trial. Retry only gaps.
+            return all([run(out, suite, cmd, retry=True) for suite, cmd in missing])
         elif a.lane == "web":
             base = (
                 ctl

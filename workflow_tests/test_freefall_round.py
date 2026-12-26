@@ -173,3 +173,20 @@ if not (folder / 'broken').exists():
                 runner["run"](root, "user_interruption", [sys.executable, "-c", script], retry=True)
             )
             self.assertEqual((cached.parent / "2.json").read_bytes(), b"valid")
+
+
+class ActionResumeTests(unittest.TestCase):
+    def test_isolated_interruption_does_not_repeat_scored_clips(self):
+        calls = []
+
+        def run(out, name, cmd, **kwargs):
+            calls.append(cmd[-1])
+            return calls != ["a"]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            sys, "argv", ["round", "actions", tmp, tmp, "--worker", sys.executable]
+        ), patch("livestage.interruption.inventory", return_value=["a","b"]), patch(
+            "livestage.interruption.events", return_value=["c"]
+        ), patch.dict(runner["main"].__globals__, run=run):
+            self.assertTrue(runner["main"]())
+        self.assertEqual(calls, ["a","b","c","a"])
