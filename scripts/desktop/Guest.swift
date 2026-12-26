@@ -29,12 +29,19 @@ func key(_ code: UInt16, _ flags: CGEventFlags = [], _ value: String = "") {
 func picture() throws -> String {
   let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".jpg")
   defer { try? FileManager.default.removeItem(at: temp) }
-  let shot = Process()
-  shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-  shot.arguments = ["-x", "-m", "-t", "jpg", temp.path]
-  try shot.run()
-  shot.waitUntilExit()
-  guard shot.terminationStatus == 0 else { exit(3) }
+  // A virtual display can briefly disappear while the guest changes spaces.
+  // Never substitute an old frame or repeat the input that caused the transition.
+  for attempt in 0...2 {
+    let shot = Process()
+    shot.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+    shot.arguments = ["-x", "-m", "-t", "jpg", temp.path]
+    try shot.run()
+    shot.waitUntilExit()
+    if shot.terminationStatus == 0 { break }
+    if attempt == 2 { exit(3) }
+    try? FileManager.default.removeItem(at: temp)
+    usleep(150000)
+  }
   let resize = Process()
   resize.executableURL = URL(fileURLWithPath: "/usr/bin/sips")
   resize.arguments = ["-Z", "1024", "-s", "formatOptions", "70", temp.path]
