@@ -108,7 +108,7 @@ def valid(
 ):
     if not isinstance(cmd, str):
         return False
-    if direct and cmd.startswith(("cmdclick ", "shiftclick ")):
+    if direct and cmd.startswith(("cmdclick ", "shiftclick ", "triple ")):
         return valid("click " + cmd.split(" ", 1)[1])
     if direct and cmd in {"info", "switchapp", "copy", "paste", "cut", "parent", "child", "folder"}:
         return True
@@ -119,6 +119,7 @@ def valid(
         return bool(match and int(match[1]) < 1024 and int(match[2]) < 768)
     if direct and cmd in {
         "tab", "backtab", "arrowleft", "arrowright", "arrowup", "arrowdown",
+        "navigator", "inspector", "quickopen",
         "linestart", "lineend", "numberlist", "computer", "home", "end", "f10",
         "menubar", "view1", "view2", "view3", "view4",
         "space", "find", "save", "new", "undo", "spotlight", "helpmenu", "location", "goto", "saveas"

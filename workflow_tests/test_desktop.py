@@ -936,3 +936,26 @@ class FixtureRecovery(unittest.TestCase):
                 finder(guest, "task", initial=True)
             finder(guest, "task", initial=False)
         guest.call.assert_called_once()
+
+
+class DirectEditorInput(unittest.TestCase):
+    def test_editor_navigation_and_paragraph_selection(self):
+        from types import SimpleNamespace
+        from livestage.freefall_mac import command
+
+        valid = script["valid"]
+        for keys in [
+            ["cmd", "0"],
+            ["cmd", "option", "0"],
+            ["cmd", "shift", "o"],
+            ["cmd", "left"],
+            ["home"],
+        ]:
+            op = command(SimpleNamespace(verb="press", args={"keys": keys}))
+            self.assertTrue(valid(op, direct=True))
+            self.assertFalse(valid(op))
+        click = SimpleNamespace(verb="click", args=dict(x=123, y=321, count=3, button="left"))
+        self.assertEqual(command(click), "triple 123 321")
+        self.assertTrue(valid(command(click), direct=True))
+        self.assertFalse(valid(command(click)))
+        self.assertFalse(valid("triple 1024 321", direct=True))

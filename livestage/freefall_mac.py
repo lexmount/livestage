@@ -14,6 +14,9 @@ KEYS = {
     "left": "arrowleft",
     "right": "arrowright",
     "control+f2": "menubar",
+    "cmd+0": "navigator",
+    "cmd+option+0": "inspector",
+    "cmd+shift+o": "quickopen",
     "cmd+1": "view1",
     "cmd+2": "view2",
     "cmd+3": "view3",
@@ -88,9 +91,12 @@ def command(cmd, held=()):
     elif cmd.verb in ("double", "move"):
         verb = cmd.verb
     elif cmd.verb == "click":
-        verb = {("left", 1): "click", ("left", 2): "double", ("right", 1): "right"}.get(
-            (a["button"], a["count"])
-        )
+        verb = {
+            ("left", 1): "click",
+            ("left", 2): "double",
+            ("left", 3): "triple",
+            ("right", 1): "right",
+        }.get((a["button"], a["count"]))
         if not verb:
             return None
     else:

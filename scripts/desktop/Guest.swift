@@ -122,9 +122,14 @@ while let line = readLine() {
     key(26,[.maskCommand,.maskShift])
   case "switchapp": key(48, .maskCommand)
   case "menubar": key(120, .maskControl)
+  case "navigator", "inspector", "quickopen":
+    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.dt.Xcode"
+    else { print("unavailable"); fflush(stdout); continue }
+    if line == "quickopen" { key(31, [.maskCommand,.maskShift]) }
+    else { key(29, line == "navigator" ? .maskCommand : [.maskCommand,.maskAlternate]) }
   case "view1", "view2", "view3", "view4":
     guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-          ["com.apple.calculator", "com.apple.finder"].contains(app)
+          ["com.apple.calculator", "com.apple.finder", "com.apple.dt.Xcode"].contains(app)
     else { print("unavailable"); fflush(stdout); continue }
     let codes: [String: UInt16] = ["view1":18, "view2":19, "view3":20, "view4":21]
     key(codes[line]!, .maskCommand)
@@ -247,7 +252,7 @@ while let line = readLine() {
       line.dropFirst(5).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || " .:-".contains($0)) })
     {
       for ch in line.dropFirst(5) { key(0, [], String(ch)) }
-    } else if args.count == 3, ["click","cmdclick","shiftclick","double","up","down","right","move"].contains(args[0]), let x = Int(args[1]), let y = Int(args[2]),
+    } else if args.count == 3, ["click","triple","cmdclick","shiftclick","double","up","down","right","move"].contains(args[0]), let x = Int(args[1]), let y = Int(args[2]),
       (0..<1024).contains(x), (0..<768).contains(y)
     {
       let pt = CGPoint(x:x,y:y)
@@ -265,7 +270,7 @@ while let line = readLine() {
         CGEvent(mouseEventSource:nil,mouseType:.mouseMoved,mouseCursorPosition:pt,mouseButton:.left)?.post(tap:.cghidEventTap)
         usleep(50000)
         CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:args[0]=="up" ? 300 : -300,wheel2:0,wheel3:0)?.post(tap:.cghidEventTap)
-      } else { for n in 1...(args[0] == "double" ? 2 : 1) {
+      } else { for n in 1...(args[0] == "triple" ? 3 : args[0] == "double" ? 2 : 1) {
         for kind in [CGEventType.leftMouseDown,CGEventType.leftMouseUp] {
           guard let event = CGEvent(mouseEventSource:nil,mouseType:kind,mouseCursorPosition:pt,mouseButton:.left) else {exit(7)}
           if args[0] == "cmdclick" { event.flags = .maskCommand }
