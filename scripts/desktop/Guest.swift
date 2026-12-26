@@ -71,11 +71,13 @@ while let line = readLine() {
     usleep(300000)
     key(13,[.maskCommand,.maskAlternate])
     usleep(500000)
-  case "close-playback-menu":
-    // QuickTime blocks Apple events while a popup or its submenu is tracking.
+  case "close-playback-menu", "close-editor-menu":
+    // An open menu can block the Apple Events used by a read-only grader.
+    let editors = ["com.apple.Notes", "com.apple.iWork.Pages", "com.apple.iWork.Numbers", "com.apple.iWork.Keynote"]
     for _ in 0..<2 {
       guard let app = NSWorkspace.shared.frontmostApplication,
-        app.bundleIdentifier == "com.apple.QuickTimePlayerX",
+        let bundle = app.bundleIdentifier,
+        (line == "close-playback-menu" ? bundle == "com.apple.QuickTimePlayerX" : editors.contains(bundle)),
         let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
         windows.contains(where: {
           $0[kCGWindowOwnerPID as String] as? Int32 == app.processIdentifier &&
@@ -109,6 +111,15 @@ while let line = readLine() {
   case "open": key(31, .maskCommand)
   case "spotlight": key(49, .maskCommand); usleep(400000)
   case "settings": key(43, .maskCommand)
+  case "home": key(115)
+  case "end": key(119)
+  case "linestart": key(123, .maskCommand)
+  case "lineend": key(124, .maskCommand)
+  case "f10": key(109)
+  case "numberlist":
+    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.Notes"
+    else { print("unavailable"); fflush(stdout); continue }
+    key(26,[.maskCommand,.maskShift])
   case "switchapp": key(48, .maskCommand)
   case "menubar": key(120, .maskControl)
   case "view1", "view2", "view3", "view4":
@@ -161,11 +172,12 @@ while let line = readLine() {
     key(line == "note-copy" ? 8 : 9, .maskCommand)
   case "folder" where NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.AddressBook":
     key(45,[.maskCommand,.maskShift])
-  case "info", "parent", "child", "preview", "trash", "folder", "copy", "paste":
+  case "computer", "info", "parent", "child", "preview", "trash", "folder", "copy", "paste":
     guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
       print("unavailable"); fflush(stdout); continue
     }
     switch line {
+    case "computer": key(8,[.maskCommand,.maskShift])
     case "info": key(34, .maskCommand)
     case "parent": key(126,.maskCommand)
     case "child": key(125,.maskCommand)

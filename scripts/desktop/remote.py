@@ -119,6 +119,7 @@ def valid(
         return bool(match and int(match[1]) < 1024 and int(match[2]) < 768)
     if direct and cmd in {
         "tab", "backtab", "arrowleft", "arrowright", "arrowup", "arrowdown",
+        "linestart", "lineend", "numberlist", "computer", "home", "end", "f10",
         "menubar", "view1", "view2", "view3", "view4",
         "space", "find", "save", "new", "undo", "spotlight", "helpmenu", "location", "goto", "saveas"
     }:
@@ -1230,6 +1231,9 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
             guest.check_lease()
             if metrics is not None and signin and cmd.startswith("move "):
                 cmd = cmd.replace("move ", "hover ", 1)
+            if metrics is not None and suite == "transfers" and cmd in ("copy", "paste"):
+                if await asyncio.to_thread(guest.front) != "Finder":
+                    cmd = "note-" + cmd
             if (station or suite == "workspace" or metrics is not None and suite not in (
                 "finder", "quicktime", "transfers", "assets", "web", "handoff"
             )) and cmd in ("copy", "paste"):
@@ -1724,6 +1728,8 @@ end tell'""")
             metrics = {} if profile.get("input") == "guest-direct" else None
             status, actions = await drive(browser, guest, task, launcher, suite,metrics=metrics)
         await asyncio.sleep(task["before_grading_delay_seconds"])
+        if metrics is not None and suite in ("notebooks", "notes", "workspace", "dialogs"):
+            guest.call("echo close-editor-menu | ~/livestage/guest")
         if suite == "dock":
             guest.dock_items()
         if suite == "notebooks":
