@@ -10,7 +10,7 @@ import sys
 import time
 from pathlib import Path
 
-from livestage.freefall_profile import LIVE, LUNA
+from livestage.freefall_profile import LIVE, LIVE_ROUTES, LUNA
 
 HERE = Path(__file__).resolve().parent
 DESKTOP = HERE / "desktop"
@@ -50,6 +50,7 @@ def run(out, name, command, *, env=None, retry=False):
                 b"429 too many requests",
                 b"connectionclosederror",
                 b"connection reset by peer",
+                b"valueerror: invalid loopback frames",
             )
         ):
             break
@@ -151,7 +152,10 @@ def main():
     for key in ("host", "base", "office"):
         p.add_argument("--" + key)
     p.add_argument("--case", action="append", help="Select a macOSWorld task UUID (repeatable)")
+    p.add_argument("--route", choices=LIVE_ROUTES)
     a = p.parse_args()
+    if a.route and a.lane not in ("audio", "actions"):
+        p.error("--route is for audio and actions only")
     if a.case and a.lane != "mac":
         p.error("--case only applies to mac")
     required = {"mac": "tart machines ssh base office", "ubuntu": "host plan judge ffmpeg checkout"}
@@ -164,7 +168,7 @@ def main():
     lock = out / ("audio.lock" if a.lane == "audio" else "desktop.lock")
     ctl = [sys.executable, "-I", "-m"]
     w = ["--worker", a.worker]
-    live = w + ["--route", LIVE]
+    live = w + ["--route", a.route or LIVE]
     with lock.open("a") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
         if a.lane == "mac":

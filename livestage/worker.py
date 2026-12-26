@@ -58,7 +58,7 @@ def invoke(python, kind, **kwargs):
         env["LIVESTAGE_FOREGROUND"] = "1"
     if not native:
         env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
-    if kind == "playback" and kwargs.get("route"):
+    if kind == "playback" and (kwargs.get("route") or "").startswith("gemini-"):
         env["GEMINI_API_KEY"] = os.environ["GEMINI_API_KEY"]
     timeout = 230
     if kind == "games":

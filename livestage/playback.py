@@ -83,12 +83,12 @@ def measure(row, onset, cutoff=CUTOFF):
 
 
 def check_profile(row, route):
-    from .freefall_profile import DUPLEX, LIVE, REV
+    from .freefall_profile import LIVE_ROUTES, REV
 
     if route is None:
         if "backend" in row or "revision" in row:
             raise ValueError("Select the recording's Live or Duplex route")
-    elif route not in (LIVE, DUPLEX) or row.get("backend") != route or row.get("revision") != REV:
+    elif route not in LIVE_ROUTES or row.get("backend") != route or row.get("revision") != REV:
         raise ValueError("Recording backend or Freefall revision mismatch")
 
 
@@ -204,9 +204,9 @@ def main():
     parser.add_argument("--worker", type=Path)
     parser.add_argument("--audio", type=Path)
     parser.add_argument("--ids", nargs="+", type=int)
-    from .freefall_profile import DUPLEX, LIVE, REV
+    from .freefall_profile import LIVE_ROUTES, REV
 
-    parser.add_argument("--route", choices=[LIVE, DUPLEX])
+    parser.add_argument("--route", choices=LIVE_ROUTES)
     args = parser.parse_args()
     manifest = inventory()
     keys = [key for key in manifest if key.startswith(args.suite + "/")]

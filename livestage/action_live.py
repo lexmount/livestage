@@ -50,9 +50,9 @@ async def freefall(page, capture=None, *, route=None):
     if route:
         from freefall.live import ProviderGrounder, make_backend
 
-        from .freefall_profile import DUPLEX, LIVE, Screens, decisions, settings
+        from .freefall_profile import LIVE_ROUTES, Screens, decisions, settings
 
-        if route not in (DUPLEX, LIVE):
+        if route not in LIVE_ROUTES:
             raise ValueError("Unsupported Live model")
         cfg = settings()
         cfg.live_provider = route
@@ -358,7 +358,8 @@ async def trial(start, clip, offset, launcher, *, capture=None, route=None):
                 await pause(0.1)
             clicks = await events()
             if route and (
-                agent.closed
+                agent.backend.name != route
+                or agent.closed
                 or agent.metrics.errors
                 or any(
                     code in ("provider_error", "task", "agent_acting", "acting_lock")

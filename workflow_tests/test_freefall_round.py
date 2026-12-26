@@ -137,3 +137,39 @@ if not marker.exists():
         for invalid in (["0", "2", "2"], ["1", "missing"]):
             with self.assertRaises(ValueError):
                 select(rows, invalid)
+
+    def test_providers_are_separate_cohorts(self):
+        from livestage.freefall_profile import GEMINI_FALLBACK, LIVE, REALTIME, REV
+        from livestage.interruption import versions
+        from livestage.playback import check_profile
+
+        for route in (GEMINI_FALLBACK, REALTIME):
+            recorded = {"backend": route, "revision": REV}
+            check_profile(recorded, route)
+            with self.assertRaises(ValueError):
+                check_profile(recorded, LIVE)
+            for suite in ("cekura", "fdb"):
+                self.assertNotEqual(
+                    versions("freefall", suite, route=route)[0],
+                    versions("freefall", suite, route=LIVE)[0],
+                )
+
+    def test_broken_audio_capture_only_retries_missing_input(self):
+        with tempfile.TemporaryDirectory() as folder, patch("time.sleep"):
+            root = Path(folder)
+            cached = root / "audio/user_interruption/cache/1.json"
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(b"original")
+            script = f"""
+from pathlib import Path
+folder = Path({str(cached.parent)!r})
+assert (folder / '1.json').read_bytes() == b'original'
+if not (folder / 'broken').exists():
+    (folder / 'broken').touch()
+    raise SystemExit('ValueError: Invalid loopback frames')
+(folder / '2.json').write_bytes(b'valid')
+"""
+            self.assertTrue(
+                runner["run"](root, "user_interruption", [sys.executable, "-c", script], retry=True)
+            )
+            self.assertEqual((cached.parent / "2.json").read_bytes(), b"valid")

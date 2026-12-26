@@ -12,6 +12,9 @@ REV = "88520b21c6afdb85ad616d3486ca6cf988a40eeb"
 LUNA = "gpt-6-luna"
 DUPLEX = "gemini-duplex:gemini-live-duplex-1"
 LIVE = "gemini-live:gemini-live-1"
+GEMINI_FALLBACK = "gemini-live:gemini-4-live"
+REALTIME = "openai-realtime:gpt-realtime-2.1"
+LIVE_ROUTES = (LIVE, DUPLEX, GEMINI_FALLBACK, REALTIME)
 STT = "openai:gpt-4o-mini-transcribe"
 
 
@@ -151,7 +154,7 @@ async def listen(path, playback, route):
 
     from .action_live import read_speech
 
-    if route not in (DUPLEX, LIVE):
+    if route not in LIVE_ROUTES:
         raise ValueError("Unknown Freefall Live route")
     responses, stream = [], []
     cfg = settings()

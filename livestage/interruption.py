@@ -141,9 +141,9 @@ def versions(product, suite="cekura", *, build=BUILD, route=None):
     if glide:
         files += ["browser_live.py"]
     if route:
-        from .freefall_profile import DUPLEX, LIVE, REV
+        from .freefall_profile import LIVE_ROUTES, REV
 
-        if product != "freefall" or route not in (LIVE, DUPLEX):
+        if product != "freefall" or route not in LIVE_ROUTES:
             raise ValueError("Live route requires Freefall")
         files.append("freefall_profile.py")
     digests = {name: sha(HERE / name) for name in files}
@@ -267,7 +267,7 @@ def run(args, cancelled=lambda: False):
                 raise ValueError("Missing result")
             if not native:
                 env["OPENAI_API_KEY"] = os.environ["OPENAI_API_KEY"]
-            if route:
+            if route and route.startswith("gemini-"):
                 env["GEMINI_API_KEY"] = os.environ["GEMINI_API_KEY"]
             kind, offset, _, _ = items[key]
             with tempfile.TemporaryDirectory() as cwd:
@@ -366,7 +366,7 @@ if __name__ == "__main__":
     p.add_argument("output", type=Path)
     p.add_argument("product", choices=["skydive", "freefall", "glide"])
     p.add_argument("--case")
-    p.add_argument("--route", help="Versioned Gemini Live or Duplex route for Freefall")
+    p.add_argument("--route", help="Versioned Live route for Freefall")
     p.add_argument("--limit", type=int)
     p.add_argument("--suite", choices=("cekura", "fdb"), default="cekura")
     p.add_argument("--worker", type=Path)
