@@ -102,6 +102,13 @@ while let line = readLine() {
   case "open": key(31, .maskCommand)
   case "spotlight": key(49, .maskCommand); usleep(400000)
   case "settings": key(43, .maskCommand)
+  case "menubar": key(120, .maskControl)
+  case "view1", "view2", "view3", "view4":
+    guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+          ["com.apple.calculator", "com.apple.finder"].contains(app)
+    else { print("unavailable"); fflush(stdout); continue }
+    let codes: [String: UInt16] = ["view1":18, "view2":19, "view3":20, "view4":21]
+    key(codes[line]!, .maskCommand)
   case "helpmenu": key(44,[.maskCommand,.maskShift])
   case "quickrecord":
     guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.QuickTimePlayerX"

@@ -115,6 +115,7 @@ def valid(
         return bool(match and int(match[1]) < 1024 and int(match[2]) < 768)
     if direct and cmd in {
         "tab", "backtab", "arrowleft", "arrowright", "arrowup", "arrowdown",
+        "menubar", "view1", "view2", "view3", "view4",
         "space", "find", "save", "new", "undo", "spotlight", "helpmenu", "location", "goto", "saveas"
     }:
         return True

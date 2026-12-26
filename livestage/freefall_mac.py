@@ -13,6 +13,11 @@ KEYS = {
     "down": "arrowdown",
     "left": "arrowleft",
     "right": "arrowright",
+    "control+f2": "menubar",
+    "cmd+1": "view1",
+    "cmd+2": "view2",
+    "cmd+3": "view3",
+    "cmd+4": "view4",
     "cmd+f": "find",
     "cmd+s": "save",
     "cmd+n": "new",
@@ -95,14 +100,14 @@ def consent(cmd, verdict, field, recording=False, query=None):
     if cmd.verb != "press":
         return False
     wire = command(cmd)
-    if wire in {"spotlight", "apps", "utilities", "helpmenu"}:
+    if wire in {"spotlight", "apps", "utilities", "helpmenu", "menubar"}:
         return True
     if recording and wire in {"capturepanel", "stopcapture", "quickrecord"}:
         return True
     if not field or field["role"] == "AXSecureTextField":
         return False
     if field["app"] == "com.apple.calculator":
-        return wire in {"return", "select", "delete"}
+        return wire in {"return", "select", "delete", "view1", "view2", "view3", "view4"}
     return field["app"] in {
         "com.apple.finder", "com.apple.Spotlight", "com.apple.TextEdit",
         "com.apple.Notes", "com.apple.Preview", "com.apple.iWork.Pages",
