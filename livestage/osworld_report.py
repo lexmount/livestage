@@ -23,6 +23,7 @@ REASONS = {
     "denied": ("Action denied", "操作被拒绝"),
     "policy_refusal": ("Provider declined the prompt", "服务端拒绝请求"),
     "output_limit": ("Output token limit", "达到输出长度上限"),
+    "empty_response": ("No planner text", "规划器未返回文本"),
     "message_limit": ("Provider message limit", "达到服务端消息上限"),
     "stopped": ("Session stopped", "会话停止"),
 }

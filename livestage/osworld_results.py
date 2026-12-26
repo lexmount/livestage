@@ -21,6 +21,7 @@ STOPS = {
     "done",
     "stopped",
     "message_limit",
+    "empty_response",
     "output_limit",
     "policy_refusal",
 }
