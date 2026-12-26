@@ -131,14 +131,15 @@ while let line = readLine() {
   case "arrowright": key(124)
   case "arrowdown": key(125)
   case "arrowup": key(126)
-  case "find", "save", "saveas", "new", "undo":
+  case "cut", "find", "save", "saveas", "new", "undo":
     guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-          ["com.apple.Automator", "com.apple.ScriptEditor2", "com.apple.finder", "com.apple.Safari", "com.apple.Notes", "com.apple.TextEdit",
+          ["com.apple.Stickies", "com.apple.AddressBook", "com.apple.reminders", "com.apple.Freeform",
+           "com.apple.Automator", "com.apple.ScriptEditor2", "com.apple.finder", "com.apple.Safari", "com.apple.Notes", "com.apple.TextEdit",
            "com.apple.Preview", "com.apple.iWork.Pages", "com.apple.iWork.Numbers",
            "com.apple.iWork.Keynote", "com.apple.dt.Xcode"].contains(app) else {
       print("unavailable"); fflush(stdout); continue
     }
-    let codes: [String: UInt16] = ["find":3, "save":1, "new":45, "undo":6]
+    let codes: [String: UInt16] = ["cut":7, "find":3, "save":1, "new":45, "undo":6]
     if line == "saveas" { key(1,[.maskCommand,.maskShift]) } else { key(codes[line]!, .maskCommand) }
   case "return": key(36)
   case "esc": key(53)
@@ -146,15 +147,19 @@ while let line = readLine() {
   case "delete": key(51)
   case "note-copy", "note-paste":
     guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-      ["com.apple.Safari", "com.apple.Notes", "com.apple.iWork.Keynote", "com.apple.iWork.Pages", "com.apple.iWork.Numbers", "com.apple.dt.Xcode", "com.apple.Preview", "com.apple.TextEdit"].contains(app) else {
+      ["com.apple.Automator", "com.apple.ScriptEditor2", "com.apple.Safari", "com.apple.Notes", "com.apple.iWork.Keynote", "com.apple.iWork.Pages", "com.apple.iWork.Numbers", "com.apple.dt.Xcode", "com.apple.Preview", "com.apple.TextEdit"].contains(app) else {
       print("unavailable"); fflush(stdout); continue
     }
     key(line == "note-copy" ? 8 : 9, .maskCommand)
-  case "preview", "trash", "folder", "copy", "paste":
+  case "folder" where NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.AddressBook":
+    key(45,[.maskCommand,.maskShift])
+  case "parent", "child", "preview", "trash", "folder", "copy", "paste":
     guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
       print("unavailable"); fflush(stdout); continue
     }
     switch line {
+    case "parent": key(126,.maskCommand)
+    case "child": key(125,.maskCommand)
     case "preview": key(49)
     case "trash": key(51,.maskCommand)
     case "folder": key(45,[.maskCommand,.maskShift])

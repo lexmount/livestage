@@ -108,6 +108,8 @@ def valid(
 ):
     if not isinstance(cmd, str):
         return False
+    if direct and cmd in {"copy", "paste", "cut", "parent", "child", "folder"}:
+        return True
     if direct and recording and cmd in ("capturepanel", "stopcapture", "quickrecord"):
         return True
     if direct and cmd.startswith("wheel "):
@@ -1226,7 +1228,9 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
             guest.check_lease()
             if metrics is not None and signin and cmd.startswith("move "):
                 cmd = cmd.replace("move ", "hover ", 1)
-            if (station or suite == "workspace") and cmd in ("copy", "paste"):
+            if (station or suite == "workspace" or metrics is not None and suite not in (
+                "finder", "quicktime", "transfers", "assets", "web", "handoff"
+            )) and cmd in ("copy", "paste"):
                 cmd = "note-" + cmd
             if (
                 cmd.startswith("text ")
@@ -1380,7 +1384,7 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
                     async with channel:
                         return base64.b64decode(await guest.console.picture(), validate=True)
                 camera.stdin.write(b"screen\n")
-                raw=await asyncio.wait_for(camera.stdout.readline(),4)
+                raw=await asyncio.wait_for(camera.stdout.readline(),10)
                 if not raw:
                     raise RuntimeError("Guest capture closed")
                 return base64.b64decode(raw.strip(),validate=True)

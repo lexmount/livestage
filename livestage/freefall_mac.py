@@ -18,6 +18,9 @@ KEYS = {
     "cmd+2": "view2",
     "cmd+3": "view3",
     "cmd+4": "view4",
+    "cmd+up": "parent",
+    "cmd+down": "child",
+    "cmd+x": "cut",
     "cmd+f": "find",
     "cmd+s": "save",
     "cmd+n": "new",
@@ -97,9 +100,22 @@ def consent(cmd, verdict, field, recording=False, query=None):
             return cmd.args["text"].lower() in APPS
         if command(cmd) == "return":
             return query in APPS
+    local = field and field["app"] in {
+        "com.apple.AddressBook", "com.apple.reminders", "com.apple.Notes",
+        "com.apple.Stickies", "com.apple.TextEdit", "com.apple.Dictionary", "com.apple.stocks",
+    }
+    if local and cmd.verb == "type":
+        text = cmd.args["text"]
+        return field["role"] in {"AXTextField", "AXTextArea", "AXComboBox"} and (
+            0 < len(text) <= 48 and text.isascii() and text.isprintable()
+        )
     if cmd.verb != "press":
         return False
     wire = command(cmd)
+    if local and wire in {"new", "find", "tab", "backtab", "select", "esc"}:
+        return True
+    if local and wire == "return":
+        return field["role"] in {"AXTextField", "AXTextArea", "AXComboBox"}
     if wire in {"spotlight", "apps", "utilities", "helpmenu", "menubar"}:
         return True
     if recording and wire in {"capturepanel", "stopcapture", "quickrecord"}:
