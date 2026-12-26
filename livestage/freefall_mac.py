@@ -24,6 +24,8 @@ KEYS = {
     "home": "home",
     "end": "end",
     "f10": "f10",
+    "cmd+shift+right": "selectend",
+    "cmd+shift+left": "selectstart",
     "cmd+left": "linestart",
     "cmd+right": "lineend",
     "cmd+shift+7": "numberlist",

@@ -949,6 +949,7 @@ class DirectEditorInput(unittest.TestCase):
             ["cmd", "option", "0"],
             ["cmd", "shift", "o"],
             ["cmd", "left"],
+            ["shift", "cmd", "right"],
             ["home"],
         ]:
             op = command(SimpleNamespace(verb="press", args={"keys": keys}))

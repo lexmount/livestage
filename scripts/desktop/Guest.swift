@@ -114,6 +114,8 @@ while let line = readLine() {
   case "home": key(115)
   case "end": key(119)
   case "linestart": key(123, .maskCommand)
+  case "selectstart": key(123, [.maskCommand, .maskShift])
+  case "selectend": key(124, [.maskCommand, .maskShift])
   case "lineend": key(124, .maskCommand)
   case "f10": key(109)
   case "numberlist":
@@ -139,11 +141,17 @@ while let line = readLine() {
     else { print("unavailable"); fflush(stdout); continue }
     key(45,[.maskCommand,.maskControl])
   case "location":
+    // Spotlight returns before the application finishes taking focus.
+    for _ in 0..<20 {
+      if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.Safari" { break }
+      usleep(100000)
+    }
     guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.Safari"
     else { print("unavailable"); fflush(stdout); continue }
     key(37,.maskCommand)
   case "goto":
-    guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder"
+    guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+          ["com.apple.finder", "com.apple.ScriptEditor2", "com.apple.Automator"].contains(app)
     else { print("unavailable"); fflush(stdout); continue }
     key(5,[.maskCommand,.maskShift])
   case "capturepanel": key(23,[.maskCommand,.maskShift])
@@ -175,7 +183,7 @@ while let line = readLine() {
       print("unavailable"); fflush(stdout); continue
     }
     key(line == "note-copy" ? 8 : 9, .maskCommand)
-  case "folder" where NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.AddressBook":
+  case "folder" where ["com.apple.AddressBook", "com.apple.iWork.Pages", "com.apple.iWork.Keynote", "com.apple.iWork.Numbers"].contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""):
     key(45,[.maskCommand,.maskShift])
   case "computer", "info", "parent", "child", "preview", "trash", "folder", "copy", "paste":
     guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {

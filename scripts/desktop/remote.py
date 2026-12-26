@@ -120,7 +120,7 @@ def valid(
     if direct and cmd in {
         "tab", "backtab", "arrowleft", "arrowright", "arrowup", "arrowdown",
         "navigator", "inspector", "quickopen",
-        "linestart", "lineend", "numberlist", "computer", "home", "end", "f10",
+        "selectstart", "selectend", "linestart", "lineend", "numberlist", "computer", "home", "end", "f10",
         "menubar", "view1", "view2", "view3", "view4",
         "space", "find", "save", "new", "undo", "spotlight", "helpmenu", "location", "goto", "saveas"
     }:
@@ -1245,7 +1245,9 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
                 and (station or suite in ("authoring", "web", "workspace"))
             ):
                 front = await asyncio.to_thread(guest.front)
-                if suite == "workspace":
+                if metrics is not None and front == "Calculator" and valid(cmd, calculator=True):
+                    cmd = "math " + cmd[5:]
+                elif suite == "workspace":
                     cmd = workspace_text(front, cmd, task["id"].startswith(("beec16", "dd6491")))
                     if cmd is None:
                         return None
