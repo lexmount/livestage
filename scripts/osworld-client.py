@@ -602,6 +602,8 @@ async def run(a, uid, gate, prepare, released):
             if a.official:
                 result["freefall_revision"] = a.official
                 result["platform"] = "linux"
+                result["display_mode"] = "live" if a.live else "action_snapshots"
+                result["observations"] = observations
             result["decider"] = "openai:gpt-6-luna"
             result["keyboard"] = "guest-v1"
             result["decisions"] = dict(decisions.counts)
@@ -669,8 +671,10 @@ if __name__ == "__main__":
     if args.official:
         from livestage.freefall_profile import REV, settings, ubuntu_display
 
-        if args.product != "freefall" or not args.live or not args.confirm_guest or "050" in args.ids:
-            parser.error("The 0.3.1 pilot requires recorded Freefall tasks with guest confirmation")
+        if args.product != "freefall" or not args.confirm_guest or (
+            "050" in args.ids if args.live else args.ids != ["050"]
+        ):
+            parser.error("Use guest confirmation and --live except for task 050, run alone without recording")
         settings()
         args.official=REV
     if args.product == "freefall":

@@ -1,5 +1,61 @@
 # Freefall 0.3.1 evaluation profiles
 
+## Full suite
+
+This run covers 1,617 trials across seven benchmark rows. A trial can end
+without a successful action. Missing provider responses caused by transport
+or quota errors have no score. A complete model response that hits its
+output limit stays in the results.
+
+| Benchmark | Trials | Input and budget |
+| --- | ---: | --- |
+| MiniWoB++ | 260 | 130 tasks each with text and speech, 600 output tokens per turn, 16 turns, 60 seconds |
+| macOSWorld | 217 | One clean clone per task, 4,096 tokens, 25 turns, 100 seconds |
+| OSWorld v2.1 | 108 | Linux target, 16,384 tokens, 200 turns, 600 seconds per phase |
+| Game Bench | 50 | Chinese page, seed 1, upstream 4,096-token budget and game clock |
+| Cekura | 84 | Gemini Live 1, 39 interruptions and 45 acknowledgements |
+| Full-Duplex-Bench actions | 498 | Gemini Live 1, 400 interruptions and 98 acknowledgements |
+| Full-Duplex-Bench audio | 400 | Gemini Live 1, recorded loopback and provider events |
+
+The desktop budgets allow longer action sequences. Earlier runs hit the
+600-token ceiling on both operating systems. In the timed game, animations
+cancelled 19 of 20 plans before the agent could act. The game profile disables
+mid-turn replanning and keeps safety checks on. These choices come from the
+[pilot recordings](freefall-pilot.json). They do not establish a score gain.
+
+Install the environments below. Set INPUTS to a directory containing mini,
+wob, macosworld, benchmark_files, BenchmarkApp, fdb, realtime-action and game
+as described in the linked benchmark instructions. Use one private OUT for
+the whole cohort. Run the desktop commands in sequence. Use BlackHole 2ch for the audio
+lane. The foreground flag opts into device access on a physical Mac. Run
+audio alongside a desktop lane only if they have independent audio devices. Use the same API project on resume.
+
+```sh
+round() {
+  "$C" -I scripts/freefall-round.py "$1" "$INPUTS" "$OUT" --worker "$W" "${@:2}"
+}
+round web
+round mac --tart "$TART" --machines "$MACHINES" --base "$BASE" --office "$OFFICE" --ssh "$SSH_HELPER"
+round ubuntu --host "$HOST" --plan "$PLAN" --checkout "$OSWORLD" --judge "$JUDGE" --ffmpeg "$FFMPEG"
+round actions
+LIVESTAGE_FOREGROUND=1 round audio
+round game
+```
+
+The macOS login window uses a separate console connection to the disposable
+guest. Set LIVESTAGE_SCREEN_HELPER as described in the [guest setup](../scripts/desktop/README.md).
+OSWorld 050 prohibits recording and uses snapshots after commands. Other
+Ubuntu tasks use live video. Inspect the display_mode field when comparing
+latencies. The game is one timed session. Its output directory blocks a
+second launch, including after an interruption. Other suites verify saved
+results and run missing trials. The logs directory records provider errors.
+For a Mac recovery, append one or more `--case UUID` arguments to the
+`round mac` command. Keep the original files and use a separate OUT when the
+adapter changes. A saved score never triggers a retry.
+
+## Pilot and component tests
+
+
 Use these commands for a **new cohort**. The published results use earlier builds.
 A pilot checks the product path and scoring on a few cases. It does not replace a leaderboard row.
 
@@ -53,10 +109,12 @@ drop target in Chrome. The next two use live inference. MiniWoB++ uses seed 1,
 CSS layout. Spoken trials report transcription time separately.
 
 Use a [disposable 1024 × 768 macOSWorld guest](../scripts/desktop/README.md).
-This pilot covers logged-in guest input. Run one case per clone. The guest
-accepts a limited set of keys and text. Only scoped Calculator confirmations
-can proceed automatically. Inspect unsupported operations and declined
-confirmations before expanding beyond this pilot.
+The Calculator pilot covers logged-in guest input. Run one case per clone. The guest
+accepts a limited set of keys and text. The adapter can confirm a short list of
+navigation shortcuts, launches of known apps and edits in local text fields.
+It declines forced confirmations and requests on secure fields. A declined
+request ends the trial. Review the recorded app, operation and decision
+alongside the score. An unsupported key indicates a guest adapter limitation.
 
 ```sh
 "$W" -I scripts/desktop/fresh.py "$TART" "$MACHINES" "$BASE" "$SSH_HELPER" \
@@ -64,7 +122,7 @@ confirmations before expanding beyond this pilot.
   --suite calculator --case 12fea1c8-55ec-f895-a1a4-89b79ec7b838 --official --ssh "$SSH_HELPER"
 ```
 
-macOSWorld allows 25 turns and 100 seconds. A separate guest connection carries
+macOSWorld allows 25 turns and 100 seconds. The pilot used 600 output tokens per turn. The current command allows 4,096. A separate guest connection carries
 screen frames while keys are being sent. The guest supplies the focused app and
 role when available. This is not a full accessibility tree.
 

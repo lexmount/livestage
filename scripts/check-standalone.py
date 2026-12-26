@@ -71,6 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     for tool in (
         "freefall-games.py",
+        "freefall-round.py",
         "osworld-fetch.py",
         "osworld-client.py",
         "osworld-batch.py",
