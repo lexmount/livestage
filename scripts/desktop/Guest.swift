@@ -81,12 +81,16 @@ while let line = readLine() {
     let sys = AXUIElementCreateSystemWide()
     var elem: CFTypeRef?
     var role: CFTypeRef?
-    if let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
-       AXUIElementCopyAttributeValue(sys,kAXFocusedUIElementAttribute as CFString,&elem) == .success,
+    var pid: pid_t = 0
+    var subrole: CFTypeRef?
+    if AXUIElementCopyAttributeValue(sys,kAXFocusedUIElementAttribute as CFString,&elem) == .success,
        let el = elem, CFGetTypeID(el) == AXUIElementGetTypeID(),
        AXUIElementCopyAttributeValue(el as! AXUIElement,kAXRoleAttribute as CFString,&role) == .success,
+       AXUIElementGetPid(el as! AXUIElement,&pid) == .success,
+       let app = NSRunningApplication(processIdentifier:pid)?.bundleIdentifier,
        let name = role as? String {
-      print(app + " " + name)
+      AXUIElementCopyAttributeValue(el as! AXUIElement,kAXSubroleAttribute as CFString,&subrole)
+      print(app + " " + ((subrole as? String) == "AXSecureTextField" ? "AXSecureTextField" : name))
     } else { print("unknown") }
     fflush(stdout)
     continue
@@ -96,8 +100,26 @@ while let line = readLine() {
     usleep(300000)
     key(line == "apps" ? 0 : 32, [.maskCommand, .maskShift])
   case "open": key(31, .maskCommand)
-  case "spotlight": key(49, .maskCommand)
+  case "spotlight": key(49, .maskCommand); usleep(400000)
   case "settings": key(43, .maskCommand)
+  case "capturepanel": key(23,[.maskCommand,.maskShift])
+  case "stopcapture": key(53,[.maskCommand,.maskControl])
+  case "tab": key(48)
+  case "backtab": key(48, .maskShift)
+  case "space": key(49)
+  case "arrowleft": key(123)
+  case "arrowright": key(124)
+  case "arrowdown": key(125)
+  case "arrowup": key(126)
+  case "find", "save", "new", "undo":
+    guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+          ["com.apple.Automator", "com.apple.ScriptEditor2", "com.apple.finder", "com.apple.Safari", "com.apple.Notes", "com.apple.TextEdit",
+           "com.apple.Preview", "com.apple.iWork.Pages", "com.apple.iWork.Numbers",
+           "com.apple.iWork.Keynote", "com.apple.dt.Xcode"].contains(app) else {
+      print("unavailable"); fflush(stdout); continue
+    }
+    let codes: [String: UInt16] = ["find":3, "save":1, "new":45, "undo":6]
+    key(codes[line]!, .maskCommand)
   case "return": key(36)
   case "esc": key(53)
   case "select": key(0, .maskCommand)
@@ -121,7 +143,13 @@ while let line = readLine() {
     }
   default:
     let args = line.split(separator: " ")
-    if args.count == 5, args[0] == "drag" {
+    if args.count == 5, args[0] == "wheel", let x = Int(args[1]), let y = Int(args[2]),
+       let dx = Int32(args[3]), let dy = Int32(args[4]), (-99...99).contains(dx),
+       (-99...99).contains(dy), (0..<1024).contains(x), (0..<768).contains(y) {
+      CGEvent(mouseEventSource:nil,mouseType:.mouseMoved,mouseCursorPosition:CGPoint(x:x,y:y),mouseButton:.left)?.post(tap:.cghidEventTap)
+      usleep(50000)
+      CGEvent(scrollWheelEvent2Source:nil,units:.line,wheelCount:2,wheel1:dy,wheel2:dx,wheel3:0)?.post(tap:.cghidEventTap)
+    } else if args.count == 5, args[0] == "drag" {
       let coords = args.dropFirst().compactMap { Int($0) }
       guard coords.count == 4, coords.enumerated().allSatisfy({ i, v in
         (0..<(i % 2 == 0 ? 1024 : 768)).contains(v)

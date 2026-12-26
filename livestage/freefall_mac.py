@@ -6,6 +6,17 @@ import os
 from .freefall_profile import LUNA, Screens, decisions, settings
 
 KEYS = {
+    "tab": "tab",
+    "shift+tab": "backtab",
+    "space": "space",
+    "up": "arrowup",
+    "down": "arrowdown",
+    "left": "arrowleft",
+    "right": "arrowright",
+    "cmd+f": "find",
+    "cmd+s": "save",
+    "cmd+n": "new",
+    "cmd+z": "undo",
     "return": "return",
     "enter": "return",
     "esc": "esc",
@@ -17,6 +28,10 @@ KEYS = {
     "cmd+shift+n": "folder",
     "cmd+,": "settings",
     "cmd+space": "spotlight",
+    "cmd+shift+a": "apps",
+    "cmd+shift+u": "utilities",
+    "cmd+shift+5": "capturepanel",
+    "cmd+control+esc": "stopcapture",
     "delete": "delete",
     "backspace": "delete",
 }
@@ -25,13 +40,19 @@ KEYS = {
 def command(cmd):
     a = cmd.args
     if cmd.verb == "press":
-        return KEYS.get("+".join(a["keys"]))
+        keys = a["keys"]
+        if len(keys) > 1:
+            modifiers = ("cmd", "control", "option", "shift")
+            if len(set(keys)) != len(keys) or not set(keys[:-1]) <= set(modifiers):
+                return None
+            keys = [k for k in modifiers if k in keys[:-1]] + keys[-1:]
+        return KEYS.get("+".join(keys))
     if cmd.verb == "type":
         return "text " + a["text"]
     if cmd.verb == "drag":
         return "drag " + " ".join(str(a[k]) for k in ("x1", "y1", "x2", "y2"))
-    if cmd.verb == "scroll" and not a["dx"] and a["dy"]:
-        verb = "down" if a["dy"] > 0 else "up"
+    if cmd.verb == "scroll":
+        return None  # Send the native event after Freefall converts pixels to lines.
     elif cmd.verb in ("double", "move"):
         verb = cmd.verb
     elif cmd.verb == "click":
@@ -45,7 +66,46 @@ def command(cmd):
     return f"{verb} {a['x']} {a['y']}"
 
 
-async def drive(task, grab, send, focus, stats):
+APPS = {
+    "activity monitor", "automator", "calculator", "calendar", "chess", "contacts",
+    "dictionary", "disk utility", "finder", "font book", "freeform", "keynote",
+    "maps", "music", "notes", "numbers", "pages", "preview", "quicktime player",
+    "quicktime", "reminders", "safari", "script editor", "stickies", "stocks",
+    "system settings", "textedit", "voice memos", "xcode",
+}
+
+
+def consent(cmd, verdict, field, recording=False, query=None):
+    """Scoped consent for navigation on one disposable, host-only guest."""
+    if verdict.force or verdict.action != "confirm":
+        return False
+    if field and field["role"] == "AXSecureTextField":
+        return False
+    if field and field["app"] == "com.apple.Spotlight" and field["role"] == "AXTextField":
+        if cmd.verb == "type":
+            return cmd.args["text"].lower() in APPS
+        if command(cmd) == "return":
+            return query in APPS
+    if cmd.verb != "press":
+        return False
+    wire = command(cmd)
+    if wire in {"spotlight", "apps", "utilities"}:
+        return True
+    if recording and wire in {"capturepanel", "stopcapture"}:
+        return True
+    if not field or field["role"] == "AXSecureTextField":
+        return False
+    if field["app"] == "com.apple.calculator":
+        return wire in {"return", "select", "delete"}
+    return field["app"] in {
+        "com.apple.finder", "com.apple.Spotlight", "com.apple.TextEdit",
+        "com.apple.Notes", "com.apple.Preview", "com.apple.iWork.Pages",
+        "com.apple.iWork.Keynote", "com.apple.iWork.Numbers", "com.apple.QuickTimePlayerX",
+    } and wire in {"tab", "backtab", "arrowup", "arrowdown", "arrowleft", "arrowright",
+                   "select", "find", "open", "esc"}
+
+
+async def drive(task, grab, send, focus, stats, *, recording=False):
     from freefall.act.executor import Executor
     from freefall.act.quartz import DryRunBackend
     from freefall.brain import Brain, BrainConfig
@@ -69,26 +129,39 @@ async def drive(task, grab, send, focus, stats):
                     kw.update(app=target["app"], targets=[target])
             return await super().assess(cmd, frame, context, **kw)
 
+    query = None
+
     async def confirm(cmd, v):
         field = await focus()
-        ok = bool(
-            field
-            and field["app"] == "com.apple.calculator"
-            and not v.force
-            and command(cmd) in ("return", "select", "delete")
-        )
+        ok = consent(cmd, v, field, recording, query)
         stats["confirmations"].append([cmd.verb, ok])
+        stats.setdefault("confirmation_details", []).append({
+            "operation": command(cmd) if cmd.verb == "press" else cmd.verb,
+            "app": field["app"] if field else None,
+            "forced": bool(v.force),
+        })
         return ok
 
     class GuestExecutor(Executor):
         async def _post_events(self, res):
+            nonlocal query
             if res.command.verb == "wait":
                 return await super()._post_events(res)
-            wire = command(res.command)
+            if res.command.verb == "scroll":
+                event = next(e for e in res.events if e.kind == "scroll")
+                wire = f"wheel {int(event.x)} {int(event.y)} {event.dx} {event.dy}"
+            else:
+                wire = command(res.command)
+            query = None
+            target = await focus() if res.command.verb == "type" else None
             if not wire or stop.stopped or not await send(wire):
                 stats["unsupported"].append(res.command.verb)
+                if res.command.verb == "press":
+                    stats.setdefault("unsupported_keys", []).append(res.command.args["keys"])
                 res.error = "Unsupported guest operation"
                 return
+            if target and target["app"] == "com.apple.Spotlight":
+                query = res.command.args["text"].lower()
             await screens.sample()
 
     brain = Brain(
@@ -99,7 +172,7 @@ async def drive(task, grab, send, focus, stats):
         gate=GuestGate(d, live=True, confirm=confirm),
         clock=clock,
         killswitch=stop,
-        config=BrainConfig(max_turns=25, max_seconds=100, max_tokens=cfg.max_tokens, dry_run=False),
+        config=BrainConfig(max_turns=25, max_seconds=100, max_tokens=4096, dry_run=False),
         printer=lambda _: None,
     )
     async with screens.running():
