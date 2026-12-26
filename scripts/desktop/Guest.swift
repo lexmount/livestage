@@ -102,6 +102,7 @@ while let line = readLine() {
   case "open": key(31, .maskCommand)
   case "spotlight": key(49, .maskCommand); usleep(400000)
   case "settings": key(43, .maskCommand)
+  case "switchapp": key(48, .maskCommand)
   case "menubar": key(120, .maskControl)
   case "view1", "view2", "view3", "view4":
     guard let app = NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
@@ -153,11 +154,12 @@ while let line = readLine() {
     key(line == "note-copy" ? 8 : 9, .maskCommand)
   case "folder" where NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.AddressBook":
     key(45,[.maskCommand,.maskShift])
-  case "parent", "child", "preview", "trash", "folder", "copy", "paste":
+  case "info", "parent", "child", "preview", "trash", "folder", "copy", "paste":
     guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
       print("unavailable"); fflush(stdout); continue
     }
     switch line {
+    case "info": key(34, .maskCommand)
     case "parent": key(126,.maskCommand)
     case "child": key(125,.maskCommand)
     case "preview": key(49)
@@ -226,10 +228,14 @@ while let line = readLine() {
       line.dropFirst(5).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || " .:-".contains($0)) })
     {
       for ch in line.dropFirst(5) { key(0, [], String(ch)) }
-    } else if args.count == 3, ["click","double","up","down","right","move"].contains(args[0]), let x = Int(args[1]), let y = Int(args[2]),
+    } else if args.count == 3, ["click","cmdclick","shiftclick","double","up","down","right","move"].contains(args[0]), let x = Int(args[1]), let y = Int(args[2]),
       (0..<1024).contains(x), (0..<768).contains(y)
     {
       let pt = CGPoint(x:x,y:y)
+      if args[0] == "cmdclick" || args[0] == "shiftclick" {
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder"
+        else { print("unavailable"); fflush(stdout); continue }
+      }
       if args[0]=="move" || args[0]=="right" {
         let events: [CGEventType] = args[0]=="move" ? [.mouseMoved] : [.rightMouseDown,.rightMouseUp]
         for kind in events {
@@ -243,6 +249,8 @@ while let line = readLine() {
       } else { for n in 1...(args[0] == "double" ? 2 : 1) {
         for kind in [CGEventType.leftMouseDown,CGEventType.leftMouseUp] {
           guard let event = CGEvent(mouseEventSource:nil,mouseType:kind,mouseCursorPosition:pt,mouseButton:.left) else {exit(7)}
+          if args[0] == "cmdclick" { event.flags = .maskCommand }
+          if args[0] == "shiftclick" { event.flags = .maskShift }
           event.setIntegerValueField(.mouseEventClickState,value:Int64(n))
           event.post(tap:.cghidEventTap)
           usleep(35000)

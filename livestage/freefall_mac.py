@@ -18,6 +18,8 @@ KEYS = {
     "cmd+2": "view2",
     "cmd+3": "view3",
     "cmd+4": "view4",
+    "cmd+i": "info",
+    "cmd+tab": "switchapp",
     "cmd+up": "parent",
     "cmd+down": "child",
     "cmd+x": "cut",
@@ -51,7 +53,16 @@ KEYS = {
 }
 
 
-def command(cmd):
+def command(cmd, held=()):
+    if held:
+        if len(held) != 1 or held[0] not in ("cmd", "shift"):
+            return None
+        click = command(cmd)
+        if click and click.startswith("click "):
+            return held[0] + click
+        if click and click.startswith("move "):
+            return click
+        return None
     a = cmd.args
     if cmd.verb == "press":
         keys = a["keys"]
@@ -81,11 +92,38 @@ def command(cmd):
 
 
 APPS = {
-    "activity monitor", "automator", "calculator", "calendar", "chess", "contacts",
-    "dictionary", "disk utility", "finder", "font book", "freeform", "keynote",
-    "maps", "music", "notes", "numbers", "pages", "preview", "quicktime player",
-    "quicktime", "reminders", "safari", "script editor", "stickies", "stocks",
-    "system settings", "textedit", "voice memos", "xcode",
+    "activity monitor",
+    "archive utility",
+    "colorsync utility",
+    "system information",
+    "automator",
+    "calculator",
+    "calendar",
+    "chess",
+    "contacts",
+    "dictionary",
+    "disk utility",
+    "finder",
+    "font book",
+    "freeform",
+    "keynote",
+    "maps",
+    "music",
+    "notes",
+    "numbers",
+    "pages",
+    "preview",
+    "quicktime player",
+    "quicktime",
+    "reminders",
+    "safari",
+    "script editor",
+    "stickies",
+    "stocks",
+    "system settings",
+    "textedit",
+    "voice memos",
+    "xcode",
 }
 
 
@@ -101,8 +139,13 @@ def consent(cmd, verdict, field, recording=False, query=None):
         if command(cmd) == "return":
             return query in APPS
     local = field and field["app"] in {
-        "com.apple.AddressBook", "com.apple.reminders", "com.apple.Notes",
-        "com.apple.Stickies", "com.apple.TextEdit", "com.apple.Dictionary", "com.apple.stocks",
+        "com.apple.AddressBook",
+        "com.apple.reminders",
+        "com.apple.Notes",
+        "com.apple.Stickies",
+        "com.apple.TextEdit",
+        "com.apple.Dictionary",
+        "com.apple.stocks",
     }
     if local and cmd.verb == "type":
         text = cmd.args["text"]
@@ -122,14 +165,35 @@ def consent(cmd, verdict, field, recording=False, query=None):
         return True
     if not field or field["role"] == "AXSecureTextField":
         return False
+    if field["app"] == "com.apple.finder":
+        if wire == "return":
+            return field["role"] == "AXTextField"
+        if wire in {"info", "space", "parent", "view1", "view2", "view3", "view4"}:
+            return True
     if field["app"] == "com.apple.calculator":
         return wire in {"return", "select", "delete", "view1", "view2", "view3", "view4"}
     return field["app"] in {
-        "com.apple.finder", "com.apple.Spotlight", "com.apple.TextEdit",
-        "com.apple.Notes", "com.apple.Preview", "com.apple.iWork.Pages",
-        "com.apple.iWork.Keynote", "com.apple.iWork.Numbers", "com.apple.QuickTimePlayerX",
-    } and wire in {"tab", "backtab", "arrowup", "arrowdown", "arrowleft", "arrowright",
-                   "select", "find", "open", "esc"}
+        "com.apple.finder",
+        "com.apple.Spotlight",
+        "com.apple.TextEdit",
+        "com.apple.Notes",
+        "com.apple.Preview",
+        "com.apple.iWork.Pages",
+        "com.apple.iWork.Keynote",
+        "com.apple.iWork.Numbers",
+        "com.apple.QuickTimePlayerX",
+    } and wire in {
+        "tab",
+        "backtab",
+        "arrowup",
+        "arrowdown",
+        "arrowleft",
+        "arrowright",
+        "select",
+        "find",
+        "open",
+        "esc",
+    }
 
 
 async def drive(task, grab, send, focus, stats, *, recording=False):
@@ -162,23 +226,32 @@ async def drive(task, grab, send, focus, stats, *, recording=False):
         field = await focus()
         ok = consent(cmd, v, field, recording, query)
         stats["confirmations"].append([cmd.verb, ok])
-        stats.setdefault("confirmation_details", []).append({
-            "operation": command(cmd) if cmd.verb == "press" else cmd.verb,
-            "app": field["app"] if field else None,
-            "forced": bool(v.force),
-        })
+        stats.setdefault("confirmation_details", []).append(
+            {
+                "operation": command(cmd) if cmd.verb == "press" else cmd.verb,
+                "app": field["app"] if field else None,
+                "forced": bool(v.force),
+            }
+        )
         return ok
 
     class GuestExecutor(Executor):
         async def _post_events(self, res):
             nonlocal query
+            # Keep modifier state in the official executor. Only the individual
+            # Finder click carries the flag, so a failed RPC cannot stick a key.
+            if (res.command.verb == "hold" and res.command.args["key"] in ("shift", "cmd")) or (
+                res.command.verb == "release" and res.command.args["key"] in ("shift", "cmd", "all")
+            ):
+                query = None
+                return await super()._post_events(res)
             if res.command.verb == "wait":
                 return await super()._post_events(res)
-            if res.command.verb == "scroll":
+            if res.command.verb == "scroll" and not self.held.keys:
                 event = next(e for e in res.events if e.kind == "scroll")
                 wire = f"wheel {int(event.x)} {int(event.y)} {event.dx} {event.dy}"
             else:
-                wire = command(res.command)
+                wire = command(res.command, self.held.keys)
             query = None
             target = await focus() if res.command.verb == "type" else None
             if not wire or stop.stopped or not await send(wire):

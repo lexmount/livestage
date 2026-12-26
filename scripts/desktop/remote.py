@@ -108,7 +108,9 @@ def valid(
 ):
     if not isinstance(cmd, str):
         return False
-    if direct and cmd in {"copy", "paste", "cut", "parent", "child", "folder"}:
+    if direct and cmd.startswith(("cmdclick ", "shiftclick ")):
+        return valid("click " + cmd.split(" ", 1)[1])
+    if direct and cmd in {"info", "switchapp", "copy", "paste", "cut", "parent", "child", "folder"}:
         return True
     if direct and recording and cmd in ("capturepanel", "stopcapture", "quickrecord"):
         return True
