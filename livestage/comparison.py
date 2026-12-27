@@ -102,7 +102,6 @@ def compare(study, section):
         if kind=="playback":
             summary.update(clips=len(rows),overlap=overlap,within1s=sum(t<=1000 for t in intervals["silence"]))
         result["performance"]["freefall"]=summary
-    result["observation"]=None
     return result
 
 

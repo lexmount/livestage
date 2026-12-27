@@ -13,9 +13,13 @@ output limit stays in the results.
 | macOSWorld | 217 | One clean clone per task, 4,096 tokens, 25 turns, 100 seconds |
 | OSWorld v2.1 | 108 | Linux target, 16,384 tokens, 200 turns, 600 seconds per phase |
 | Game Bench | 50 | Chinese page, seed 1, upstream 4,096-token budget and game clock |
-| Cekura | 84 | Gemini Live 1, 39 interruptions and 45 acknowledgements |
-| Full-Duplex-Bench actions | 498 | Gemini Live 1, 400 interruptions and 98 acknowledgements |
-| Full-Duplex-Bench audio | 400 | Gemini Live 1, recorded loopback and provider events |
+| Cekura | 84 | Gemini 4 Live, 39 interruptions and 45 acknowledgements |
+| Full-Duplex-Bench actions | 498 | Gemini 4 Live, 400 interruptions and 98 acknowledgements |
+| Full-Duplex-Bench audio | 400 | Gemini 4 Live, recorded loopback and provider events |
+
+All 982 live trials use one explicit [Freefall fallback](https://github.com/walidboulanouar/freefall/blob/v0.3.1/src/freefall/live/__init__.py).
+Gemini Live 1 reached its project quota. The 45 clips from that attempt
+are excluded. Keep separate output directories for different models.
 
 The desktop budgets allow longer action sequences. Earlier runs hit the
 600-token ceiling on both operating systems. In the timed game, animations
@@ -37,8 +41,8 @@ round() {
 round web
 round mac --tart "$TART" --machines "$MACHINES" --base "$BASE" --office "$OFFICE" --ssh "$SSH_HELPER"
 round ubuntu --host "$HOST" --plan "$PLAN" --checkout "$OSWORLD" --judge "$JUDGE" --ffmpeg "$FFMPEG"
-round actions
-LIVESTAGE_FOREGROUND=1 round audio
+round actions --route gemini-live:gemini-4-live
+LIVESTAGE_FOREGROUND=1 round audio --route gemini-live:gemini-4-live
 round game
 ```
 
@@ -53,10 +57,26 @@ For a Mac recovery, append one or more `--case UUID` arguments to the
 `round mac` command. Keep the original files and use a separate OUT when the
 adapter changes. A saved score never triggers a retry.
 
+## Publication
+
+Run the export once all seven inventories pass review. Supply a new file
+path. The baseline files in SITE/results define task IDs and reference
+scores. The export omits private recordings, prompts and provider messages.
+
+```sh
+"$C" -I scripts/export-freefall.py "$SITE" "$OUT" "$PLAN" "$NEW_FILE"
+"$C" -I -m livestage.cli reproduce "$SITE" "$NEW_REPORT"
+```
+
+For a separate voice directory add `--voice DIR` to export. For a guest
+adapter repair, add `--mac-recovery DIR` in chronological order. The latest
+capture replaces the earlier one regardless of outcome. Reproduction uses
+the evidence and checksum in the published site checkout.
+
 ## Pilot and component tests
 
 
-Use these commands for a **new cohort**. The published results use earlier builds.
+Use these commands for a **new cohort**. Keep pilots in separate directories.
 A pilot checks the product path and scoring on a few cases. It does not replace a leaderboard row.
 
 [Freefall's own evaluation](https://github.com/walidboulanouar/freefall/blob/v0.3.1/BENCHMARKS.md)
