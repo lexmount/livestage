@@ -121,13 +121,11 @@ def main():
         cwd=out,
         timeout=180 if a.pilot else 15000,
     )
-    logs = [json.loads(line) for line in (out / "log.jsonl").read_text().splitlines()]
-    if not any(x.get("frames", 0) > 0 for x in logs) or not any(x["kind"] == "event" for x in logs):
-        raise RuntimeError("No recorded frames or input")
-    if any(x["kind"] == "event_error" for x in logs):
-        raise RuntimeError("Browser input failed")
-    if not a.pilot and not json.loads((out / "record.json").read_bytes()):
-        raise RuntimeError("Incomplete game session")
+    from livestage.game_session import check_log, session_digest
+
+    check_log(out, pilot=a.pilot)
+    if not a.pilot:
+        (out / "completed.sha256").write_text(session_digest(out))
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ from . import games, interruption, osworld_results, performance
 from .freefall_profile import LUNA, REV
 from .studies import Study
 
+REVIEWED = "036c0176e702e50027a42161d90d69b99847794b291ba21cdce2d6883ad74964"
+
 FILES = {
     "standalone": 260,
     "mac-desktop": 217,

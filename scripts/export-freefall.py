@@ -2,13 +2,14 @@
 
 import argparse
 import hashlib
+import runpy
 import json
 from pathlib import Path
 
-from harness.record_io import canonical_json_sha256
+from harness.record_io import canonical_json_sha256, file_sha256
 
 from livestage import cohort, interruption, osworld, osworld_results, playback
-from livestage.comparison import FILES, compare, inventory, validate
+from livestage.comparison import FILES, REVIEWED, compare, inventory, validate
 from livestage.desktop_evidence import WITHDRAWN
 from livestage.freefall_profile import LUNA, REV, STT
 from livestage.studies import Study
@@ -20,7 +21,25 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def cached(path, profile, key, source):
+def browser_revision():
+    # Same ordered inputs as browser_live. Editing that module changes its own revision.
+    return canonical_json_sha256(
+        [
+            file_sha256(Path(cohort.__file__).with_name(f))
+            for f in (
+                "Launcher.swift",
+                "browser_trial.py",
+                "freefall_profile.py",
+                "browser_live.py",
+                "miniwob.py",
+                "batch.py",
+                "worker.py",
+            )
+        ]
+    )
+
+
+def cached(path, profile, key, source, revision, reviewed=None):
     row = read(path)
     digest = row.pop("digest")
     validate(digest == canonical_json_sha256(row, allow_nan=False), "Changed capture")
@@ -28,10 +47,12 @@ def cached(path, profile, key, source):
         row["binding"] == canonical_json_sha256([row["revision"], profile, key, source]),
         "Different input or profile",
     )
+    validate(row["revision"] == revision or digest == reviewed, "Stale worker")
     return row["result"], digest
 
 
-def web(root, study):
+def web(root, study, approved):
+    revision = browser_revision()
     audio = cohort.recordings()
     for key, row in inventory(study):
         arm, i = row["arm"], row["id"]
@@ -54,7 +75,9 @@ def web(root, study):
             max_seconds=60,
         )
         source = audio[i] if spoken else study.data["html"][i]
-        r, digest = cached(root / "web" / arm / (i + ".json"), profile, i, source)
+        r, digest = cached(
+            root / "web" / arm / (i + ".json"), profile, i, source, revision, approved.get(key)
+        )
         validate(
             r["model"] == LUNA
             and r["id"] == i
@@ -71,7 +94,8 @@ def web(root, study):
         )
 
 
-def mac(roots, study):
+def mac(roots, study, approved):
+    build = runpy.run_path(str(Path(__file__).parent / "desktop/remote.py"))["build_profile"]
     for key, row in inventory(study):
         folder = Path("mac") / row["edition"].removesuffix("-1") / "freefall"
         candidates = [root / folder / (key + ".json") for root in roots]
@@ -95,6 +119,10 @@ def mac(roots, study):
             and (cfg["fps"], cfg["max_tokens"], cfg["max_turns"], cfg["max_seconds"])
             == (4, 4096, 25, 100),
             "Different guest or task",
+        )
+        validate(
+            cfg == build(folder.parts[1], "freefall", official=True) or approved.get(key) == digest,
+            "Stale guest worker",
         )
         metrics = d["metrics"]
         validate(metrics["capture"]["kept"] > 0, "Missing Mac display")
@@ -152,11 +180,9 @@ def sound(root, study):
 def actions(root, study, suite):
     profile, revision, _ = interruption.versions("freefall", suite, route=VOICE)
     for key, row in inventory(study):
-        validate(
-            read(root / suite / "freefall" / (key + ".json"))["revision"] == revision,
-            "Changed Live runner",
+        x, digest = cached(
+            root / suite / "freefall" / (key + ".json"), profile, key, row["sha"], revision
         )
-        x, digest = cached(root / suite / "freefall" / (key + ".json"), profile, key, row["sha"])
         validate(x["backend"] == VOICE and x["capture"]["kept"] > 0, "Different Live session")
         yield (
             key,
@@ -183,10 +209,32 @@ def actions(root, study, suite):
 
 def game(root):
     path = root / "game"
+    from livestage.game_session import check_log, session_digest
+
+    check_log(path)
+    digest = session_digest(path)
+    receipt = path / "completed.sha256"
+    # The reviewed seed-1 session predates completion receipts.
+    validate(
+        digest
+        == (
+            receipt.read_text()
+            if receipt.exists()
+            else "6fbd5b95306a09d3df229b5dca1a9af85954439d5fbd498267a47ad3b4f76168"
+        ),
+        "Unverified game session",
+    )
     p = read(path / "profile.json")
     validate(
         p["freefall"] == REV
         and p["model"] == LUNA
+        and p["decider"] == "openai:" + LUNA
+        and p["suite"]
+        == file_sha256(path / "index.html")
+        == "65546f57c08500d12788b7f61b1da8cfadb4291e2abfe0169812895d80ebf08d"
+        and p["adapter"]
+        == file_sha256(path / "runner.py")
+        == "a9a0724fdaf52ee5c24e9f1f1d06851df22bf71ea28b44a4149abea9bdbdd02f"
         and p["tokens"] == 4096
         and p["language"] == "zh"
         and not p["pilot"]
@@ -219,11 +267,19 @@ def main():
     a = p.parse_args()
     voice = a.voice or a.root
     result = dict(revision=REV, planner=LUNA, live=VOICE, studies={})
+    # Only previously reviewed per-task digests qualify for historical compatibility.
+    prior = a.site / "results/freefall-031.json"
+    reviewed = {}
+    if prior.exists():
+        raw = prior.read_bytes()
+        if hashlib.sha256(raw).hexdigest() == REVIEWED:
+            reviewed = json.loads(raw)["studies"]
     for name in FILES:
+        approved = {k: v["trace"] for k, v in reviewed.get(name, {}).get("records", {}).items()}
         study = Study((a.site / "results" / (name + ".json")).read_bytes())
         records = {
-            "standalone": web(a.root, study),
-            "mac-desktop": mac([a.root, *a.mac_recovery], study),
+            "standalone": web(a.root, study, approved),
+            "mac-desktop": mac([a.root, *a.mac_recovery], study, approved),
             "osworld-v21": ubuntu(a.root, a.plan),
             "actions": actions(voice, study, "cekura"),
             "fdb-action": actions(voice, study, "fdb"),

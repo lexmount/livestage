@@ -120,7 +120,7 @@ def details(s, section, r, t):
 
 def build(site, out, inputs, digest):
     comparison.validate(
-        digest == "036c0176e702e50027a42161d90d69b99847794b291ba21cdce2d6883ad74964",
+        digest == comparison.REVIEWED,
         "The written findings require the reviewed cohort",
     )
     file = site / "results/freefall-031.json"
