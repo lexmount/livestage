@@ -183,10 +183,12 @@ class ActionResumeTests(unittest.TestCase):
             calls.append(cmd[-1])
             return calls != ["a"]
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(
-            sys, "argv", ["round", "actions", tmp, tmp, "--worker", sys.executable]
-        ), patch("livestage.interruption.inventory", return_value=["a","b"]), patch(
-            "livestage.interruption.events", return_value=["c"]
-        ), patch.dict(runner["main"].__globals__, run=run):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(sys, "argv", ["round", "actions", tmp, tmp, "--worker", sys.executable]),
+            patch("livestage.interruption.inventory", return_value=["a", "b"]),
+            patch("livestage.interruption.events", return_value=["c"]),
+            patch.dict(runner["main"].__globals__, run=run),
+        ):
             self.assertTrue(runner["main"]())
-        self.assertEqual(calls, ["a","b","c","a"])
+        self.assertEqual(calls, ["a", "b", "c", "a"])

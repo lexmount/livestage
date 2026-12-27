@@ -35,7 +35,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("tracks", help="List supported evidence editions as JSON")
     snapshot = commands.add_parser("snapshot", help="Validate evidence and export leaderboard data")
-    snapshot.add_argument("--comparison",type=Path)
+    snapshot.add_argument("--comparison", type=Path)
     snapshot.add_argument("files", nargs="+", type=Path)
     for key, (_, help_text) in COMMANDS.items():
         commands.add_parser(key, add_help=False, help=help_text)
@@ -52,7 +52,8 @@ def main():
 
         if args.comparison:
             from .comparison import load
-            results = [result for _, _, result in load(args.files,args.comparison)]
+
+            results = [result for _, _, result in load(args.files, args.comparison)]
         else:
             results = snapshots(args.files)
         print(json.dumps(results, ensure_ascii=False, allow_nan=False))

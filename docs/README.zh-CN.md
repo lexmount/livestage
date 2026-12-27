@@ -19,12 +19,12 @@
 ## 评测结果
 
 <p align="center">
-  <a href="https://livestage.lexmount.io/zh#overview-title"><img src="assets/results.svg" width="560" alt="Skydive 和 Freefall 的六项成绩对比。Skydive 在六项中均领先，游戏和 Mac 应用任务的差距最大。"></a>
+  <a href="https://livestage.lexmount.io/zh#overview-title"><img src="assets/results.svg" width="560" alt="Skydive 和 Freefall 的六项成绩对比。Skydive 在六项中均领先，全双工操作打断的差距最大。"></a>
 </p>
 
-2026 年 12 月 25 日 · OSWorld 显示百分制平均分，其余五项显示通过率。
+2026 年 12 月 27 日 · OSWorld 显示百分制平均分，其余五项显示通过率。
 
-**[完整榜单、报告与逐题记录](https://livestage.lexmount.io/zh#overview-title)** · [《Freefall vs Skydive》](https://yours.lexmount.cn/artifact-site/s/akkNHIVdQZv_)
+**[完整榜单、报告与逐题记录](https://livestage.lexmount.io/zh#overview-title)** · [《Freefall vs Skydive》](https://yours.lexmount.cn/artifact-site/s/yIKQMdPi634m)
 
 ## 面向 Agent 的入口
 
@@ -69,7 +69,7 @@ uv pip install --python .venv/controller/bin/python -r workflow.txt .
 .venv/controller/bin/python -I scripts/reproduce.py ../livestage-site ../reports
 ```
 
-汇总数据在 `../reports/summary.json`，各项中文报告在 `../reports/<study>/zh/index.html`。这一步核对的是已有记录的判分。想知道产品现在的表现，需要重新做[实机评测](#实机评测)。[更多复现说明](reproduce.md)
+汇总数据在 `../reports/summary.json`，中文报告在 `../reports/index.html`。[查看 Freefall 0.3.1 配置](freefall.md)。这一步核对的是已有记录的判分。想知道产品现在的表现，需要重新做[实机评测](#实机评测)。[更多复现说明](reproduce.md)
 
 ## 评测方向
 

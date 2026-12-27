@@ -76,7 +76,14 @@ def reproduce(site, output, *, baseline=False):
             if hashlib.sha256(raw).hexdigest() != expected:
                 raise ValueError(f"Different study at {source}. Check the livestage-site revision.")
             summary[name] = dict(sha256=expected, **totals(Study(raw)))
-            print(name, summary[name], flush=True)
+            print(name, "reference verified", flush=True)
+        if not baseline and metadata.exists():
+            digest = json.loads(metadata.read_bytes()).get("comparisonSha256")
+            if digest or (site / "results/freefall-031.json").exists():
+                from .round_report import build
+                build(site, stage, inputs, digest)
+                stage.rename(output)
+                return
         for name in summary:
             paired.build(site / "results" / (name + ".json"), stage / name)
             for lang in ("en", "zh"):

@@ -19,12 +19,12 @@
 ## Results
 
 <p align="center">
-  <a href="https://livestage.lexmount.io/#overview-title"><img src="https://raw.githubusercontent.com/lexmount/livestage/main/docs/assets/results.svg" width="560" alt="Skydive leads Freefall on all six shared benchmarks, with the widest gaps in games and Mac app tasks."></a>
+  <a href="https://livestage.lexmount.io/#overview-title"><img src="https://raw.githubusercontent.com/lexmount/livestage/main/docs/assets/results.svg" width="560" alt="Skydive leads Freefall on all six shared benchmarks, with the widest gap on the Full-Duplex-Bench action test."></a>
 </p>
 
-Dec 25, 2026 · OSWorld shows the mean score out of 100. The other five axes show pass rates.
+Dec 27, 2026 · OSWorld shows the mean score out of 100. The other five axes show pass rates.
 
-**[Full leaderboard, reports and trial records](https://livestage.lexmount.io/#overview-title)** · [Freefall vs. Skydive](https://yours.page/s/XEw5CvmHiuOE)
+**[Full leaderboard, reports and trial records](https://livestage.lexmount.io/#overview-title)** · [Freefall vs. Skydive](https://yours.lexmount.cn/artifact-site/s/yIKQMdPi634m)
 
 ## For agents
 
@@ -44,7 +44,7 @@ Install and use the LiveStage evaluation skill at https://github.com/lexmount/li
 
 ## Quickstart
 
-With Python 3.11 or newer, install LiveStage from [PyPI](https://pypi.org/project/livestage/) and build a report from published trial records:
+With Python 3.11 or newer, install LiveStage from [PyPI](https://pypi.org/project/livestage/) and build a report from the previous round:
 
 ```sh
 pip install livestage
@@ -69,7 +69,7 @@ uv pip install --python .venv/controller/bin/python -r workflow.txt .
 .venv/controller/bin/python -I scripts/reproduce.py ../livestage-site ../reports
 ```
 
-`../reports/summary.json` holds the counts. Each study has a report at `../reports/<study>/en/index.html`. This confirms how the saved trials were scored. To see how an agent performs today, start a [new live run](#prepare-a-new-live-run). [More on reproducing results](https://github.com/lexmount/livestage/blob/main/docs/reproduce.md)
+`../reports/summary.json` holds the counts. Open `../reports/english.html` for all seven studies. See [Freefall 0.3.1 settings](docs/freefall.md). This confirms how the saved trials were scored. To see how an agent performs today, start a [new live run](#prepare-a-new-live-run). [More on reproducing results](https://github.com/lexmount/livestage/blob/main/docs/reproduce.md)
 
 ## Evaluation tracks
 

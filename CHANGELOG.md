@@ -1,5 +1,11 @@
 # LiveStage releases
 
+## 0.6.0 (minor)
+
+Run Freefall 0.3.1 across seven studies and compare the results with earlier
+trials. The offline report covers both languages and links each score to its
+task records. See [Freefall settings and commands](docs/freefall.md).
+
 ## 0.5.2 (patch)
 
 Live OSWorld trials wait for the Ubuntu desktop before handing control to the

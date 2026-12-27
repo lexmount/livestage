@@ -11,8 +11,13 @@ from .freefall_profile import LUNA, REV
 from .studies import Study
 
 FILES = {
-    "standalone":260,"mac-desktop":217,"osworld-v21":108,"game-bench":50,
-    "actions":84,"fdb-action":498,"fdb-acoustic":400,
+    "standalone": 260,
+    "mac-desktop": 217,
+    "osworld-v21": 108,
+    "game-bench": 50,
+    "actions": 84,
+    "fdb-action": 498,
+    "fdb-acoustic": 400,
 }
 
 
@@ -21,7 +26,7 @@ def inventory(study):
         if study.kind == "desktop" and not row["done"]:
             continue
         key = row["id"]
-        if study.kind in ("browser","playback"):
+        if study.kind in ("browser", "playback"):
             key = row["arm"] + "/" + key
         yield key, row
 
@@ -42,80 +47,141 @@ def compare(study, section):
     validate(section["baseline"] == study.digest, "Wrong baseline")
     rows = section["records"]
     targets = list(inventory(study))
-    validate(len(rows)==len(targets) and set(rows)=={key for key,_ in targets},"Different tasks")
+    validate(
+        len(rows) == len(targets) and set(rows) == {key for key, _ in targets}, "Different tasks"
+    )
+    validate(len({r["trace"] for r in rows.values()}) == len(rows), "Reused evidence")
     result = study.snapshot()
     kind = study.kind
     intervals = {}
+
     def add(name, value):
-        intervals.setdefault(name,[])
+        intervals.setdefault(name, [])
         if value is not None:
             intervals[name].append(value)
+
     overlap = 0
     points = 0
-    for (key,source), sample in zip(targets,result["samples"],strict=True):
+    for (key, source), sample in zip(targets, result["samples"], strict=True):
         record = rows[key]
-        validate(re.fullmatch(r"[0-9a-f]{64}",record["trace"]), "Missing trial digest")
+        validate(re.fullmatch(r"[0-9a-f]{64}", record["trace"]), "Missing trial digest")
         if kind == "ubuntu":
             trial = record["trial"]
-            osworld_results.check_trial(trial,"freefall")
-            live=key!="050"
-            validate(trial["max_tokens"]==16384 and ("input_mode" in trial)==live,"Different OSWorld input")
-            score=trial["score"]
-            add("first",trial["first_ms"])
-            add("session",trial["elapsed_ms"])
+            osworld_results.check_trial(trial, "freefall")
+            live = key != "050"
+            validate(
+                trial["max_tokens"] == 16384 and ("input_mode" in trial) == live,
+                "Different OSWorld input",
+            )
+            score = trial["score"]
+            add("first", trial["first_ms"])
+            add("session", trial["elapsed_ms"])
         elif kind == "games":
             game = record["level"]
-            validate(game["game"]==games.GAMES[int(key)-1][0] and game["state"] in ("pass","timeout","giveup"),"Invalid game state")
-            far=game["far"]
-            validate(type(far) in (float,int) and 0<=far<=1,"Invalid progress")
-            score=game["state"]=="pass"
-            points+=2 if score else far
+            validate(
+                game["game"] == games.GAMES[int(key) - 1][0]
+                and game["state"] in ("pass", "timeout", "giveup"),
+                "Invalid game state",
+            )
+            far = game["far"]
+            validate(type(far) in (float, int) and 0 <= far <= 1, "Invalid progress")
+            score = game["state"] == "pass"
+            points += 2 if score else far
         elif kind == "playback":
-            score=record["detected"]
-            state=record["status"]
-            validate(type(score) is bool and state in ("matched","no verified overlap","unmatched signal","no interrupt signal"),"Invalid playback")
-            if state!="no verified overlap":
-                validate(score,"Missing audio for overlap")
-                overlap+=1
-            validate((state=="matched")==("stop_ms" in record),"Inconsistent verified stop")
-            add("silence",timing(record,"stop_ms") if state=="matched" else None)
+            validate(
+                record["id"] == key
+                and record["backend"] == "gemini-live:gemini-4-live"
+                and record["revision"] == REV,
+                "Different playback source",
+            )
+            score = record["detected"]
+            state = record["status"]
+            validate(
+                type(score) is bool
+                and state
+                in ("matched", "no verified overlap", "unmatched signal", "no interrupt signal"),
+                "Invalid playback",
+            )
+            if state != "no verified overlap":
+                validate(score, "Missing audio for overlap")
+                overlap += 1
+            validate((state == "matched") == ("stop_ms" in record), "Inconsistent verified stop")
+            add("silence", timing(record, "stop_ms") if state == "matched" else None)
         elif kind == "action":
-            event=interruption.measure(record,source["arm"],source["offset"])
-            score=event["success"]
-            add("switch",event["red_ms"] if score and source["arm"]=="barge_in" else None)
+            event = interruption.measure(record, source["arm"], source["offset"])
+            score = event["success"]
+            add("switch", event["red_ms"] if score and source["arm"] == "barge_in" else None)
         elif kind == "browser":
             from .cohort import check_grade
+
             check_grade(record)
-            score=record["done"] and record["raw"]==1
-            add(source["arm"],record["elapsed_ms"])
+            score = record["done"] and record["raw"] == 1
+            add(source["arm"], record["elapsed_ms"])
         elif kind == "desktop":
-            validate(type(record["grade"]) is int and record["grade"] in (0,100),"Invalid Mac grade")
-            score=record["grade"]==100
-            add("first",timing(record,"first_ms") if record["first_ms"] is not None else None)
+            validate(
+                type(record["grade"]) is int and record["grade"] in (0, 100), "Invalid Mac grade"
+            )
+            score = record["grade"] == 100
+            add("first", timing(record, "first_ms") if record["first_ms"] is not None else None)
         else:
             raise ValueError("Unrecognized benchmark")
-        sample["freefall"]=score
-    if kind=="games":
-        result["points"]["freefall"]=math.floor(points*10+.5)/10
+        sample["freefall"] = score
+    if kind == "games":
+        result["points"]["freefall"] = math.floor(points * 10 + 0.5) / 10
     else:
-        summary=dict(costUsd=None,usage={},times={k:performance.distribution(v) for k,v in intervals.items()})
-        if kind=="playback":
-            summary.update(clips=len(rows),overlap=overlap,within1s=sum(t<=1000 for t in intervals["silence"]))
-        result["performance"]["freefall"]=summary
+        summary = dict(
+            costUsd=None,
+            usage={},
+            times={k: performance.distribution(v) for k, v in intervals.items()},
+        )
+        if kind == "action":
+            summary["usage"] = {
+                k: round(sum(r[k] for r in rows.values()), 2)
+                for k in ("frames", "audio_s", "tools")
+            }
+        if kind == "playback":
+            summary.update(
+                clips=len(rows),
+                overlap=overlap,
+                within1s=sum(t <= 1000 for t in intervals["silence"]),
+            )
+        result["performance"]["freefall"] = summary
+    if result.get("benchmark") == "cekura" and result.get("observation"):
+        note = result["observation"]
+        result["observation"] = {
+            "en": [
+                *note["en"][:-1],
+                "Skydive could click during the opening prompt. Freefall 0.3.1 and Glide could click once it ended. Glide ran on another Mac.",
+            ],
+            "zh": [
+                *note["zh"][:-1],
+                "Skydive 在开场指令播放时即可点击。Freefall 0.3.1 和 Glide 在播放结束后才可点击。Glide 在另一台 Mac 上运行。",
+            ],
+        }
     return result
 
 
 def load(paths, file):
-    paths=list(map(Path,paths))
-    raw=Path(file).read_bytes()
-    data=json.loads(raw)
-    validate(data["revision"]==REV and data["planner"]==LUNA and data["live"]=="gemini-live:gemini-4-live","Unknown release")
-    sections=data["studies"]
-    validate(set(sections)==set(FILES) and len(paths)==len(FILES) and {p.stem for p in paths}==set(FILES),"Incomplete comparison")
+    paths = list(map(Path, paths))
+    raw = Path(file).read_bytes()
+    data = json.loads(raw)
+    validate(
+        data["revision"] == REV
+        and data["planner"] == LUNA
+        and data["live"] == "gemini-live:gemini-4-live",
+        "Unknown release",
+    )
+    sections = data["studies"]
+    validate(
+        set(sections) == set(FILES)
+        and len(paths) == len(FILES)
+        and {p.stem for p in paths} == set(FILES),
+        "Incomplete comparison",
+    )
     for path in paths:
-        study=Study(path.read_bytes())
-        section=sections[path.stem]
-        validate(len(section["records"])==FILES[path.stem],"Incomplete benchmark")
-        result=compare(study,section)
-        result["comparisonSha256"]=hashlib.sha256(raw).hexdigest()
-        yield study,section,result
+        study = Study(path.read_bytes())
+        section = sections[path.stem]
+        validate(len(section["records"]) == FILES[path.stem], "Incomplete benchmark")
+        result = compare(study, section)
+        result["comparisonSha256"] = hashlib.sha256(raw).hexdigest()
+        yield study, section, result

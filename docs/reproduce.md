@@ -15,8 +15,8 @@ uv pip install --python .venv/controller/bin/python -r workflow.txt .
 .venv/controller/bin/python -I scripts/reproduce.py ../livestage-site ../reports
 ```
 
-Open `../reports/summary.json` for counts and `../reports/<study>/en/index.html`
-or `zh/index.html` for case details. Choose a new output directory each time.
+Open `../reports/summary.json` for counts and `../reports/english.html`
+or `../reports/index.html` for case details. Choose a new output directory each time.
 For the dashboard, run `npm ci && npm run build` in the site checkout with Node 22.13+.
 The dashboard links to the public reports on Yours. The copies in
 `../reports` open offline.
@@ -27,10 +27,10 @@ to rescore its public details offline. The [Play Games track](https://livestage.
 shows the clear rate. The Game Bench score also credits partial progress.
 The source gives the date, language and seed of each run but omits the Skydive build and the raw recordings.
 
-In the paired studies, Skydive and Freefall each have 1,567 trials. Glide has 260, all on MiniWoB++. The desktop study covers 217 of the 231 English
+In the paired studies, Skydive and Freefall each have 1,617 trials. The site pairs the earlier records with `results/freefall-031.json`. [Freefall settings](freefall.md). The desktop study covers 217 of the 231 English
 tasks. The audio study uses published acoustic observations and trace hashes.
 It measures output detection separately from verified stops. A null stop rate
-means no speech was detected. The five videos show separate example runs.
+means no speech was detected. The seven videos show separate example runs.
 
 ## Rebuild the MiniWoB++ comparison
 
