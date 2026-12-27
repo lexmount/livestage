@@ -134,9 +134,12 @@ class DecisionCounts:
 
     def __init__(self):
         self.counts = Counter()
+        self.blanks = []
 
     def event(self, type_, **fields):
-        if type_ == "decision_failure":
+        if type_ == "blank_turn":
+            self.blanks.append(dict(output_tokens=fields["output_tokens"], retry=fields["retry"]))
+        elif type_ == "decision_failure":
             reason = fields["reason"]
             self.counts[reason] += 1
             if fields["retry"]:
@@ -255,6 +258,9 @@ async def run(a, uid, gate, prepare, released):
 
     sys.path.insert(0, str(a.launcher.resolve().parent))
     import ubuntu_executor as remote
+
+    if a.official and getattr(remote, "BLANK_RETRY_LIMIT", None) != 1:
+        raise RuntimeError("Rebuild the OSWorld worker with scripts/osworld-build.sh")
 
     plan = json.loads(a.plan.read_bytes())
     if not os.getenv("OPENAI_API_KEY"):
@@ -600,6 +606,7 @@ async def run(a, uid, gate, prepare, released):
         if not sky:
             result["max_tokens"] = a.tokens if a.official else 16384
             if a.official:
+                result["blank_turns"] = decisions.blanks
                 result["freefall_revision"] = a.official
                 result["platform"] = "linux"
                 result["display_mode"] = "live" if a.live else "action_snapshots"
@@ -685,6 +692,8 @@ if __name__ == "__main__":
             if not file.exists():
                 continue
             saved=json.loads(file.read_bytes())
+            if args.official and "blank_turns" not in saved:
+                parser.error("Use a new directory for blank-turn recovery")
             if saved.get("freefall_revision",False)!=args.official or (args.official and (saved.get("max_tokens")!=args.tokens or saved.get("platform")!="linux")):
                 parser.error("Use a separate output for each Freefall version")
     plan = json.loads(args.plan.read_bytes())

@@ -1,5 +1,12 @@
 # LiveStage releases
 
+## 0.6.1 (patch)
+
+Freefall records when each Live tool batch starts and finishes relative to
+the interruption. Desktop lock conflicts invalidate the trial. OSWorld
+can recover once from a completed planner turn with no text. Published
+scores stay unchanged. See [the diagnostic cases](docs/freefall.md#diagnostic-cases).
+
 ## 0.6.0 (minor)
 
 Run Freefall 0.3.1 across seven studies and compare the results with earlier

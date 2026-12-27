@@ -165,7 +165,13 @@ def main():
     os.umask(0o077)
     root, out = a.inputs, a.out
     out.mkdir(parents=True, exist_ok=True)
-    lock = out / ("audio.lock" if a.lane == "audio" else "desktop.lock")
+    # Freefall serializes actions across the entire user account, even for
+    # separate browser contexts and remote guests in different output roots.
+    lock = out / "audio.lock"
+    if a.lane != "audio":
+        directory = Path.home() / ".cache" / "livestage"
+        directory.mkdir(parents=True, exist_ok=True)
+        lock = directory / "freefall-desktop.lock"
     ctl = [sys.executable, "-I", "-m"]
     w = ["--worker", a.worker]
     live = w + ["--route", a.route or LIVE]

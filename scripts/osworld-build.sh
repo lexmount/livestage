@@ -15,7 +15,7 @@ sed -e 's/embedded remote Mac/embedded remote Ubuntu desktop/' \
     from livestage.osworld_live import osworld_brain, osworld_planner, osworld_decider
 ' \
     -e 's/brain = Brain(/brain = osworld_brain(Brain)(/' \
-    -e 's/provider=OpenAIResponses(/provider=osworld_planner(OpenAIResponses)(/' \
+    -e 's/provider=OpenAIResponses(/provider=osworld_planner(OpenAIResponses, telemetry, recover_empty=linux)(/' \
     -e 's/d = LocalDecider()/d = osworld_decider(OpenAIDecisions, telemetry)()/' \
     -e 's/async def free(page, request):/async def free(page, request, *, relay, confirm=None, observe=None, telemetry=None, tokens=16384, linux=False):/' \
     -e '/^    async def frame():$/a\
@@ -44,3 +44,5 @@ grep -Fq 'SafetyGate(d, live=True, confirm=confirm, **target)' "$out/ubuntu_exec
 grep -q 'return await observe(page, ring, clock)' "$out/ubuntu_executor.py"
 grep -q 'await relay(result, self.held.keys)' "$out/ubuntu_executor.py"
 grep -q 'd = osworld_decider(OpenAIDecisions, telemetry)()' "$out/ubuntu_executor.py"
+grep -Fq 'osworld_planner(OpenAIResponses, telemetry, recover_empty=linux)' "$out/ubuntu_executor.py"
+echo 'BLANK_RETRY_LIMIT = 1' >> "$out/ubuntu_executor.py"

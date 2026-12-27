@@ -149,9 +149,12 @@ def ubuntu(root, plan):
         ),
         "Incomplete OSWorld",
     )
+    recovery = set()
     for key in osworld_results.IDS:
         path = folder / "freefall" / key
         d = read(path / "result.json")
+        recovery.add("blank_turns" in d)
+        validate(len(recovery) == 1, "Mixed OSWorld blank-turn policies")
         validate(
             d["freefall_revision"] == REV
             and d["platform"] == "linux"
@@ -177,11 +180,11 @@ def sound(root, study):
         yield key, record
 
 
-def actions(root, study, suite):
+def actions(root, study, suite, approved):
     profile, revision, _ = interruption.versions("freefall", suite, route=VOICE)
     for key, row in inventory(study):
         x, digest = cached(
-            root / suite / "freefall" / (key + ".json"), profile, key, row["sha"], revision
+            root / suite / "freefall" / (key + ".json"), profile, key, row["sha"], revision, approved.get(key)
         )
         validate(x["backend"] == VOICE and x["capture"]["kept"] > 0, "Different Live session")
         yield (
@@ -281,8 +284,8 @@ def main():
             "standalone": web(a.root, study, approved),
             "mac-desktop": mac([a.root, *a.mac_recovery], study, approved),
             "osworld-v21": ubuntu(a.root, a.plan),
-            "actions": actions(voice, study, "cekura"),
-            "fdb-action": actions(voice, study, "fdb"),
+            "actions": actions(voice, study, "cekura", approved),
+            "fdb-action": actions(voice, study, "fdb", approved),
             "fdb-acoustic": sound(voice, study),
             "game-bench": game(a.root),
         }[name]

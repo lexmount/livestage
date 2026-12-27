@@ -63,6 +63,15 @@ async def check(root):
             assert (await deliver("click 250 380"))["ok"]
             assert not (await deliver("press cmd+q"))["ok"]
             assert await page.evaluate("window.events.map(e=>e[1])") == ["Blue"]
+        with (
+            patch("freefall.live.agent.LiveAgent.start", new_callable=AsyncMock),
+            patch.dict("os.environ", OPENAI_API_KEY="offline"),
+        ):
+            legacy = (await freefall(page)).s
+            await page.evaluate("window.events = []")
+            await legacy.live_act(["click 250 380", "wait 500", "click 250 380"])
+            first, last = await page.evaluate("window.events")
+            assert first[1] == last[1] == "Blue" and last[0] - first[0] >= 490
         await browser.close()
         if result["raw"] != 1:
             raise RuntimeError(result)

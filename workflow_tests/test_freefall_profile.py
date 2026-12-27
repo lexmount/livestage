@@ -44,3 +44,45 @@ class FreefallTrial(unittest.TestCase):
                 terminal_outcome(error)
         self.assertEqual(terminal_outcome("the planner returned no text"), "empty_response")
         self.assertEqual(terminal_outcome("response.incomplete: max_output_tokens"), "output_limit")
+
+
+class LiveScheduling(unittest.TestCase):
+    def test_live_routes_use_a_single_acting_session(self):
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from livestage.interruption import run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(
+                product="freefall",
+                suite="fdb",
+                route=LIVE,
+                case=None,
+                audio=root,
+                output=root,
+                limit=2,
+                offline=False,
+            )
+            with (
+                patch(
+                    "livestage.interruption.inputs",
+                    side_effect=lambda _, items: dict.fromkeys(items, root),
+                ),
+                patch(
+                    "livestage.interruption.ThreadPoolExecutor",
+                    side_effect=AssertionError("parallel Freefall"),
+                ),
+                patch(
+                    "livestage.batch.replay",
+                    side_effect=lambda paths, *a, **kw: dict.fromkeys(paths, {}),
+                ),
+                patch(
+                    "livestage.interruption.measure",
+                    return_value={"success": False, "started": True},
+                ),
+            ):
+                self.assertEqual(len(run(args)), 2)

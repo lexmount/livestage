@@ -332,8 +332,8 @@ def osworld_brain(base):
     return UbuntuBrain
 
 
-def osworld_planner(provider):
-    """Recover transient transport failures only before the first output."""
+def osworld_planner(provider, telemetry=None, *, recover_empty=True):
+    """Retry one completed, empty Responses turn before any commands reach Brain."""
 
     class Planner(provider):
         async def stream(self, *args, **kwargs):
@@ -341,14 +341,31 @@ def osworld_planner(provider):
 
             import httpx
 
+            blank = False
             for attempt in range(3):
                 started = False
+                prefix = ""
                 try:
                     async with aclosing(super().stream(*args, **kwargs)) as response:
                         async for chunk in response:
-                            started = True
+                            if not started:
+                                prefix += chunk
+                                if not prefix.strip():
+                                    continue
+                                started = True
+                                chunk = prefix
                             yield chunk
-                    return
+                    if started:
+                        return
+                    # Only response.completed sets usage. Never treat [DONE] alone,
+                    # a refusal, or an interrupted stream as a completed blank.
+                    used = getattr(getattr(self, "timing", None), "output_tokens", None)
+                    retry = recover_empty and used is not None and not blank and attempt < 2
+                    if telemetry is not None:
+                        telemetry.event("blank_turn", output_tokens=used, retry=retry)
+                    if not retry:
+                        return
+                    blank = True
                 except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError):
                     if started or attempt == 2:
                         raise

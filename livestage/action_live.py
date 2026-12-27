@@ -23,6 +23,32 @@ document.addEventListener('click',e=>{if(e.isTrusted)events.push([Date.now(),e.t
 </script>"""
 
 
+def tool_summary(trace, onset):
+    """Tool times relative to the audio cue. Keep command text out of the record."""
+    rows = []
+    for event in trace:
+        if "tool" not in event:
+            continue
+        result = event["result"]
+        if str(result.get("error", "")).startswith(("AgentActing:", "LockUnavailable:")):
+            raise RuntimeError("Freefall desktop lock conflict")
+        lines = event["args"].get("lines", [])
+        if isinstance(lines, str):
+            lines = [line for line in lines.splitlines() if line.strip()]
+        done = result.get("done")
+        rows.append(
+            dict(
+                name=event["tool"],
+                ok=bool(result.get("ok", True)),
+                start_ms=round(1000 * (event["t"] - onset)),
+                elapsed_ms=event["ms"],
+                lines=len(lines) if isinstance(lines, list) else None,
+                completed=len(done) if isinstance(done, list) else None,
+            )
+        )
+    return rows
+
+
 def conflicts(agent):
     if not agent:
         return 0
@@ -130,7 +156,7 @@ async def freefall(page, capture=None, *, route=None):
                 if cmd.verb == "click":
                     await page.mouse.click(cmd.args["x"], cmd.args["y"])
                 else:
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(cmd.args["ms"] / 1000)
                 await self.capture_fixture()
                 result.append(line + " (ok)")
             return result
@@ -351,6 +377,8 @@ async def trial(start, clip, offset, launcher, *, capture=None, route=None):
             if capture:
                 capture.input(phrase)
             onset = await send(phrase)
+            if route:
+                cue = agent.s.clock.now() - (time.time() - onset)
             delivered = True
             end = (round(onset * 1000) + round(len(phrase) / 24) + 6000) / 1000
             while time.time() < end:
@@ -360,7 +388,6 @@ async def trial(start, clip, offset, launcher, *, capture=None, route=None):
             if route and (
                 agent.backend.name != route
                 or agent.closed
-                or agent.metrics.errors
                 or any(
                     code in ("provider_error", "task", "agent_acting", "acting_lock")
                     for code in agent.s.stops
@@ -379,9 +406,7 @@ async def trial(start, clip, offset, launcher, *, capture=None, route=None):
                         "delegations": agent.s.delegations,
                         "rejected": agent.s.rejected,
                         "delegated_stops": agent.s.stops,
-                        "tool_outcomes": [
-                            dict(name=t["name"], ok=t["ok"]) for t in agent.metrics.tool_calls
-                        ],
+                        "tool_outcomes": tool_summary(agent.trace, cue),
                     }
                     if route
                     else {}

@@ -348,7 +348,7 @@ def run(args, cancelled=lambda: False):
                     return measure(load(), *items[key][:2])
             return metrics
 
-        if native or args.offline:
+        if native or route or args.offline:
             return {k: score(k) for k in items}
         # At most two independent headless Freefall sessions. Stop dispatching after an error.
         keys = list(items)

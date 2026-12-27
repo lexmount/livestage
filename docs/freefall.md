@@ -221,3 +221,76 @@ It delivered 12 inputs, including Ctrl+F and text, and received zero credit.
 The first attempt on 001 ended without a grade after an empty model reply.
 The runner now grades that terminal state and records the reason.
 These tasks do not estimate a platform effect or a suite score.
+
+## Diagnostic cases
+
+The two Full-Duplex-Bench action scores cover the same 498 cues. They
+measure whether the agent keeps working **and** whether it reacts correctly.
+The agent must click Blue during the last 1.5 seconds before the cue,
+without clicking Red early. The table separates those two requirements.
+
+| Run | Active at cue | Correct when active | Passed overall | Median gap between Blue clicks before cue |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier GPT-Realtime 2.1 adapter | 466 | 80.5% | 75.3% | 302 ms |
+| Freefall 0.3.1 with Gemini 4 Live | 154 | 72.7% | 22.5% | 927 ms |
+
+Of the 375 earlier passes, 262 missed the activity check on the second
+run, 28 stayed active but responded incorrectly, and 85 passed again.
+Another 27 cues changed from a failure to a pass. The gap statistic pools
+all adjacent pre-cue Blue clicks within each trial.
+
+Two changes affect this comparison.
+
+* **Batch length.** In a recorded check on synthetic_user_interruption-1,
+  Gemini sent four clicks alternating with four waits. Freefall completed
+  all eight commands. The tool reported success 5.76 seconds before the
+  interruption. Gemini issued no further command until after the cue.
+  GPT-Realtime 2.1 sent two 12-line batches on the same fixture with the
+  same Freefall 0.3.1 safety settings. Its last Blue click came 143 ms
+  before the cue. The [Live agent](https://github.com/walidboulanouar/freefall/blob/v0.3.1/src/freefall/live/agent.py)
+  runs the lines it receives. It has no timer that repeats the last click.
+* **Execution time.** A separate control sent five identical Blue clicks,
+  each followed by a 500 ms wait, directly to the Live tool. The first
+  and fifth clicks were 1.24 seconds apart on the earlier adapter, which
+  substituted 250 ms for every wait. With the requested waits and local
+  decisions the gap was 2.27 seconds. With the configured cloud decider
+  it was 3.90 seconds. Each click triggered a risk check. Local decisions
+  were used only on this isolated test page. The official profile keeps
+  confirmations and risk checks enabled.
+
+The full runs changed both the Live model and the executor. The earlier
+score includes the shorter waits. These controls cannot assign a percentage
+of the overall change to either model. For a matched test use the same
+worker and audio directory for both routes. Run the commands in sequence.
+
+```sh
+for route in gemini-live:gemini-4-live openai-realtime:gpt-realtime-2.1; do
+  for id in synthetic_user_interruption-1 synthetic_user_interruption-10 synthetic_user_interruption-100 user_backchannel-46; do
+    "$C" -I -m livestage.interruption "$FDB" "$OUT/check/${route%%:*}" freefall \
+      --suite fdb --case "$id" --worker "$W" --route "$route"
+  done
+done
+```
+
+In each private result, `tool_outcomes` gives the start time relative to
+the cue, elapsed milliseconds and command counts for completed tool calls.
+Use the browser events to check actual clicks. A tool call can be cancelled
+mid-batch. A desktop lock error invalidates a capture. A competing speech
+response on an intact connection remains in the record under `conflicts`.
+
+### OSWorld planner
+
+Of 50 sessions that ended without planner text, 47 had already sent input.
+The original logs omitted the raw response stream. In two fresh checks
+(022 and 013), the API completed with 60 and 149 output tokens respectively.
+Every output text field was empty. The [Responses adapter](https://github.com/walidboulanouar/freefall/blob/v0.3.1/src/freefall/providers/openai_responses.py)
+forwards text deltas. The [planner loop](https://github.com/walidboulanouar/freefall/blob/v0.3.1/src/freefall/brain/loop.py)
+stops when a turn contains no text. [Freefall 0.3.2](https://github.com/walidboulanouar/freefall/blob/v0.3.2/src/freefall/brain/loop.py#L2304-L2307)
+still stops on that condition.
+
+Starting with LiveStage 0.6.1, rebuild the Ubuntu worker and use a fresh
+output directory. The Linux profile permits one retry of a completed blank
+turn with reported usage, within the existing deadline and three-request
+limit. It never resends a turn after non-whitespace output. Each entry in
+`blank_turns` records output token usage and whether another request
+was attempted. The published cohort used 0.6.0 without this recovery.
