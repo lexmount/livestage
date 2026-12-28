@@ -42,6 +42,9 @@ def file_lock(path: Path):
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def guest_http(ip: str, endpoint: str, payload: dict | None = None, timeout: float = 30.0):
     url = f"http://{ip}:5000{endpoint}"
     if payload is None:
@@ -54,7 +57,7 @@ def guest_http(ip: str, endpoint: str, payload: dict | None = None, timeout: flo
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _NO_PROXY.open(req, timeout=timeout) as resp:
         return resp.read()
 
 
@@ -82,7 +85,7 @@ def upload_guest_file(ip: str, local_file: Path, guest_path: str, timeout: float
         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _NO_PROXY.open(req, timeout=timeout) as resp:
         if resp.status != 200:
             raise RuntimeError(f"Guest file upload failed ({resp.status}) for {guest_path}")
 
@@ -123,7 +126,7 @@ def probe_guest_cdp(ip: str, instruction: str) -> str:
     if _FORBIDS_CDP.search(instruction):
         return ""
     try:
-        with urllib.request.urlopen(f"http://{ip}:9222/json/version", timeout=2.5) as resp:
+        with _NO_PROXY.open(f"http://{ip}:9222/json/version", timeout=2.5) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
                 if isinstance(data, dict) and data.get("webSocketDebuggerUrl"):
@@ -133,28 +136,44 @@ def probe_guest_cdp(ip: str, instruction: str) -> str:
     return ""
 
 
+def _nonneg_int(value, *, cap: int | None = None) -> int:
+    if type(value) is not int or value < 0:
+        return 0
+    return min(value, cap) if cap is not None else value
+
+
 def invoke_adapter(
     adapter_cmd: str,
     *,
     product: str,
+    product_meta: dict,
+    profile: dict,
     task_id: str,
     instruction: str,
     guest_ip: str,
     guest_key: Path,
     guest_cdp: str,
     trace_dir: Path,
-    model: str,
-    reasoning_effort: str,
-    max_turns: int,
-    timeout_s: int,
 ) -> dict:
-    """Invoke an external product adapter with a minimal sanitized environment."""
+    """Invoke an external product adapter with resolved paths and deadline enforcement."""
+    trace_dir = trace_dir.resolve()
+    guest_key = guest_key.resolve()
+    found_cmd = shutil.which(adapter_cmd)
+    exec_path = str((Path(found_cmd) if found_cmd else Path(adapter_cmd)).resolve())
+    model = profile["model"]
+    reasoning_effort = profile["reasoning_effort"]
+    max_turns = profile["max_turns"]
+    timeout_s = profile["timeout_s"]
+
     request_file = trace_dir / "adapter_request.json"
     output_file = trace_dir / "agent_result.json"
     request_file.write_text(
         json.dumps(
             dict(
                 product=product,
+                product_name=product_meta["name"],
+                product_revision=product_meta["revision"],
+                product_repository=product_meta.get("repository"),
                 task_id=task_id,
                 instruction=instruction,
                 guest_ip=guest_ip,
@@ -185,24 +204,61 @@ def invoke_adapter(
             env[key] = os.environ[key]
 
     started = time.monotonic()
+    timed_out = False
+    proc = None
+    grace_s = min(5, max(1, timeout_s // 20))
     with tempfile.TemporaryDirectory() as sandbox_cwd:
-        proc = subprocess.run(
-            [adapter_cmd, str(request_file), str(output_file)],
-            cwd=sandbox_cwd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s + 60,
-            check=False,
+        try:
+            proc = subprocess.run(
+                [exec_path, str(request_file), str(output_file)],
+                cwd=sandbox_cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s + grace_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    wall_ms = max(1, round((time.monotonic() - started) * 1000))
+
+    if timed_out:
+        elapsed_ms = max(wall_ms, timeout_s * 1000 + 1)
+        salvaged = {}
+        if output_file.is_file() and not output_file.is_symlink():
+            with contextlib.suppress(OSError, ValueError):
+                loaded = json.loads(output_file.read_bytes())
+                if isinstance(loaded, dict):
+                    salvaged = loaded
+        in_tok = _nonneg_int(salvaged.get("input_tokens"))
+        timeout_payload = dict(
+            status="timeout",
+            turns=_nonneg_int(salvaged.get("turns"), cap=max_turns),
+            actions=_nonneg_int(salvaged.get("actions")),
+            elapsed_ms=elapsed_ms,
+            input_tokens=in_tok,
+            cache_read_tokens=_nonneg_int(salvaged.get("cache_read_tokens"), cap=in_tok),
+            output_tokens=_nonneg_int(salvaged.get("output_tokens")),
         )
-    elapsed_ms = max(1, round((time.monotonic() - started) * 1000))
-    if proc.returncode != 0 or not output_file.is_file():
-        raise RuntimeError(
-            f"Adapter exited with {proc.returncode}: {(proc.stderr or proc.stdout)[-400:]}"
+        output_file.write_text(
+            json.dumps(timeout_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
         )
+        return {**timeout_payload, "timed_out": True}
+
+    if proc is None or proc.returncode != 0 or not output_file.is_file():
+        code = None if proc is None else proc.returncode
+        tail = "" if proc is None else (proc.stderr or proc.stdout)[-400:]
+        raise RuntimeError(f"Adapter exited with {code}: {tail}")
     result = json.loads(output_file.read_bytes())
-    result.setdefault("elapsed_ms", elapsed_ms)
-    return result
+    if not isinstance(result, dict):
+        raise ValueError("Adapter output must be a JSON object")
+    reported_ms = result.get("elapsed_ms")
+    if reported_ms is not None and (type(reported_ms) is not int or reported_ms <= 0):
+        raise ValueError("Adapter reported an invalid elapsed_ms")
+    actual_ms = max(wall_ms, reported_ms) if reported_ms is not None else wall_ms
+    over_budget = actual_ms > timeout_s * 1000 or result.get("status") == "timeout"
+    return {**result, "elapsed_ms": actual_ms, "timed_out": over_budget}
 
 
 def utmctl(*args: str) -> str:
@@ -219,15 +275,15 @@ def run_single_trial(
     work: Path,
     runs_root: Path,
     product: str,
+    product_meta: dict,
+    profile: dict,
     trial_spec: dict,
     ov: dict | None,
     template_name: str,
     adapter_cmd: str,
-    model: str,
-    reasoning_effort: str,
-    max_turns: int,
-    timeout_s: int,
 ) -> None:
+    max_turns = profile["max_turns"]
+    timeout_s = profile["timeout_s"]
     uid = trial_spec["id"]
     task_file = upstream / trial_spec["path"]
     task_def = json.loads(task_file.read_bytes())
@@ -314,43 +370,48 @@ def run_single_trial(
         agent_out = invoke_adapter(
             adapter_cmd,
             product=product,
+            product_meta=product_meta,
+            profile=profile,
             task_id=uid,
             instruction=trial_spec["prompt"],
             guest_ip=ip,
             guest_key=guest_key,
             guest_cdp=cdp_url,
             trace_dir=trace_dir,
-            model=model,
-            reasoning_effort=reasoning_effort,
-            max_turns=max_turns,
-            timeout_s=timeout_s,
         )
         (trace_dir / "final.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
 
-        raw_wait = task_def.get("before_grading_delay_seconds")
-        wait_s = float(5 if raw_wait is None else raw_wait)
-        if wait_s > 0:
-            time.sleep(min(wait_s, 30.0))
-
-        up_score, _ = eval_bash_spec(ip, task_def.get("evaluator") or [])
-        if ov and "evaluator" in ov:
-            ver_score, ver_err = eval_bash_spec(ip, ov["evaluator"])
-            if ver_score is None:
-                raise RuntimeError(f"Verified override evaluator failed: {ver_err}")
+        over_budget = bool(agent_out.get("timed_out"))
+        if over_budget:
+            up_score = 0
+            ver_score = 0
+            status = "timeout"
         else:
-            if up_score is None:
-                raise RuntimeError("Upstream evaluator returned an execution error")
-            ver_score = up_score
+            raw_wait = task_def.get("before_grading_delay_seconds")
+            wait_s = float(5 if raw_wait is None else raw_wait)
+            if wait_s > 0:
+                time.sleep(min(wait_s, 30.0))
+
+            up_score, _ = eval_bash_spec(ip, task_def.get("evaluator") or [])
+            if ov and "evaluator" in ov:
+                ver_score, ver_err = eval_bash_spec(ip, ov["evaluator"])
+                if ver_score is None:
+                    raise RuntimeError(f"Verified override evaluator failed: {ver_err}")
+            else:
+                if up_score is None:
+                    raise RuntimeError("Upstream evaluator returned an execution error")
+                ver_score = up_score
+            status = str(agent_out.get("status") or "completed")
 
         agent_bytes = (trace_dir / "agent_result.json").read_bytes()
         trace_sha = hashlib.sha256(agent_bytes).hexdigest()
         trial = dict(
             score=int(ver_score),
             upstream_score=up_score,
-            status=str(agent_out.get("status") or "completed"),
+            status=status,
             turns=int(agent_out.get("turns") or 0),
             actions=int(agent_out.get("actions") or 0),
-            elapsed_ms=min(timeout_s * 1000, max(1, int(agent_out.get("elapsed_ms") or 1))),
+            elapsed_ms=int(agent_out["elapsed_ms"]),
             input_tokens=int(agent_out.get("input_tokens") or 0),
             cache_read_tokens=int(agent_out.get("cache_read_tokens") or 0),
             output_tokens=int(agent_out.get("output_tokens") or 0),
@@ -360,6 +421,8 @@ def run_single_trial(
         record = dict(
             release=macarena.EDITION,
             product=product,
+            product_meta=product_meta,
+            profile=profile,
             id=uid,
             category=trial_spec["category"],
             task_sha256=trial_spec["sha256"],
@@ -397,15 +460,79 @@ def run_single_trial(
             utmctl("delete", clone_name)
 
 
-def register_product(out_dir: Path, product: str, name: str, revision: str, repository: str | None):
+def resolve_profile(
+    out_dir: Path,
+    *,
+    model: str | None,
+    reasoning_effort: str | None,
+    max_turns: int | None,
+    timeout_s: int | None,
+) -> dict:
+    profile_path = out_dir / "profile.json"
+    if profile_path.is_file():
+        if profile_path.is_symlink():
+            raise ValueError("Invalid symlinked profile.json")
+        saved = macarena.check_profile(json.loads(profile_path.read_bytes()))
+        for key, given in (
+            ("model", model),
+            ("reasoning_effort", reasoning_effort),
+            ("max_turns", max_turns),
+            ("timeout_s", timeout_s),
+        ):
+            if given is not None and saved[key] != given:
+                raise ValueError(
+                    f"Run directory is bound to {key}={saved[key]!r}; refusing {given!r}"
+                )
+        return saved
+    created = macarena.check_profile(
+        dict(
+            model="deepseek-v4.1-flash-1214" if model is None else model,
+            reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
+            max_turns=60 if max_turns is None else max_turns,
+            timeout_s=1800 if timeout_s is None else timeout_s,
+        )
+    )
+    profile_path.write_text(
+        json.dumps(created, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return created
+
+
+def resolve_product(
+    out_dir: Path,
+    product: str,
+    name: str | None,
+    revision: str | None,
+    repository: str | None,
+) -> dict:
     meta_path = out_dir / "products.json"
     existing = json.loads(meta_path.read_bytes()) if meta_path.is_file() else {}
-    entry = {"name": name, "revision": revision}
+    if product in existing:
+        saved = existing[product]
+        macarena.check_product_meta(product, saved)
+        if revision is not None and saved["revision"] != revision:
+            raise ValueError(
+                f"Product {product!r} is bound to revision {saved['revision']}; refusing {revision}"
+            )
+        if name is not None and saved["name"] != name:
+            raise ValueError(
+                f"Product {product!r} is bound to name {saved['name']!r}; refusing {name!r}"
+            )
+        if repository is not None and saved.get("repository") != repository:
+            raise ValueError(f"Product {product!r} repository differs from saved registration")
+        return saved
+    if not revision:
+        raise ValueError(
+            f"--product-revision (40-char commit SHA) is required when registering {product!r}"
+        )
+    entry = {"name": name or macarena.LABELS.get(product, product), "revision": revision}
     if repository:
         entry["repository"] = repository
     macarena.check_product_meta(product, entry)
     existing[product] = entry
     meta_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return entry
 
 
 def main():
@@ -420,10 +547,10 @@ def main():
     parser.add_argument("--adapter-cmd", help="Executable adapter invoked per trial")
     parser.add_argument("--template", default=DEFAULT_TEMPLATE, help="Prepared stopped UTM name")
     parser.add_argument("--ids", nargs="+", help="Optional subset of task UUIDs to run")
-    parser.add_argument("--model", default="deepseek-v4.1-flash-1214")
-    parser.add_argument("--reasoning-effort", default="high")
-    parser.add_argument("--max-turns", type=int, default=60)
-    parser.add_argument("--timeout-s", type=int, default=1800)
+    parser.add_argument("--model", help="Model name (defaults to deepseek-v4.1-flash-1214 on init)")
+    parser.add_argument("--reasoning-effort", help="Reasoning effort (defaults to high on init)")
+    parser.add_argument("--max-turns", type=int, help="Turn budget (defaults to 60 on init)")
+    parser.add_argument("--timeout-s", type=int, help="Timeout in seconds (defaults to 1800)")
     parser.add_argument(
         "--offline",
         action="store_true",
@@ -433,27 +560,54 @@ def main():
     args = parser.parse_args()
 
     try:
+        upstream = args.upstream.resolve()
+        work = args.work.resolve()
+        output = args.output.resolve()
+        export_path = args.export.resolve() if args.export else None
+
         if args.offline:
-            macarena.check_checkout(args.upstream)
+            macarena.check_checkout(upstream)
             exported = macarena_results.export(
-                args.output,
+                output,
                 model=args.model,
                 reasoning_effort=args.reasoning_effort,
                 max_turns=args.max_turns,
                 timeout_s=args.timeout_s,
             )
             text = json.dumps(exported, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-            if args.export:
-                if args.export.exists():
-                    parser.error(f"Choose a new export path: {args.export}")
-                args.export.parent.mkdir(parents=True, exist_ok=True)
-                args.export.write_text(text, encoding="utf-8")
+            if export_path:
+                if export_path.exists():
+                    parser.error(f"Choose a new export path: {export_path}")
+                export_path.parent.mkdir(parents=True, exist_ok=True)
+                export_path.write_text(text, encoding="utf-8")
             else:
                 print(text, end="")
             return
 
-        args.output.mkdir(parents=True, exist_ok=True)
-        plan_file = args.output / "plan.json"
+        if not args.adapter_cmd:
+            parser.error("--adapter-cmd is required for live execution (or pass --offline)")
+        found_cmd = shutil.which(args.adapter_cmd)
+        cmd_candidate = Path(found_cmd) if found_cmd else Path(args.adapter_cmd)
+        adapter_path = str(cmd_candidate.resolve()) if cmd_candidate.is_file() else None
+        if not adapter_path or not os.access(adapter_path, os.X_OK):
+            parser.error(f"Adapter executable is unavailable: {args.adapter_cmd}")
+
+        output.mkdir(parents=True, exist_ok=True)
+        profile = resolve_profile(
+            output,
+            model=args.model,
+            reasoning_effort=args.reasoning_effort,
+            max_turns=args.max_turns,
+            timeout_s=args.timeout_s,
+        )
+        product_meta = resolve_product(
+            output,
+            args.product,
+            args.product_name,
+            args.product_revision,
+            args.product_repo,
+        )
+        plan_file = output / "plan.json"
         if plan_file.is_file():
             saved_plan = json.loads(plan_file.read_bytes())
             prods = list(saved_plan.get("products") or [])
@@ -462,52 +616,34 @@ def main():
         else:
             prods = [args.product]
 
-        current_plan = macarena.plan(args.upstream, tuple(prods))
+        current_plan = macarena.plan(upstream, tuple(prods))
         plan_file.write_text(
             json.dumps(current_plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
-        if args.product_revision:
-            register_product(
-                args.output,
-                args.product,
-                args.product_name or macarena.LABELS.get(args.product, args.product),
-                args.product_revision,
-                args.product_repo,
-            )
 
-        if not args.adapter_cmd:
-            parser.error("--adapter-cmd is required for live execution (or pass --offline)")
-        adapter_path = shutil.which(args.adapter_cmd) or (
-            str(Path(args.adapter_cmd).resolve()) if Path(args.adapter_cmd).is_file() else None
-        )
-        if not adapter_path or not os.access(adapter_path, os.X_OK):
-            parser.error(f"Adapter executable is unavailable: {args.adapter_cmd}")
-
-        runs_root = args.output / "runs"
+        runs_root = output / "runs"
         todo = macarena.pending(
             current_plan,
             runs_root,
             args.product,
             args.ids,
-            max_turns=args.max_turns,
-            timeout_s=args.timeout_s,
+            profile=profile,
+            product_meta=product_meta,
         )
         ov_map = macarena.overrides()
         by_id = {t["id"]: t for t in current_plan["trials"]}
         for uid in todo:
             run_single_trial(
-                upstream=args.upstream,
-                work=args.work,
+                upstream=upstream,
+                work=work,
                 runs_root=runs_root,
                 product=args.product,
+                product_meta=product_meta,
+                profile=profile,
                 trial_spec=by_id[uid],
                 ov=ov_map.get(uid),
                 template_name=args.template,
                 adapter_cmd=adapter_path,
-                model=args.model,
-                reasoning_effort=args.reasoning_effort,
-                max_turns=args.max_turns,
-                timeout_s=args.timeout_s,
             )
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.error(str(error))

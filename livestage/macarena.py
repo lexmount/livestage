@@ -129,6 +129,24 @@ def check_product_meta(product, meta):
         raise ValueError(f"Expected an HTTPS repository URL for {product}")
 
 
+def check_profile(profile):
+    keys = {"model", "reasoning_effort", "max_turns", "timeout_s"}
+    if not isinstance(profile, dict) or set(profile) != keys:
+        raise ValueError("Invalid MacArena execution profile")
+    if (
+        not isinstance(profile["model"], str)
+        or not profile["model"].strip()
+        or not isinstance(profile["reasoning_effort"], str)
+        or not profile["reasoning_effort"].strip()
+        or type(profile["max_turns"]) is not int
+        or profile["max_turns"] <= 0
+        or type(profile["timeout_s"]) is not int
+        or profile["timeout_s"] <= 0
+    ):
+        raise ValueError("Invalid MacArena execution profile values")
+    return profile
+
+
 def check_trial(record, *, max_turns=60, timeout_s=1800):
     keys = {
         "score",
@@ -163,7 +181,12 @@ def check_trial(record, *, max_turns=60, timeout_s=1800):
             raise ValueError(f"Invalid integer field: {field}")
     if record["turns"] > max_turns:
         raise ValueError("Turn count exceeds configured turn budget")
-    if not 0 < record["elapsed_ms"] <= timeout_s * 1000:
+    if record["status"] == "timeout":
+        if record["score"] != 0:
+            raise ValueError("Timed-out trial cannot receive task credit")
+        if record["elapsed_ms"] <= 0:
+            raise ValueError("Elapsed duration out of range")
+    elif not 0 < record["elapsed_ms"] <= timeout_s * 1000:
         raise ValueError("Elapsed duration out of range")
     if record["cache_read_tokens"] > record["input_tokens"]:
         raise ValueError("Cached tokens cannot exceed input tokens")
@@ -202,9 +225,25 @@ def plan(checkout, products=tuple(LABELS)):
     )
 
 
-def pending(plan_data, runs_root, product, ids=None, *, max_turns=60, timeout_s=1800):
+def pending(
+    plan_data,
+    runs_root,
+    product,
+    ids=None,
+    *,
+    profile=None,
+    product_meta=None,
+    max_turns=60,
+    timeout_s=1800,
+):
     """Return missing or infra-interrupted task IDs while preserving completed failures."""
     check_product_id(product)
+    if profile is not None:
+        check_profile(profile)
+        max_turns = profile["max_turns"]
+        timeout_s = profile["timeout_s"]
+    if product_meta is not None:
+        check_product_meta(product, product_meta)
     if (
         not isinstance(plan_data, dict)
         or plan_data.get("release") != EDITION
@@ -257,16 +296,31 @@ def pending(plan_data, runs_root, product, ids=None, *, max_turns=60, timeout_s=
         if saved.get("status") == "infra_failed":
             todo.append(uid)
             continue
+        saved_profile = check_profile(saved.get("profile"))
+        saved_meta = saved.get("product_meta")
+        check_product_meta(product, saved_meta)
+        if profile is not None and saved_profile != profile:
+            raise ValueError(f"Execution profile mismatch for {product} {uid}")
+        if product_meta is not None and saved_meta != product_meta:
+            raise ValueError(f"Product metadata mismatch for {product} {uid}")
+        if (
+            saved_profile["max_turns"] != max_turns
+            or saved_profile["timeout_s"] != timeout_s
+        ):
+            raise ValueError(f"Execution budget mismatch for {product} {uid}")
         trace_name = saved.get("trace_dir")
         if not isinstance(trace_name, str) or not trace_name:
             raise ValueError(f"Missing trace directory for {product} {uid}")
         trace_dir = (folder / trace_name).resolve()
         if trace_dir.parent != folder.resolve() or not trace_dir.is_dir():
             raise ValueError(f"Invalid trace path for {product} {uid}")
+        req_file = trace_dir / "adapter_request.json"
         agent_file = trace_dir / "agent_result.json"
         copy_file = trace_dir / "result.json"
         if (
-            not agent_file.is_file()
+            not req_file.is_file()
+            or req_file.is_symlink()
+            or not agent_file.is_file()
             or agent_file.is_symlink()
             or not copy_file.is_file()
             or copy_file.is_symlink()
@@ -274,10 +328,28 @@ def pending(plan_data, runs_root, product, ids=None, *, max_turns=60, timeout_s=
             or not (trace_dir / "final.png").is_file()
         ):
             raise ValueError(f"Incomplete trial evidence for {product} {uid}")
+        req = json.loads(req_file.read_bytes())
+        if (
+            not isinstance(req, dict)
+            or req.get("product") != product
+            or req.get("task_id") != uid
+            or req.get("product_name") != saved_meta["name"]
+            or req.get("product_revision") != saved_meta["revision"]
+            or req.get("product_repository") != saved_meta.get("repository")
+            or req.get("model") != saved_profile["model"]
+            or req.get("reasoning_effort") != saved_profile["reasoning_effort"]
+            or req.get("max_turns") != saved_profile["max_turns"]
+            or req.get("timeout_s") != saved_profile["timeout_s"]
+        ):
+            raise ValueError(f"Adapter request differs from recorded profile for {product} {uid}")
         if json.loads(copy_file.read_bytes()) != saved:
             raise ValueError(f"Result differs from trace copy for {product} {uid}")
         trial = saved.get("trial")
-        check_trial(trial, max_turns=max_turns, timeout_s=timeout_s)
+        check_trial(
+            trial,
+            max_turns=saved_profile["max_turns"],
+            timeout_s=saved_profile["timeout_s"],
+        )
         digest = hashlib.sha256(agent_file.read_bytes()).hexdigest()
         if digest != trial["trace"]:
             raise ValueError(f"Tampered agent evidence for {product} {uid}")

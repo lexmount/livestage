@@ -12,6 +12,7 @@ from .macarena import (
     REVISION,
     SOURCE,
     check_product_meta,
+    check_profile,
     check_trial,
     inventory,
     overrides,
@@ -116,25 +117,48 @@ def product_names(rows):
 def export(
     directory,
     *,
-    model="deepseek-v4.1-flash-1214",
-    reasoning_effort="high",
-    max_turns=60,
-    timeout_s=1800,
+    model=None,
+    reasoning_effort=None,
+    max_turns=None,
+    timeout_s=None,
 ):
-    """Assemble and validate a complete MacArena cohort from a live run directory."""
+    """Assemble and validate a complete MacArena cohort from saved execution evidence."""
     root = Path(directory)
-    plan_data = json.loads((root / "plan.json").read_bytes())
+    plan_file = root / "plan.json"
+    profile_file = root / "profile.json"
     meta_file = root / "products.json"
-    if not meta_file.is_file():
+    if not plan_file.is_file() or plan_file.is_symlink():
+        raise ValueError("Missing plan.json in run directory")
+    if not profile_file.is_file() or profile_file.is_symlink():
+        raise ValueError("Missing profile.json execution metadata in run directory")
+    if not meta_file.is_file() or meta_file.is_symlink():
         raise ValueError("Missing products.json metadata in run directory")
+    plan_data = json.loads(plan_file.read_bytes())
+    saved_profile = check_profile(json.loads(profile_file.read_bytes()))
+    for key, given in (
+        ("model", model),
+        ("reasoning_effort", reasoning_effort),
+        ("max_turns", max_turns),
+        ("timeout_s", timeout_s),
+    ):
+        if given is not None and saved_profile[key] != given:
+            raise ValueError(
+                f"Export {key}={given!r} differs from recorded profile {saved_profile[key]!r}"
+            )
     prods = json.loads(meta_file.read_bytes())
-    if list(prods) != plan_data.get("products"):
+    if not isinstance(prods, dict) or list(prods) != plan_data.get("products"):
         raise ValueError("products.json keys differ from plan.json products")
     for pid, meta in prods.items():
         check_product_meta(pid, meta)
     runs_root = root / "runs"
-    for pid in prods:
-        if pending(plan_data, runs_root, pid, max_turns=max_turns, timeout_s=timeout_s):
+    for pid, meta in prods.items():
+        if pending(
+            plan_data,
+            runs_root,
+            pid,
+            profile=saved_profile,
+            product_meta=meta,
+        ):
             raise ValueError(f"Incomplete MacArena cohort for {pid}")
 
     study_rows = []
@@ -157,10 +181,10 @@ def export(
         edition=EDITION,
         source=SOURCE,
         revision=REVISION,
-        model=model,
-        reasoning_effort=reasoning_effort,
-        max_turns=max_turns,
-        timeout_s=timeout_s,
+        model=saved_profile["model"],
+        reasoning_effort=saved_profile["reasoning_effort"],
+        max_turns=saved_profile["max_turns"],
+        timeout_s=saved_profile["timeout_s"],
         products=prods,
         rows=study_rows,
     )
@@ -258,7 +282,7 @@ def detail(r, t):
                 run["turns"],
                 run["actions"],
                 f"{run['elapsed_ms'] / 1000:.1f} s",
-                run["status"],
+                esc(run["status"]),
                 f"${_std_cost_usd(run):.4f}",
             ]
         )
@@ -297,8 +321,8 @@ def detail(r, t):
         lead=(
             f'<a href="tasks.html">← {t("All tasks", "全部任务")}</a>'
             f"<h1>{esc(r['label'])}</h1>"
-            f'<p><a href="{r["url"]}">{r["id"]}</a> · {esc(cat)} · '
-            f"Task SHA-256 <code>{r['task_sha256']}</code></p>"
+            f'<p><a href="{esc(r["url"])}">{esc(r["id"])}</a> · {esc(cat)} · '
+            f"Task SHA-256 <code>{esc(r['task_sha256'])}</code></p>"
             f"<p>{esc(r['prompt'])}</p>"
         ),
         comparison=table(
@@ -328,6 +352,8 @@ def sections(rows, t, digest):
     total = len(rows)
     sm = rows[0]["study_meta"]
     meta = rows[0]["meta"]
+    model_html = esc(sm["model"])
+    effort_html = esc(sm["reasoning_effort"])
 
     def heading(en, zh):
         return f"<h1>{t(en, zh)}</h1>"
@@ -341,7 +367,7 @@ def sections(rows, t, digest):
             for pid in pids
         ],
         title=t("Full credit across 49 native macOS tasks", "49 道 macOS 原生任务满分通过率"),
-        caption=f"{sm['model']} ({sm['reasoning_effort']}) · ≤{sm['max_turns']} " + t("turns", "回合"),
+        caption=f"{model_html} ({effort_html}) · ≤{sm['max_turns']} " + t("turns", "回合"),
     )
     groups = [
         (key, t(*pair), [r for r in rows if r["arm"] == key]) for key, pair in FAMILIES.items()
@@ -367,14 +393,14 @@ def sections(rows, t, digest):
     disclosure = (
         "<p>"
         + t(
-            "All four computer-use harnesses ran with the same model "
-            f"({sm['model']}, reasoning_effort={sm['reasoning_effort']}), up to {sm['max_turns']} "
-            "turns and 1,800 seconds per task on fresh 1920 × 1200 macOS Sequoia UTM clones. "
+            "All evaluated harnesses ran with the same model "
+            f"({model_html}, reasoning_effort={effort_html}), up to {sm['max_turns']} "
+            f"turns and {sm['timeout_s']:,} seconds per task on fresh 1920 × 1200 macOS Sequoia UTM clones. "
             "Each harness used its native macOS Accessibility and GUI action tools, so scores are "
             "not directly comparable to the 15-step screenshot-only baseline in the MacArena paper. "
             "Lexmount develops Lexmount CUA and Glide and maintains LiveStage.",
-            f"四套桌面智能体框架均锁定同一底座模型（{sm['model']}，reasoning_effort={sm['reasoning_effort']}）、"
-            f"单题最多 {sm['max_turns']} 回合与 1,800 秒时限，每题运行在全新克隆的 1920 × 1200 macOS Sequoia "
+            f"参评桌面智能体框架均锁定同一底座模型（{model_html}，reasoning_effort={effort_html}）、"
+            f"单题最多 {sm['max_turns']} 回合与 {sm['timeout_s']:,} 秒时限，每题运行在全新克隆的 1920 × 1200 macOS Sequoia "
             "UTM 虚拟机中。各系统均启用原生 macOS 辅助功能树与键鼠工具，因此不与 MacArena 原论文 15 步纯截图"
             "协议直接横向比较。Lexmount 开发 Lexmount CUA 与 Glide，也维护 LiveStage。",
         )
@@ -446,6 +472,82 @@ def sections(rows, t, digest):
         ]
         for cap in budgets
     ]
+    passed_by = {p: sum(r["runs"][p]["score"] for r in rows) for p in pids}
+    mean_ms_by = {p: sum(r["runs"][p]["elapsed_ms"] for r in rows) / total for p in pids}
+    mean_turns_by = {p: sum(r["runs"][p]["turns"] for r in rows) / total for p in pids}
+    ranked = sorted(pids, key=lambda p: (-passed_by[p], mean_ms_by[p]))
+    lead_id = ranked[0]
+    if len(pids) == 1:
+        findings_summary = (
+            "<p>"
+            + t(
+                f"{esc(names[lead_id])} passed {_rate(passed_by[lead_id], total)} across the "
+                f"{total} tasks, averaging {mean_turns_by[lead_id]:.1f} turns and "
+                f"{mean_ms_by[lead_id] / 1000:.1f} s per task.",
+                f"{esc(names[lead_id])} 在 {total} 道任务中通过 {_rate(passed_by[lead_id], total)}，"
+                f"单题平均 {mean_turns_by[lead_id]:.1f} 回合、耗时 {mean_ms_by[lead_id] / 1000:.1f} s。",
+            )
+            + "</p>"
+        )
+    else:
+        next_id = ranked[1]
+        all_pass = sum(1 for r in rows if all(r["runs"][p]["score"] == 1 for p in pids))
+        all_miss = sum(1 for r in rows if all(r["runs"][p]["score"] == 0 for p in pids))
+        split_cnt = total - all_pass - all_miss
+        findings_summary = (
+            "<p>"
+            + t(
+                f"{esc(names[lead_id])} achieved the highest score in this cohort at "
+                f"{_rate(passed_by[lead_id], total)} (mean {mean_turns_by[lead_id]:.1f} turns, "
+                f"{mean_ms_by[lead_id] / 1000:.1f} s), followed by {esc(names[next_id])} at "
+                f"{_rate(passed_by[next_id], total)}. Across all {total} tasks, {all_pass} passed "
+                f"on every evaluated system, {all_miss} failed on every system, and {split_cnt} "
+                "produced different outcomes across systems.",
+                f"在本批次参评系统中，{esc(names[lead_id])} 通过率为 {_rate(passed_by[lead_id], total)}"
+                f"（平均 {mean_turns_by[lead_id]:.1f} 回合、{mean_ms_by[lead_id] / 1000:.1f} s），"
+                f"其次为 {esc(names[next_id])} 的 {_rate(passed_by[next_id], total)}。全部 {total} 道任务中，"
+                f"所有系统均通过 {all_pass} 道、均未通过 {all_miss} 道、结果存在分歧 {split_cnt} 道。",
+            )
+            + "</p>"
+        )
+    diag_rows = []
+    for p in pids:
+        durs = sorted(r["runs"][p]["elapsed_ms"] for r in rows)
+        med_s = durs[len(durs) // 2] / 1000
+        full_cats = sum(
+            1
+            for _, _, items in groups
+            if items and sum(r["runs"][p]["score"] for r in items) == len(items)
+        )
+        completed_cnt = sum(1 for r in rows if r["runs"][p]["status"] == "completed")
+        capped_cnt = sum(1 for r in rows if r["runs"][p]["status"] == "max_turns")
+        timeout_cnt = sum(1 for r in rows if r["runs"][p]["status"] == "timeout")
+        diag_rows.append(
+            [
+                esc(names[p]),
+                f"{full_cats}/{len(groups)}",
+                completed_cnt,
+                capped_cnt,
+                timeout_cnt,
+                f"{med_s:.1f} s",
+            ]
+        )
+    findings_diag = (
+        "<h2>"
+        + t("Completion and termination profile", "完成度与结束状态分布")
+        + "</h2>"
+        + table(
+            [
+                t("System", "系统"),
+                t("100% categories", "满分分类数"),
+                t("Completed", "正常结束"),
+                t("Turn-capped", "达回合上限"),
+                t("Timed out", "超时结束"),
+                t("Median time", "中位耗时"),
+            ],
+            diag_rows,
+        )
+    )
     yield {
         "lead": heading("Where the harnesses diverged", "不同框架的分差来源"),
         "summary": (
@@ -454,25 +556,7 @@ def sections(rows, t, digest):
             + "</h2>"
             + table([t("Turn cap", "回合上限"), *[esc(names[p]) for p in pids]], curve_rows)
         ),
-        "findings": (
-            "<p>"
-            + t(
-                "Lexmount CUA combines structured macOS Accessibility grounding, bounded image "
-                "inspection and pre-delivery state verification, passing all 14 productivity tasks "
-                "and all 8 system-interface tasks. openJiuwen's Rust and Swift driver passed all 9 "
-                "advanced tasks at lower median latency, while losing points on multi-step Finder "
-                "and Automator workflows without post-action state verification. deepseek-harness "
-                "triggers recursive Accessibility tree walks that stall on complex document views. "
-                "NVIDIA NOCA's PyObjC controller hits 10-second WebKit Accessibility IPC timeouts "
-                "whenever Safari is open in the guest template.",
-                "Lexmount CUA 结合原生 macOS 辅助功能定位、局部高清截图裁剪与交付前成品状态复核，在 14 道生产力"
-                "任务和 8 道系统界面任务上全部满分通过。openJiuwen 的 Rust+Swift 驱动在 9 道高级应用题上全部通过且"
-                "中位耗时更短，但在缺少交付复核的跨步访达与自动操作题上失分。deepseek-harness 在复杂文档视图中"
-                "存在全树递归遍历耗时过长问题；NVIDIA NOCA 的 PyObjC 控制器在客机预开 Safari 时触发 WebKit "
-                "辅助功能 10 秒 IPC 阻塞。",
-            )
-            + "</p>"
-        ),
+        "findings": findings_summary + findings_diag,
         "notes": disclosure,
     }
 
@@ -499,7 +583,7 @@ def sections(rows, t, digest):
     proto_rows = [
         [
             esc(meta[p]["name"]),
-            f"<code>{meta[p]['revision'][:12]}</code>",
+            f"<code>{esc(meta[p]['revision'][:12])}</code>",
             (
                 f'<a href="{esc(meta[p]["repository"])}">{esc(meta[p]["repository"].removeprefix("https://github.com/"))}</a>'
                 if meta[p].get("repository")
@@ -519,11 +603,11 @@ def sections(rows, t, digest):
             + t(
                 f"Every trial boots a fresh APFS clone of the official MacArena Sequoia VM "
                 f"(1920 × 1200, clipboard sharing disabled), runs official setup via guest port 5000, "
-                f"routes all model calls to {sm['model']} ({sm['reasoning_effort']}) with a "
+                f"routes all model calls to {model_html} ({effort_html}) with a "
                 f"{sm['max_turns']}-turn and {sm['timeout_s']}-second cap, and runs the grader "
                 "inside the guest before destroying the clone.",
                 f"每道题均从已关机的官方 MacArena Sequoia 模板克隆独立 APFS 虚拟机副本（1920 × 1200，关闭剪贴板"
-                f"共享），经客机 5000 端口完成初始化后，将模型请求统一路由至 {sm['model']}（{sm['reasoning_effort']}），"
+                f"共享），经客机 5000 端口完成初始化后，将模型请求统一路由至 {model_html}（{effort_html}），"
                 f"限制最多 {sm['max_turns']} 回合与 {sm['timeout_s']} 秒，结束后在客机内执行判分并销毁克隆体。",
             )
             + "</p>"
@@ -552,7 +636,7 @@ def sections(rows, t, digest):
     all_st = sorted(set().union(*statuses.values()))
     status_table = table(
         [t("Exit status", "结束状态"), *[esc(names[p]) for p in pids]],
-        [[st, *[statuses[p][st] for p in pids]] for st in all_st],
+        [[esc(st), *[statuses[p][st] for p in pids]] for st in all_st],
     )
     yield {
         "summary": (
@@ -593,7 +677,7 @@ def sections(rows, t, digest):
             "--product openjiuwen --adapter-cmd /path/to/adapter</pre>"
         ),
         "notes": (
-            f'<p><a href="paired.json">paired.json</a> · SHA-256 <code>{digest}</code> · '
+            f'<p><a href="paired.json">paired.json</a> · SHA-256 <code>{esc(digest)}</code> · '
             '<a href="https://github.com/lexmount/livestage/tree/main/scripts/macarena">'
             + t("MacArena runner guide", "MacArena 复现指南")
             + "</a></p>"
@@ -605,9 +689,9 @@ def sections(rows, t, digest):
             heading("Edition macarena-1", "版本 macarena-1")
             + "<p>"
             + t(
-                f"Initial 49-task native macOS comparison across four harnesses on MacPaw/MacArena "
-                f"commit {REVISION[:7]} with {sm['model']}.",
-                f"基于 MacPaw/MacArena 提交 {REVISION[:7]} 与 {sm['model']} 的首版 49 题四框架受控评测。",
+                f"49-task native macOS evaluation on MacPaw/MacArena "
+                f"commit {REVISION[:7]} with {model_html} ({effort_html}).",
+                f"基于 MacPaw/MacArena 提交 {REVISION[:7]} 与 {model_html}（{effort_html}）的 49 题受控评测。",
             )
             + "</p>"
         ),
@@ -617,10 +701,10 @@ def sections(rows, t, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="Completed MacArena run directory")
-    parser.add_argument("--model", default="deepseek-v4.1-flash-1214")
-    parser.add_argument("--reasoning-effort", default="high")
-    parser.add_argument("--max-turns", type=int, default=60)
-    parser.add_argument("--timeout-s", type=int, default=1800)
+    parser.add_argument("--model", help="Optional check against recorded model")
+    parser.add_argument("--reasoning-effort", help="Optional check against recorded effort")
+    parser.add_argument("--max-turns", type=int, help="Optional check against recorded turn cap")
+    parser.add_argument("--timeout-s", type=int, help="Optional check against recorded timeout")
     args = parser.parse_args()
     try:
         payload = export(

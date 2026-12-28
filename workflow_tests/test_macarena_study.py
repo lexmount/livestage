@@ -128,3 +128,65 @@ class MacArenaStudyTests(unittest.TestCase):
             mutate(broken)
             with self.assertRaises(ValueError):
                 Study(json.dumps(broken).encode("utf-8"))
+
+    def test_report_escapes_html_metadata_and_derives_findings_from_cohort(self):
+        items = macarena.inventory()
+        custom = dict(
+            edition="macarena-1",
+            source=macarena.SOURCE,
+            revision=macarena.REVISION,
+            model='<img src=x onerror=alert(1)>',
+            reasoning_effort='<script>alert(2)</script>',
+            max_turns=25,
+            timeout_s=600,
+            products={
+                "custom-agent": {
+                    "name": "Custom Agent <v1>",
+                    "revision": "1111111111111111111111111111111111111111",
+                    "repository": "https://github.com/example/custom-agent",
+                }
+            },
+            rows=[
+                dict(
+                    id=item["id"],
+                    category=item["category"],
+                    task_sha256=item["sha256"],
+                    prompt=f"Task {idx + 1}",
+                    runs={
+                        "custom-agent": dict(
+                            score=0,
+                            upstream_score=0,
+                            status="timeout",
+                            turns=10,
+                            actions=15,
+                            elapsed_ms=605000,
+                            input_tokens=10000,
+                            cache_read_tokens=5000,
+                            output_tokens=500,
+                            trace=f"{idx + 5001:064x}",
+                        )
+                    },
+                )
+                for idx, item in enumerate(items)
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "custom.json"
+            src.write_text(json.dumps(custom), encoding="utf-8")
+            out = root / "report"
+            build(src, out)
+            for lang in ("en", "zh"):
+                for html_file in (out / lang).glob("*.html"):
+                    text = html_file.read_text(encoding="utf-8")
+                    self.assertNotIn("<img src=x", text)
+                    self.assertNotIn("<script>alert(2)</script>", text)
+                findings = (out / lang / "findings.html").read_text(encoding="utf-8")
+                self.assertIn("0/49 (0.0%)", findings)
+                self.assertIn("Custom Agent &lt;v1&gt;", findings)
+                self.assertIn("&lt;img src=x onerror=alert(1)&gt;", findings)
+                self.assertNotIn("openJiuwen", findings)
+                self.assertNotIn("deepseek-harness", findings)
+                self.assertNotIn("NVIDIA NOCA", findings)
+                self.assertNotIn("all 14", findings)
+                self.assertNotIn("all 9", findings)
