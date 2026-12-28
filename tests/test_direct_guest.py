@@ -144,6 +144,25 @@ class TargetCheck(unittest.TestCase):
             classify(template.replace('ns:showing="true"', 'ns:showing="false"') % "", 200, 45)
         )
 
+    def test_web_controls_cannot_impersonate_browser_chrome(self):
+        import runpy
+        from pathlib import Path
+
+        classify = runpy.run_path(
+            str(Path(__file__).resolve().parents[1] / "scripts/osworld-guest.py")
+        )["navigation_target"]
+        for role, name, cls in [
+            ("push-button", "Search", ""),
+            ("push-button", "Back", "BackButton"),
+            ("page-tab", "Home", "Tab"),
+            ("entry", "Address and search bar", "OmniboxViewViews"),
+        ]:
+            xml = f"""<desktop-frame><application name="Google Chrome"><frame active="true" class="BrowserRootView">
+            <document-web showing="true" screencoord="(0, 0)" size="(1024, 768)">
+            <{role} name="{name}" class="{cls}" showing="true" enabled="true" visible="true"
+            screencoord="(100, 20)" size="(140, 55)"/></document-web></frame></application></desktop-frame>"""
+            self.assertIsNone(classify(xml, 120, 40), name)
+
 
 class GuardedDispatch(unittest.TestCase):
     def test_changed_target_does_not_receive_click(self):
@@ -160,12 +179,20 @@ class GuardedDispatch(unittest.TestCase):
         env = Obj(controller=Obj(http_server="http://localhost"), action_history=[])
         execute = Mock()
         requests = Mock()
-        requests.get.return_value.json.return_value = {"AT": "<desktop/>"}
+        requests.get.return_value.json.side_effect = [
+            {
+                "AT": f"""<desktop-frame><application name="Google Chrome">
+                <frame active="true" class="BrowserRootView">
+                <page-tab name="{title}" showing="true" enabled="true" visible="true" class="Tab"
+                size="(256, 41)" screencoord="(98, 27)"/></frame></application></desktop-frame>"""
+            }
+            for title in ["First tab", "Replacement tab"]
+        ]
         with (
             patch.dict("sys.modules", {"requests": requests}),
             patch.dict(
                 interact.__globals__,
-                {"reply": Mock(), "navigation_target": Mock(side_effect=["browser_tab", None])},
+                {"reply": Mock()},
             ),
             patch("sys.stdin", io.StringIO('"inspect 120 40"\n"click 120 40"\n')),
         ):

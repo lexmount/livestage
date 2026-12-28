@@ -526,7 +526,11 @@ def interact(task, env, snap, execute, static_ports=()):
             try:
                 response = requests.get(env.controller.http_server + "/accessibility", timeout=4)
                 response.raise_for_status()
-                return navigation_target(response.json()["AT"], int(x), int(y), static_ports)
+                tree = response.json()["AT"]
+                kind = navigation_target(tree, int(x), int(y), static_ports)
+                # Keep the snapshot local. A replacement sharing the same role
+                # and bounds must not inherit the preceding approval.
+                return (kind, hashlib.sha256(tree.encode()).digest()) if kind else None
             except Exception as exc:
                 print("Target unavailable", type(exc).__name__, file=sys.stderr, flush=True)
                 return None
@@ -538,7 +542,7 @@ def interact(task, env, snap, execute, static_ports=()):
                 _, x, y = cmd.split()
                 target = inspect_target(x, y)
                 checked = (x, y, target) if target else None
-                reply(dict(target=target))
+                reply(dict(target=target[0] if target else None))
                 continue
             if checked and cmd != "grade":
                 x, y, target = checked
@@ -607,6 +611,8 @@ def navigation_target(xml, x, y, static_ports=()):
     ]
     if len(windows) != 1:
         return None
+    documents = list(windows[0].iter("document-web"))
+    web = {node for doc in documents for node in doc.iter()}
     local_nav = set()
     passive = False
     for field in windows[0].iter("entry"):
@@ -616,6 +622,8 @@ def navigation_target(xml, x, y, static_ports=()):
         )
         if (
             url
+            and field not in web
+            and len(documents) == 1
             and url[1] in static_ports
             and a.get("class") == "OmniboxViewViews"
             and a.get("showing") == "true"
@@ -630,7 +638,7 @@ def navigation_target(xml, x, y, static_ports=()):
             )
             local_nav = {
                 node
-                for area in windows[0].iter("landmark")
+                for area in documents[0].iter("landmark")
                 if props(area).get("tag") in {"aside", "nav"}
                 for node in area.iter()
             }
@@ -679,7 +687,7 @@ def navigation_target(xml, x, y, static_ports=()):
             continue
         if a.get("enabled") != "true" or a.get("visible") != "true":
             return None
-        if n.tag == "page-tab" and a.get("class") == "Tab" and y < 90:
+        if n not in web and n.tag == "page-tab" and a.get("class") == "Tab" and y < 90:
             hits.append("browser_tab")
         elif (
             n in local_nav
@@ -693,25 +701,19 @@ def navigation_target(xml, x, y, static_ports=()):
             )
         ):
             hits.append("navigation")
-        elif n.tag == "push-button" and a.get("name", "").casefold() in {
-            "back",
-            "forward",
-            "reload",
-            "search",
-            "directions",
-            "zoom in",
-            "zoom out",
-            "add destination",
-            "driving",
-            "walking",
-            "transit",
-        }:
-            hits.append("navigation")
-        elif n.tag in {"entry", "text", "combo-box"} and re.fullmatch(
-            r"search( google maps)?|address and search bar|choose (starting point|destination).*",
-            a.get("name", ""),
-            re.I,
+        elif (
+            n not in web
+            and n.tag == "push-button"
+            and a.get("class")
+            in {
+                "BackButton",
+                "ForwardButton",
+                "ReloadButton",
+            }
+            and a.get("name", "").casefold() in {"back", "forward", "reload"}
         ):
+            hits.append("navigation")
+        elif n not in web and n.tag == "entry" and a.get("class") == "OmniboxViewViews":
             hits.append("search_field")
         else:
             return None

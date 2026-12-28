@@ -48,10 +48,11 @@ func paused() -> Bool {
 }
 func fixtureAction(_ labels: [String], ubuntu: Bool) -> Bool {
   let requests = labels.filter { !["", "Control computer", "Approve", "Deny"].contains($0) }
-  guard requests.count == 1 else { return false }
-  if ubuntu && requests[0].range(of: #"^(Switch to the other remote browser tab|Open the Mailhub tab in the remote desktop)[.]?$"#, options: [.regularExpression, .caseInsensitive]) != nil { return true }
-  return requests[0].range(of: #"^(Click|Scroll|Move)( at)? \(?[0-9]{1,4}[ ,]+[0-9]{1,4}\)?$"#,
-                           options: [.regularExpression, .caseInsensitive]) != nil
+  // Coordinates alone cannot distinguish a guest control from the host menu bar.
+  guard ubuntu, requests.count == 1 else { return false }
+  return requests[0].range(
+    of: #"^(Switch to the other remote browser tab|Open the Mailhub tab in the remote desktop)[.]?$"#,
+    options: [.regularExpression, .caseInsensitive]) != nil
 }
 guard CommandLine.arguments.count == 2 else { fail("Expected one command") }
 switch CommandLine.arguments[1] {
