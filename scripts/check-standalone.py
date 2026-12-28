@@ -245,6 +245,17 @@ with tempfile.TemporaryDirectory() as tmp:
 
     base = Path(tmp)
     items = inventory()
+    profile = dict(
+        model="deepseek-v4.1-flash-1214",
+        reasoning_effort="high",
+        max_turns=60,
+        timeout_s=1800,
+    )
+    prod_meta = {
+        "name": "openJiuwen",
+        "revision": "41f28a14943074793dea3c267b9be704c22058ad",
+        "repository": "https://github.com/openJiuwen-ai/computer-use",
+    }
     plan_data = dict(
         release=EDITION,
         revision=REVISION,
@@ -263,21 +274,38 @@ with tempfile.TemporaryDirectory() as tmp:
         ],
     )
     (base / "plan.json").write_text(json.dumps(plan_data))
-    (base / "products.json").write_text(
-        json.dumps(
-            {
-                "openjiuwen": {
-                    "name": "openJiuwen",
-                    "revision": "41f28a14943074793dea3c267b9be704c22058ad",
-                    "repository": "https://github.com/openJiuwen-ai/computer-use",
-                }
-            }
-        )
-    )
+    (base / "profile.json").write_text(json.dumps(profile))
+    (base / "products.json").write_text(json.dumps({"openjiuwen": prod_meta}))
     for idx, item in enumerate(items):
         trace = base / "runs/openjiuwen" / item["id"] / "attempt-1"
         trace.mkdir(parents=True)
-        agent_payload = json.dumps({"idx": idx, "status": "completed"}).encode()
+        (trace / "adapter_request.json").write_text(
+            json.dumps(
+                dict(
+                    product="openjiuwen",
+                    product_name=prod_meta["name"],
+                    product_revision=prod_meta["revision"],
+                    product_repository=prod_meta["repository"],
+                    task_id=item["id"],
+                    model=profile["model"],
+                    reasoning_effort=profile["reasoning_effort"],
+                    max_turns=profile["max_turns"],
+                    timeout_s=profile["timeout_s"],
+                )
+            )
+        )
+        agent_payload = json.dumps(
+            {
+                "idx": idx,
+                "status": "completed",
+                "turns": 12,
+                "actions": 20,
+                "elapsed_ms": 40000,
+                "input_tokens": 10000,
+                "cache_read_tokens": 5000,
+                "output_tokens": 400,
+            }
+        ).encode()
         (trace / "agent_result.json").write_bytes(agent_payload)
         (trace / "start.png").write_bytes(b"png")
         (trace / "final.png").write_bytes(b"png")
@@ -287,6 +315,8 @@ with tempfile.TemporaryDirectory() as tmp:
         rec = dict(
             release=EDITION,
             product="openjiuwen",
+            product_meta=prod_meta,
+            profile=profile,
             id=item["id"],
             category=item["category"],
             task_sha256=item["sha256"],

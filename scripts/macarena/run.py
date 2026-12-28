@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -142,6 +143,46 @@ def _nonneg_int(value, *, cap: int | None = None) -> int:
     return min(value, cap) if cap is not None else value
 
 
+def _group_alive(pgid: int, proc: subprocess.Popen) -> bool:
+    proc.poll()
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return proc.poll() is None
+
+
+def _terminate_process_group(pgid: int, proc: subprocess.Popen) -> None:
+    """Terminate and reap an adapter process group so no child survives the trial."""
+    if not _group_alive(pgid, proc):
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=1.0)
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGTERM)
+    term_deadline = time.monotonic() + 0.5
+    while time.monotonic() < term_deadline and _group_alive(pgid, proc):
+        time.sleep(0.05)
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+    with contextlib.suppress(Exception):
+        proc.wait(timeout=2.0)
+    reap_deadline = time.monotonic() + 1.0
+    while time.monotonic() < reap_deadline and _group_alive(pgid, proc):
+        time.sleep(0.05)
+
+
+def _read_bounded_tail(path: Path, max_bytes: int = 4096, max_chars: int = 400) -> str:
+    if not path.is_file():
+        return ""
+    with path.open("rb") as handle:
+        size = handle.seek(0, os.SEEK_END)
+        handle.seek(max(0, size - max_bytes), os.SEEK_SET)
+        return handle.read().decode("utf-8", errors="replace")[-max_chars:]
+
+
 def invoke_adapter(
     adapter_cmd: str,
     *,
@@ -205,21 +246,26 @@ def invoke_adapter(
 
     started = time.monotonic()
     timed_out = False
-    proc = None
+    returncode = None
     grace_s = min(5, max(1, timeout_s // 20))
-    with tempfile.TemporaryDirectory() as sandbox_cwd:
+    log_file = trace_dir / "adapter.log"
+    with tempfile.TemporaryDirectory() as sandbox_cwd, log_file.open("wb") as log_handle:
+        proc = subprocess.Popen(
+            [exec_path, str(request_file), str(output_file)],
+            cwd=sandbox_cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
         try:
-            proc = subprocess.run(
-                [exec_path, str(request_file), str(output_file)],
-                cwd=sandbox_cwd,
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=timeout_s + grace_s,
-                check=False,
-            )
+            returncode = proc.wait(timeout=timeout_s + grace_s)
         except subprocess.TimeoutExpired:
             timed_out = True
+            _terminate_process_group(proc.pid, proc)
+        finally:
+            _terminate_process_group(proc.pid, proc)
     wall_ms = max(1, round((time.monotonic() - started) * 1000))
 
     if timed_out:
@@ -246,10 +292,9 @@ def invoke_adapter(
         )
         return {**timeout_payload, "timed_out": True}
 
-    if proc is None or proc.returncode != 0 or not output_file.is_file():
-        code = None if proc is None else proc.returncode
-        tail = "" if proc is None else (proc.stderr or proc.stdout)[-400:]
-        raise RuntimeError(f"Adapter exited with {code}: {tail}")
+    if returncode != 0 or not output_file.is_file():
+        tail = _read_bounded_tail(log_file)
+        raise RuntimeError(f"Adapter exited with {returncode}: {tail}")
     result = json.loads(output_file.read_bytes())
     if not isinstance(result, dict):
         raise ValueError("Adapter output must be a JSON object")

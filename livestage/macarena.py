@@ -194,6 +194,58 @@ def check_trial(record, *, max_turns=60, timeout_s=1800):
         raise ValueError("Missing 64-character SHA-256 trace digest")
 
 
+def reconcile_agent_evidence(agent_data, trial, *, timeout_s=1800):
+    """Reconcile authenticated agent_result.json fields with the recorded trial."""
+    if not isinstance(agent_data, dict):
+        raise ValueError("Agent evidence must be a JSON object")
+    for field in (
+        "turns",
+        "actions",
+        "input_tokens",
+        "cache_read_tokens",
+        "output_tokens",
+    ):
+        raw_val = agent_data.get(field)
+        if raw_val is None:
+            expected_val = 0
+        elif type(raw_val) is int and raw_val >= 0:
+            expected_val = raw_val
+        else:
+            raise ValueError(f"Invalid {field} in agent evidence")
+        if trial[field] != expected_val:
+            raise ValueError(f"Trial {field} differs from agent evidence")
+    rep_ms = agent_data.get("elapsed_ms")
+    if rep_ms is not None:
+        if type(rep_ms) is not int or rep_ms <= 0:
+            raise ValueError("Invalid elapsed_ms in agent evidence")
+        if trial["elapsed_ms"] < rep_ms:
+            raise ValueError("Trial elapsed_ms is shorter than agent evidence")
+    raw_status = agent_data.get("status")
+    agent_status = "completed" if raw_status is None or raw_status == "" else raw_status
+    if not isinstance(agent_status, str) or agent_status not in STOPS:
+        raise ValueError(f"Invalid status in agent evidence: {agent_status!r}")
+    timed_out_flag = agent_data.get("timed_out")
+    if timed_out_flag is not None and not isinstance(timed_out_flag, bool):
+        raise ValueError("Invalid timed_out flag in agent evidence")
+    over_budget = (
+        agent_status == "timeout"
+        or bool(timed_out_flag)
+        or (rep_ms is not None and rep_ms > timeout_s * 1000)
+        or trial["elapsed_ms"] > timeout_s * 1000
+    )
+    if over_budget:
+        if (
+            trial["status"] != "timeout"
+            or trial["score"] != 0
+            or trial["upstream_score"] != 0
+        ):
+            raise ValueError(
+                "Agent evidence records a timeout or over-budget run; trial cannot claim credit"
+            )
+    elif trial["status"] != agent_status:
+        raise ValueError("Trial status differs from agent evidence")
+
+
 def plan(checkout, products=tuple(LABELS)):
     if not products:
         raise ValueError("At least one product is required")
@@ -350,9 +402,15 @@ def pending(
             max_turns=saved_profile["max_turns"],
             timeout_s=saved_profile["timeout_s"],
         )
-        digest = hashlib.sha256(agent_file.read_bytes()).hexdigest()
+        agent_bytes = agent_file.read_bytes()
+        digest = hashlib.sha256(agent_bytes).hexdigest()
         if digest != trial["trace"]:
             raise ValueError(f"Tampered agent evidence for {product} {uid}")
+        reconcile_agent_evidence(
+            json.loads(agent_bytes),
+            trial,
+            timeout_s=saved_profile["timeout_s"],
+        )
         if digest in seen_traces:
             raise ValueError(f"Reused trace evidence in {product}")
         seen_traces.add(digest)

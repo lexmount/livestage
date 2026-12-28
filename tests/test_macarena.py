@@ -33,7 +33,7 @@ def _write_completed_trial(
     score: int = 0,
     status: str = "max_turns",
     elapsed_ms: int = 320000,
-    raw_payload: bytes = b'{"status":"max_turns","turns":60}',
+    extra_tag: int = 0,
 ):
     tdir = runs / product / item["id"] / "attempt-1"
     tdir.mkdir(parents=True, exist_ok=True)
@@ -53,6 +53,18 @@ def _write_completed_trial(
         ),
         encoding="utf-8",
     )
+    raw_payload = json.dumps(
+        dict(
+            tag=extra_tag,
+            status=status,
+            turns=12,
+            actions=25,
+            elapsed_ms=elapsed_ms - 500,
+            input_tokens=50000,
+            cache_read_tokens=40000,
+            output_tokens=1500,
+        )
+    ).encode("utf-8")
     (tdir / "agent_result.json").write_bytes(raw_payload)
     (tdir / "start.png").write_bytes(b"png")
     (tdir / "final.png").write_bytes(b"png")
@@ -275,7 +287,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     score=1 if idx % 2 == 0 else 0,
                     status="completed",
                     elapsed_ms=45000,
-                    raw_payload=f'{{"idx":{idx}}}'.encode(),
+                    extra_tag=idx,
                 )
 
             # Default export derives custom-model-v2 and low from recorded evidence, not defaults.
@@ -373,12 +385,19 @@ class MacArenaInventoryTests(unittest.TestCase):
                 overbudget_adapter.chmod(0o755)
 
                 hanging_adapter = rel_bin / "hang.py"
+                child_pid_file = Path("child.pid").resolve()
                 hanging_adapter.write_text(
                     "#!/usr/bin/env python3\n"
-                    "import json, pathlib, sys, time\n"
-                    "assert pathlib.Path(sys.argv[1]).is_file()\n"
-                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({'turns': 3, 'actions': 4}))\n"
-                    "time.sleep(10)\n",
+                    "import json, pathlib, subprocess, sys\n"
+                    "child = subprocess.Popen([\n"
+                    "    sys.executable, '-c',\n"
+                    "    'import json, os, pathlib, sys, time; '\n"
+                    "    'pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); '\n"
+                    "    'pathlib.Path(sys.argv[2]).write_text(json.dumps({\"turns\": 3, \"actions\": 4})); '\n"
+                    "    'time.sleep(30)',\n"
+                    f"    {str(child_pid_file)!r}, sys.argv[2]\n"
+                    "])\n"
+                    "child.wait()\n",
                     encoding="utf-8",
                 )
                 hanging_adapter.chmod(0o755)
@@ -448,6 +467,11 @@ class MacArenaInventoryTests(unittest.TestCase):
                 self.assertEqual(rec_hang["trial"]["turns"], 3)
                 self.assertGreater(rec_hang["trial"]["elapsed_ms"], 1000)
 
+                # Spawned child process in the adapter's session MUST be terminated and reaped.
+                child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+
                 # Resume MUST NOT schedule either timed-out trial again.
                 todo = macarena.pending(
                     plan_data,
@@ -458,5 +482,40 @@ class MacArenaInventoryTests(unittest.TestCase):
                     product_meta=product_meta,
                 )
                 self.assertEqual(todo, [])
+
+                # Rewriting result.json (both copies) to claim completed/score=1 while leaving
+                # the authenticated timeout agent_result.json and trace digest untouched MUST fail.
+                forged = json.loads(
+                    (rel_runs / "openjiuwen" / second["id"] / "result.json").read_bytes()
+                )
+                forged["trial"]["status"] = "completed"
+                forged["trial"]["score"] = 1
+                forged["trial"]["upstream_score"] = 1
+                forged_bytes = json.dumps(forged).encode("utf-8")
+                t2_folder = rel_runs / "openjiuwen" / second["id"]
+                (t2_folder / "result.json").write_bytes(forged_bytes)
+                (t2_folder / forged["trace_dir"] / "result.json").write_bytes(forged_bytes)
+                with self.assertRaisesRegex(ValueError, "Elapsed duration|timeout or over-budget"):
+                    macarena.pending(
+                        plan_data,
+                        rel_runs,
+                        "openjiuwen",
+                        [second["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
+                forged["trial"]["elapsed_ms"] = 500
+                forged_bytes = json.dumps(forged).encode("utf-8")
+                (t2_folder / "result.json").write_bytes(forged_bytes)
+                (t2_folder / forged["trace_dir"] / "result.json").write_bytes(forged_bytes)
+                with self.assertRaisesRegex(ValueError, "shorter than agent evidence"):
+                    macarena.pending(
+                        plan_data,
+                        rel_runs,
+                        "openjiuwen",
+                        [second["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
             finally:
                 os.chdir(old_cwd)
