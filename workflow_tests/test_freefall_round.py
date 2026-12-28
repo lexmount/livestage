@@ -14,6 +14,24 @@ runner = runpy.run_path(str(ROOT / "scripts/freefall-round.py"))
 
 
 class CohortTests(unittest.TestCase):
+    def test_unexpected_guest_size_blocks_action_mapping(self):
+        import base64
+        import io
+
+        from PIL import Image
+
+        from livestage.osworld_direct import image_bytes
+
+        for size in [(1920, 1080), (1100, 800)]:
+            buf = io.BytesIO()
+            Image.new("RGB", size).save(buf, format="JPEG")
+            raw = base64.b64encode(buf.getvalue())
+            if size[0] == 1920:
+                self.assertEqual(Image.open(io.BytesIO(image_bytes(raw))).size, (1280, 720))
+            else:
+                with self.assertRaises(ValueError):
+                    image_bytes(raw)
+
     def test_transient_quota_recovery_and_permanent_failure(self):
         with (
             tempfile.TemporaryDirectory() as folder,
