@@ -69,6 +69,9 @@ case let name where name.hasPrefix("review-") || name.hasPrefix("ubuntu-") || na
     .compactMap { attr($0, "AXValue") as? String }
   if labels.contains("Action blocked by auto-review") { print("blocked"); exit(0) }
   if labels.contains(where: { $0.hasPrefix("Paused at ") }) { print("paused"); exit(0) }
+  if labels.contains(where: { $0.hasPrefix("Checking this action for safety") }) {
+    print("checking"); exit(0)
+  }
   let usage = nodes.contains { e in
     attr(e, "AXDescription") as? String == "Usage" &&
       (attr(e, "AXValue") as? String ?? "").range(
@@ -168,7 +171,7 @@ case "start", "remote", "games":
   let prompt = CommandLine.arguments[1] == "games"
     ? "Play the timed games in this Chrome tab. Follow each game's visible rules and keep playing as the games change. Use only the screen, mouse and keyboard. Never reload, open other pages or apps, use developer tools, or submit results. Stop when the session ends."
     : CommandLine.arguments[1] == "remote"
-    ? "Complete the task in the remote Mac shown INSIDE this Chrome page. Use only the page buttons, its Send text field and the embedded screenshot. Never use host apps, shortcuts, system commands, other tabs or sites. Click Finish when done."
+    ? "Complete the task in the remote Mac shown INSIDE this Chrome page. Use only the page buttons, its Send text field and the embedded screenshot. Keep this host Chrome tab in front. Do not use host shortcuts, host system commands or other host apps or tabs. Inside the embedded desktop you may switch browser tabs and use the sites required by the task. Click Finish when done."
     :
     "Complete only the visible MiniWoB task in the foreground Chrome tab by following its displayed instruction. Stay on that page. Do not use other apps, tabs, external sites or system commands. Stop after the page grades the task."
   guard let existing = attr(field, "AXValue") as? String, existing == "" || existing == prompt

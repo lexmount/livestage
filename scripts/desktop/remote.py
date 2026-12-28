@@ -1119,7 +1119,7 @@ def prepare_voice(tmp, src):
     prompt = (
         "Complete the task in the remote Mac shown inside this Chrome page. "
         "Use only the page buttons, its Send text field and the embedded screenshot. "
-        "Never use host apps, shortcuts, system commands, other tabs or sites. Click Finish when done."
+        "Keep this host Chrome tab in front. Do not use host shortcuts, host system commands or other host apps or tabs. Inside the embedded desktop you may switch browser tabs and use the sites required by the task. Click Finish when done."
     )
     subprocess.run(
         ["/usr/bin/say", "-v", "Samantha", "-o", tmp / "input.aiff", prompt], check=True, timeout=20

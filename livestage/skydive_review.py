@@ -18,13 +18,17 @@ class Review:
 
         async def poll():
             pending = 0
+            checks = 0
             while not self.done.is_set():
                 if page.url != url or page.context.pages != [page]:
                     raise RuntimeError("Skydive left its test tab")
                 state = await asyncio.to_thread(
                     launch, ("verify-" if pending else prefix) + token
                 )
-                if state == "pending" and 0 < pending < 4:
+                checks = checks + 1 if state == "checking" else 0
+                if 0 < checks <= 30:
+                    pass  # Wait for Skydive's verdict without pressing a transient control.
+                elif state == "pending" and 0 < pending < 4:
                     pending += 1
                 elif state == "none":
                     pending = 0

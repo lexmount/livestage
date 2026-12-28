@@ -112,14 +112,14 @@ class SkydiveReview(unittest.IsolatedAsyncioTestCase):
         page.context = SimpleNamespace(pages=[page])
         monitor = Review()
         calls = []
-        states = iter(["continued", "pending", "none", "approved"])
+        states = iter(["continued", "pending", "none", "checking", "approved"])
         loop = asyncio.get_running_loop()
         done = asyncio.Event()
 
         def launch(name):
             calls.append(name.split("-")[0])
             state = next(states)
-            if len(calls) == 4:
+            if len(calls) == 5:
                 loop.call_soon_threadsafe(done.set)
             return state
 
@@ -128,14 +128,14 @@ class SkydiveReview(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(done.wait(), 6)
         finally:
             await monitor.finish()
-        self.assertEqual(calls, ["ubuntu", "verify", "verify", "ubuntu"])
+        self.assertEqual(calls, ["ubuntu", "verify", "verify", "ubuntu", "ubuntu"])
 
     async def test_single_response_and_shutdown(self):
         for state in ("none", "approved"):
             await self.exercise(iter([state]))
 
     async def test_no_score_on_ambiguous_or_unavailable_control(self):
-        for state in ("unresolved", "unknown"):
+        for state in ("unresolved", "unknown", "blocked", "paused", "unrecognized-request"):
             with self.assertRaisesRegex(RuntimeError, "review stopped"):
                 await self.exercise(iter([state]))
         with self.assertRaisesRegex(RuntimeError, "left its test tab"):
