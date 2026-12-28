@@ -326,9 +326,10 @@ forwards text deltas. The [planner loop](https://github.com/walidboulanouar/free
 stops when a turn contains no text. [Freefall 0.3.2](https://github.com/walidboulanouar/freefall/blob/v0.3.2/src/freefall/brain/loop.py#L2304-L2307)
 still stops on that condition.
 
-Starting with LiveStage 0.6.1, rebuild the Ubuntu worker and use a fresh
-output directory. The Linux profile permits one retry of a completed blank
-turn with reported usage, within the existing deadline and three-request
-limit. It never resends a turn after non-whitespace output. Each entry in
-`blank_turns` records output token usage and whether another request
-was attempted. The published cohort used 0.6.0 without this recovery.
+Rebuild the worker and use a fresh output directory. The published 0.6.0
+runs stopped on a blank reply. Version 0.6.1 retried once. With
+`blank-feedback-v1`, the worker keeps the same screen and tells the planner
+that no input reached the guest. It can ask twice more within the original
+deadline. A completed reply with usage but no text qualifies, as does
+`max_messages` before any text arrives. A refusal or a partial command
+ends recovery. Check `blank_turns` for token counts and retry decisions.

@@ -116,7 +116,7 @@ def valid(
             return False
     if direct and cmd.startswith(("cmdclick ", "shiftclick ", "triple ")):
         return valid("click " + cmd.split(" ", 1)[1])
-    if direct and cmd in {"info", "switchapp", "copy", "paste", "cut", "parent", "child", "folder"}:
+    if direct and cmd in {"finder-back", "finder-forward", "info", "switchapp", "copy", "paste", "cut", "parent", "child", "folder"}:
         return True
     if direct and recording and cmd in ("capturepanel", "stopcapture", "quickrecord"):
         return True
@@ -1238,7 +1238,7 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
             guest.check_lease()
             if metrics is not None and signin and cmd.startswith("move "):
                 cmd = cmd.replace("move ", "hover ", 1)
-            if metrics is not None and suite == "transfers" and cmd in ("copy", "paste"):
+            if metrics is not None and suite in ("finder", "transfers") and cmd in ("copy", "paste"):
                 if await asyncio.to_thread(guest.front) != "Finder":
                     cmd = "note-" + cmd
             if (station or suite == "workspace" or metrics is not None and suite not in (
@@ -1285,6 +1285,10 @@ async def drive(browser, guest, task, launcher, suite, *, metrics=None):
                 # Guest.swift injects up to 512 characters at 50 ms per key.
                 result = await read(input_timeout(cmd))
             if result == "unavailable":
+                if metrics is not None:
+                    metrics.setdefault("unavailable_targets", []).append(
+                        {"operation": cmd.split()[0], "front": await asyncio.to_thread(guest.front)}
+                    )
                 return None
             if result != "ok":
                 raise RuntimeError("Rejected guest operation")
@@ -1523,7 +1527,7 @@ def build_profile(suite, product, *, official=False, revision=None):
             raise ValueError("Expected Freefall guest")
         profile.update(version=(revision or REV)+" "+MODEL,input="guest-direct",decider=MODEL,
                        fps=4,max_turns=25,max_seconds=100,max_tokens=4096,confirmation_policy="unattended-v1")
-        for name in ("freefall_mac.py","freefall_profile.py"):
+        for name in ("freefall_mac.py", "freefall_profile.py", "osworld_live.py"):
             profile["code"][name]=hashlib.sha256(src.with_name(name).read_bytes()).hexdigest()
     return profile
 

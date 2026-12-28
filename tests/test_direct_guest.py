@@ -5,6 +5,13 @@ from livestage.freefall_mac import consent
 
 
 class DirectGuest(unittest.TestCase):
+    def test_finder_navigation_and_clipboard(self):
+        from livestage.freefall_mac import command
+
+        for key, expected in [("[", "finder-back"), ("]", "finder-forward"), ("v", "paste"), ("c", "copy")]:
+            self.assertEqual(command(Obj(verb="press", args={"keys": ["cmd", key]})), expected)
+        self.assertIsNone(command(Obj(verb="press", args={"keys": ["cmd", "option", "["]})))
+
     def test_desktop_coordinates_and_keyboard_have_no_browser_offset(self):
         from livestage.osworld_direct import wire
 

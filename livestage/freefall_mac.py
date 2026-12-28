@@ -32,6 +32,8 @@ KEYS = {
     "cmd+shift+c": "computer",
     "cmd+i": "info",
     "cmd+tab": "switchapp",
+    "cmd+[": "finder-back",
+    "cmd+]": "finder-forward",
     "cmd+up": "parent",
     "cmd+down": "child",
     "cmd+x": "cut",
@@ -259,7 +261,7 @@ def consent(cmd, verdict, field, recording=False, query=None):
     if field["app"] == "com.apple.finder":
         if wire == "return":
             return field["role"] == "AXTextField"
-        if wire in {"info", "space", "parent", "view1", "view2", "view3", "view4"}:
+        if wire in {"info", "space", "finder-back", "finder-forward", "parent", "view1", "view2", "view3", "view4"}:
             return True
     if field["app"] == "com.apple.calculator":
         return wire in {"return", "select", "delete", "view1", "view2", "view3", "view4"}

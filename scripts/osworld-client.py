@@ -16,7 +16,14 @@ from collections import Counter
 from pathlib import Path
 
 from livestage.osworld import REVISION, check_checkout, numeric_score, pending
-from livestage.osworld_live import DesktopFeed, freefall_display, guest_modifiers, relay_input
+from livestage.osworld_live import (
+    PLANNER_POLICY,
+    DesktopFeed,
+    compatible_planner,
+    freefall_display,
+    guest_modifiers,
+    relay_input,
+)
 from livestage.worker import device_lock
 
 here = Path(__file__).resolve().parent
@@ -138,7 +145,7 @@ class DecisionCounts:
 
     def event(self, type_, **fields):
         if type_ == "blank_turn":
-            self.blanks.append(dict(output_tokens=fields["output_tokens"], retry=fields["retry"]))
+            self.blanks.append(fields)
         elif type_ == "decision_failure":
             reason = fields["reason"]
             self.counts[reason] += 1
@@ -510,7 +517,7 @@ async def run(a, uid, gate, prepare, released):
                             if launch("remote") != "submitted":
                                 raise RuntimeError("Not submitted")
                             try:
-                                await review.start(page, launch)
+                                await review.start(page, launch, ubuntu=True)
                                 end = SessionEnd()
                                 stopped = False
                                 observed = None
@@ -689,6 +696,7 @@ async def run(a, uid, gate, prepare, released):
                 result["interface"] = "direct-v3"
                 result["phase_seconds"] = a.seconds
                 result["execution_host"] = "local" if a.host == "local" else "ssh"
+                result["planner_policy"] = PLANNER_POLICY
                 result["blank_turns"] = decisions.blanks
                 result["freefall_revision"] = a.official
                 result["platform"] = "linux"
@@ -799,7 +807,7 @@ if __name__ == "__main__":
                 parser.error(
                     "Earlier decision deadline triggered. Preserve the run and use a new output."
                 )
-            if args.official and "blank_turns" not in saved:
+            if args.official and not compatible_planner(saved):
                 parser.error("Use a new directory for blank-turn recovery")
             if saved.get("freefall_revision", False) != args.official or (
                 args.official

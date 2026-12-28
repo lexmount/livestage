@@ -12,6 +12,7 @@ from livestage import cohort, interruption, osworld, osworld_results, playback
 from livestage.comparison import FILES, HYBRID, compare, inventory, validate
 from livestage.desktop_evidence import WITHDRAWN
 from livestage.freefall_profile import LUNA, REV, STT
+from livestage.osworld_live import compatible_planner
 from livestage.studies import Study
 
 
@@ -159,7 +160,7 @@ def ubuntu(root, plan):
             and d.get("phase_seconds") == 600
             and d.get("max_tokens") == 16384
             and d.get("decision_policy") == "brain-deadline"
-            and isinstance(d.get("blank_turns"), list)
+            and compatible_planner(d)
             and "guest_confirmations" in d
             and d["status"] != "unconfirmed",
             "Expected a complete local OSWorld cohort with the same execution policy",

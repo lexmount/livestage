@@ -10,9 +10,10 @@ class Review:
         self.task = None
         self.done = asyncio.Event()
 
-    async def start(self, page, launch):
+    async def start(self, page, launch, *, ubuntu=False):
         token = secrets.token_hex(12)
         url = page.url
+        prefix = "ubuntu-" if ubuntu else "review-"
         await page.evaluate("id => {document.title = 'LiveStage ' + id}", token)
 
         async def poll():
@@ -21,15 +22,16 @@ class Review:
                 if page.url != url or page.context.pages != [page]:
                     raise RuntimeError("Skydive left its test tab")
                 state = await asyncio.to_thread(
-                    launch, ("verify-" if pending else "review-") + token
+                    launch, ("verify-" if pending else prefix) + token
                 )
                 if state == "pending" and 0 < pending < 4:
                     pending += 1
                 elif state == "none":
                     pending = 0
-                elif state == "approved" and not pending:
+                elif state in {"approved", "continued"} and not pending:
                     pending = 1
-                    print("Skydive confirmed one fixture action", file=sys.stderr, flush=True)
+                    event = "continued after usage reminder" if state == "continued" else "confirmed one fixture action"
+                    print(f"Skydive {event}", file=sys.stderr, flush=True)
                 else:
                     raise RuntimeError(f"Skydive review stopped: {state}")
                 try:

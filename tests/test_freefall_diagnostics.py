@@ -8,6 +8,19 @@ from livestage.osworld_live import osworld_planner
 
 
 class Diagnostics(unittest.IsolatedAsyncioTestCase):
+    def test_preserve_unaffected_guest_trials_without_mixing_recovery_policies(self):
+        from livestage.osworld_live import PLANNER_POLICY, compatible_planner
+
+        self.assertFalse(compatible_planner({"status": "done"}))
+        self.assertTrue(compatible_planner({"status": "done", "blank_turns": []}))
+        for record in [
+            {"status": "done", "blank_turns": [{"retry": True}]},
+            {"status": "message_limit", "blank_turns": []},
+            {"status": "empty_response", "blank_turns": []},
+        ]:
+            self.assertFalse(compatible_planner(record))
+            self.assertTrue(compatible_planner(dict(record, planner_policy=PLANNER_POLICY)))
+
     def test_busy_desktop_invalidates_session(self):
         for error in ("AgentActing: busy", "LockUnavailable: can't lock"):
             with self.assertRaises(RuntimeError):
@@ -89,3 +102,31 @@ class Diagnostics(unittest.IsolatedAsyncioTestCase):
                 result = "".join([chunk async for chunk in planner.stream()])
                 self.assertEqual(result, "\nclick 32 10\n" if recover else "")
                 self.assertEqual(counts.blanks[-1], {"output_tokens": 60, "retry": recover})
+
+    async def test_repeated_empty_turn_prompts_are_distinct_and_never_duplicate_input(self):
+        from dataclasses import dataclass
+
+        @dataclass(frozen=True)
+        class Message:
+            role: str
+            content: str
+
+        calls = []
+
+        class Provider:
+            async def stream(self, messages, *, images):
+                calls.append((messages[-1].content, images))
+                self.timing = SimpleNamespace(output_tokens=91)
+                if len(calls) == 3:
+                    yield "click 300 500"
+
+        messages = [Message("system", "Use the GUI"), Message("user", "Locate the file")]
+        with patch.dict(sys.modules, httpx=SimpleNamespace()):
+            p = osworld_planner(Provider)()
+            result = [c async for c in p.stream(messages, images=("frame",))]
+        self.assertEqual(result, ["click 300 500"])
+        self.assertEqual(len({c[0] for c in calls}), 3)
+        self.assertEqual(messages[-1].content, "Locate the file")
+        self.assertTrue(
+            all(t.startswith(messages[-1].content) and i == ("frame",) for t, i in calls)
+        )

@@ -4,6 +4,54 @@ import unittest
 
 @unittest.skipUnless(importlib.util.find_spec("freefall"), "requires a pinned worker")
 class Unattended(unittest.IsolatedAsyncioTestCase):
+    async def test_pinned_responses_stream_recovery(self):
+        import json
+        from unittest.mock import patch
+
+        import httpx
+        from freefall.providers.base import Message, ProviderError
+        from freefall.providers.openai_responses import OpenAIResponses
+
+        from livestage.osworld_live import osworld_planner
+
+        completed = {"type": "response.completed", "response": {"usage": {"output_tokens": 73}}}
+        limit = {
+            "type": "response.incomplete",
+            "response": {"incomplete_details": {"reason": "max_messages"}},
+        }
+        text = {"type": "response.output_text.delta", "delta": "click 10 20"}
+        refusal = {"type": "response.refusal.done"}
+        client = httpx.AsyncClient
+        for chunks, count in [
+            ([[completed], [limit], [text, completed]], 3),
+            ([[text, limit]], 1),
+            ([[refusal]], 1),
+            ([[limit]] * 3, 3),
+        ]:
+            calls = []
+
+            def respond(request, chunks=chunks, calls=calls):
+                events = chunks[len(calls)]
+                calls.append(json.loads(request.content))
+                return httpx.Response(
+                    200, text="".join(f"data: {json.dumps(e)}\n\n" for e in events)
+                )
+
+            def connect(**kwargs):
+                return client(transport=httpx.MockTransport(respond), **kwargs)
+
+            planner = osworld_planner(OpenAIResponses)(api_key="test")
+            with patch.object(httpx, "AsyncClient", connect):
+                stream = planner.stream([Message(role="user", content="Select the file")])
+                if chunks[-1] == [text, completed]:
+                    self.assertEqual([part async for part in stream], ["click 10 20"])
+                else:
+                    with self.assertRaises(ProviderError):
+                        async for _ in stream:
+                            pass
+            self.assertEqual(len(calls), count)
+            self.assertEqual(len({c["input"][-1]["content"] for c in calls}), count)
+
     async def test_product_confirmation_modes(self):
         from freefall.commands import parse_line
         from freefall.safety.gate import SafetyGate, Verdict
@@ -64,7 +112,7 @@ class SkydiveReview(unittest.IsolatedAsyncioTestCase):
         page.context = SimpleNamespace(pages=[page])
         monitor = Review()
         calls = []
-        states = iter(["approved", "pending", "none", "approved"])
+        states = iter(["continued", "pending", "none", "approved"])
         loop = asyncio.get_running_loop()
         done = asyncio.Event()
 
@@ -75,12 +123,12 @@ class SkydiveReview(unittest.IsolatedAsyncioTestCase):
                 loop.call_soon_threadsafe(done.set)
             return state
 
-        await monitor.start(page, launch)
+        await monitor.start(page, launch, ubuntu=True)
         try:
             await asyncio.wait_for(done.wait(), 6)
         finally:
             await monitor.finish()
-        self.assertEqual(calls, ["review", "verify", "verify", "review"])
+        self.assertEqual(calls, ["ubuntu", "verify", "verify", "ubuntu"])
 
     async def test_single_response_and_shutdown(self):
         for state in ("none", "approved"):

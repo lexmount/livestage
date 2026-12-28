@@ -195,13 +195,15 @@ while let line = readLine() {
     key(line == "note-copy" ? 8 : 9, .maskCommand)
   case "folder" where ["com.apple.AddressBook", "com.apple.iWork.Pages", "com.apple.iWork.Keynote", "com.apple.iWork.Numbers"].contains(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""):
     key(45,[.maskCommand,.maskShift])
-  case "computer", "info", "parent", "child", "preview", "trash", "folder", "copy", "paste":
+  case "finder-back", "finder-forward", "computer", "info", "parent", "child", "preview", "trash", "folder", "copy", "paste":
     guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" else {
       print("unavailable"); fflush(stdout); continue
     }
     switch line {
     case "computer": key(8,[.maskCommand,.maskShift])
     case "info": key(34, .maskCommand)
+    case "finder-back": key(33, .maskCommand)
+    case "finder-forward": key(30, .maskCommand)
     case "parent": key(126,.maskCommand)
     case "child": key(125,.maskCommand)
     case "preview": key(49)

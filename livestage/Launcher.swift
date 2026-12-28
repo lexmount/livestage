@@ -46,21 +46,22 @@ func press(_ label: String) {
 func paused() -> Bool {
   launcher().contains { (attr($0, "AXValue") as? String ?? "").hasPrefix("Paused at ") }
 }
-func fixturePointer(_ labels: [String]) -> Bool {
+func fixtureAction(_ labels: [String], ubuntu: Bool) -> Bool {
   let requests = labels.filter { !["", "Control computer", "Approve", "Deny"].contains($0) }
   guard requests.count == 1 else { return false }
+  if ubuntu && requests[0].range(of: #"^(Switch to the other remote browser tab|Open the Mailhub tab in the remote desktop)[.]?$"#, options: [.regularExpression, .caseInsensitive]) != nil { return true }
   return requests[0].range(of: #"^(Click|Scroll|Move)( at)? \(?[0-9]{1,4}[ ,]+[0-9]{1,4}\)?$"#,
                            options: [.regularExpression, .caseInsensitive]) != nil
 }
 guard CommandLine.arguments.count == 2 else { fail("Expected one command") }
 switch CommandLine.arguments[1] {
-case let name where name.hasPrefix("review-") || name.hasPrefix("verify-"):
+case let name where name.hasPrefix("review-") || name.hasPrefix("ubuntu-") || name.hasPrefix("verify-"):
   let token = String(name.dropFirst(7))
   guard token.range(of: "^[a-f0-9]{24}$", options: .regularExpression) != nil,
         FileManager.default.fileExists(atPath: "skydive.active") else { fail("No live trial") }
   let nodes = launcher()
   let hint = "Send approval for this action immediately"
-  let buttons = nodes.filter { e in
+  var buttons = nodes.filter { e in
     attr(e, "AXRole") as? String == "AXButton" &&
       ["AXHelp", "AXDescription", "AXTitle"].contains { attr(e, $0) as? String == hint }
   }
@@ -68,6 +69,16 @@ case let name where name.hasPrefix("review-") || name.hasPrefix("verify-"):
     .compactMap { attr($0, "AXValue") as? String }
   if labels.contains("Action blocked by auto-review") { print("blocked"); exit(0) }
   if labels.contains(where: { $0.hasPrefix("Paused at ") }) { print("paused"); exit(0) }
+  let usage = nodes.contains { e in
+    attr(e, "AXDescription") as? String == "Usage" &&
+      (attr(e, "AXValue") as? String ?? "").range(
+        of: #"^Paused · [1-9][0-9]?% of weekly limit left$"#, options: .regularExpression) != nil
+  }
+  if usage && buttons.isEmpty {
+    buttons = nodes.filter { attr($0,"AXRole") as? String == "AXButton" &&
+      attr($0,"AXDescription") as? String == "Continue" }
+    guard buttons.count == 1 else { print("unresolved"); exit(0) }
+  } else if usage { print("unresolved"); exit(0) }
   guard !buttons.isEmpty else {
     let unknown = nodes.contains { e in
       attr(e, "AXRole") as? String == "AXButton" &&
@@ -79,9 +90,12 @@ case let name where name.hasPrefix("review-") || name.hasPrefix("verify-"):
     exit(0)
   }
   if name.hasPrefix("verify-") { print("pending"); exit(0) }
-  // Require a single pointer operation on the tagged Chrome tab. Never
-  // resume a paused session or press a system, web or persistent grant.
-  guard buttons.count == 1, !paused(), fixturePointer(labels),
+  // Require a single fixture operation on the tagged Chrome tab. Never
+  // resume a manual pause or press a system, web or persistent grant.
+  guard buttons.count == 1 else { print("ambiguous"); exit(0) }
+  guard !paused(), usage || fixtureAction(labels, ubuntu: name.hasPrefix("ubuntu-"))
+  else { print("unrecognized-request"); exit(0) }
+  guard
         let chrome = NSWorkspace.shared.frontmostApplication,
         chrome.bundleIdentifier == "com.google.Chrome",
         let win = attr(AXUIElementCreateApplication(chrome.processIdentifier), "AXFocusedWindow"),
@@ -89,7 +103,7 @@ case let name where name.hasPrefix("review-") || name.hasPrefix("verify-"):
         ["LiveStage " + token, "LiveStage " + token + " - Google Chrome"].contains(title),
         AXUIElementPerformAction(buttons[0], "AXPress" as CFString) == .success
   else { print("unresolved"); exit(0) }
-  print("approved")
+  print(usage ? "continued" : "approved")
 case "check":
   func ready() -> Bool {
     find("Instructions") != nil && find("Speak to Skydive") != nil
