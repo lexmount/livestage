@@ -129,14 +129,14 @@ class LiveSessionTests(unittest.TestCase):
             seed=1,
             video="a" * 64,
             rows=[
-                dict(id=i, name=name, result=f"{i} / 50\n{name}\nEnd test\nTime up\n0% done")
+                dict(id=i, name=name, result=f"{i} / 65\n{name}\nEnd test\nTime up\n0% done")
                 for i, (name, _) in enumerate(GAMES, 1)
             ],
         )
         self.data["rows"][0]["result"] = (
-            "1 / 50\nMole Patrol\nEnd test\nPassed\nTime 31.4 s · Steps 15 · Misses 15"
+            "1 / 65\nMole Patrol\nEnd test\nPassed\nTime 31.4 s · Steps 15 · Misses 15"
         )
-        self.data["rows"][1]["result"] = "2 / 50\nFruit Slicer\nEnd test\nGave up\n60% done"
+        self.data["rows"][1]["result"] = "2 / 65\nFruit Slicer\nEnd test\nGave up\n60% done"
 
     def test_live_outputs_distinguish_clears_progress_and_timeout(self):
         study = Study(json.dumps(self.data).encode())
@@ -151,7 +151,7 @@ class LiveSessionTests(unittest.TestCase):
     def test_practice_wrong_game_missing_and_late_banners_cannot_score(self):
         for field, replacement in [
             ("End test", "Exit practice"),
-            ("1 / 50", "2 / 50"),
+            ("1 / 65", "2 / 65"),
             ("31.4 s", "3:01"),
             ("Passed", ""),
             ("Mole Patrol", "Snake"),

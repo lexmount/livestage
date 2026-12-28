@@ -155,8 +155,9 @@ Practice stops after one unscored game. The full run uses a fresh Chrome
 profile, English instructions, seed 1 and a single continuous session. Keep
 the desktop free for up to four hours. Chrome goes offline after loading the
 games. Skydive uses the screen, keyboard and mouse. LiveStage records each
-final banner, including timeouts and give-ups, then stops the agent without
-submitting. Keep the video and session folder private.
+final banner of the first 50 games, including timeouts and give-ups, then stops
+the agent without submitting. The 15 3D games that follow are not scored. Keep
+the video and session folder private.
 
 Repeat the command with the same folder to verify and score a completed run
 without launching the product. Game Bench resets on reload. Keep interrupted

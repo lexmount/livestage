@@ -6,6 +6,7 @@ import hashlib
 import json
 import platform
 import plistlib
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -28,9 +29,14 @@ def digest(path):
 
 
 def validate_menu(text):
-    inventory = text.split("50 games, five abilities\n")[-1].strip()
+    inventory = text.split("65 games: five abilities and 3D worlds\n")[-1].strip()
     if hashlib.sha256(inventory.encode()).hexdigest() != games.RULES:
         raise ValueError("Game Bench inventory or rules changed")
+
+
+def position(frame, i):
+    """The game counter. The leaderboard can hold the same text."""
+    return frame.locator("#num", has_text=re.compile(rf"^{i} / {games.SHOWN}$"))
 
 
 async def observe(page, frame, output, mode):
@@ -38,13 +44,13 @@ async def observe(page, frame, output, mode):
     rows = []
     for i, (name, _) in enumerate(games.GAMES, 1):
         async with asyncio.timeout(games.limit(i) + 25):
-            await body.get_by_text(f"{i} / 50", exact=True).wait_for(timeout=12000)
+            await position(frame, i).wait_for(timeout=12000)
             while True:
                 if page.url != games.SOURCE or page.context.pages != [page]:
                     raise RuntimeError("Left Game Bench")
                 text = (await body.inner_text(timeout=3000)).strip()
                 lines = text.splitlines()
-                if lines[:2] != [f"{i} / 50", name] or ("Exit practice" in lines) != (
+                if lines[:2] != [f"{i} / {games.SHOWN}", name] or ("Exit practice" in lines) != (
                     mode != "test"
                 ):
                     raise ValueError("Unexpected game transition")
@@ -110,7 +116,7 @@ async def run(output, mode, launcher=None, build=None):
                 await start.click()
             else:
                 await frame.get_by_text(games.GAMES[0][0], exact=True).last.click()
-            await frame.get_by_text("1 / 50", exact=True).wait_for(timeout=10000)
+            await position(frame, 1).wait_for(timeout=10000)
             if check:
                 # Exercise the visible practice controls without producing a score.
                 await frame.get_by_text("Exit practice", exact=True).wait_for()
@@ -178,7 +184,7 @@ def verify(output, mode, record):
         lines = rows[0]["result"].splitlines()
         if (
             "Exit practice" not in lines
-            or lines[:2] != ["1 / 50", games.GAMES[0][0]]
+            or lines[:2] != [f"1 / {games.SHOWN}", games.GAMES[0][0]]
             or lines[-2] not in ("Gave up", "Passed", "Time up")
         ):
             raise ValueError("Incomplete practice session")
@@ -222,7 +228,7 @@ def main():
         "--practice", action="store_true", help="Run Skydive on one unscored practice game"
     )
     modes.add_argument(
-        "--skydive", action="store_true", help="Run all 50 games, without submitting"
+        "--skydive", action="store_true", help="Run the first 50 games, without submitting"
     )
     args = parser.parse_args()
     mode = "check" if args.check else "practice" if args.practice else "test"

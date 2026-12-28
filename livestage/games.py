@@ -24,8 +24,9 @@ PAIRED = "game-bench-2"
 COMMIT = "41527ffbd3991bb4e8936b626d0ff83b599c741d"
 RESULTS = f"https://github.com/waple0820/skydive-game-bench/tree/{COMMIT}/results"
 LABELS = {"skydive": "Skydive", "freefall": "Freefall", "glide": "Glide"}
-REVISION = "ver_b8094db17c7c4dd1a05092c8062f89f5"
-RULES = "dc3a515ce3b69d1cff105dc3aafb456daf7b8bb376758df417423b75d5240518"
+REVISION = "ver_6ae7cf61dd534c2e8d6b52e01330c273"
+RULES = "93c02aa7d1a62e77f7f8d765b0a6f10a1df6e1f12644d06f61c13fa725c362e8"
+SHOWN = 65  # The page continues with 15 3D games. LiveStage scores the first 50.
 
 
 def limit(i):
@@ -134,7 +135,7 @@ def terminal(text, i):
     """Read only the final on-screen banner of the expected game."""
     lines = text.strip().splitlines()
     if (
-        lines[:2] != [f"{i} / 50", GAMES[i - 1][0]]
+        lines[:2] != [f"{i} / {SHOWN}", GAMES[i - 1][0]]
         or "End test" not in lines
         or "Exit practice" in lines
     ):
