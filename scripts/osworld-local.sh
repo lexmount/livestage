@@ -33,5 +33,5 @@ mv "$out/plan.tmp" "$out/plan.json"
 if (($# == 0)); then set -- $(seq -f '%03g' 1 108); fi
 bash "$base/scripts/osworld-inputs.sh" "$out" local "$@"
 exec "$worker" -I "$base/scripts/freefall-round.py" ubuntu "$root" "$out/$version" --worker "$worker" \
-  --host local --plan "$out/plan.json" --checkout "$root/v21" --judge "$root/v21/.venv/bin/python" \
+  --seconds 3600 --host local --plan "$out/plan.json" --checkout "$root/v21" --judge "$root/v21/.venv/bin/python" \
   --ffmpeg "$ffmpeg" "${cases[@]}"

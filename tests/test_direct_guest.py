@@ -298,12 +298,13 @@ class DesktopControls(unittest.TestCase):
         action = runpy.run_path(
             str(Path(__file__).resolve().parents[1] / "scripts/osworld-guest.py")
         )["action"]
-        for delta in (-50, 21, 78):
+        for delta in (-50, -12, -1, 1, 12, 21, 78):
             result = Obj(command=Obj(verb="scroll"), events=[Obj(x=400, y=360, dx=0, dy=delta)])
             gui = Mock()
             exec(action(wire(result, [], [])), {"g": gui})
             parts = [x.args[0] for x in gui.scroll.call_args_list]
-            self.assertEqual(sum(parts), delta)
+            self.assertLessEqual(abs(sum(parts) * 120 - delta * 40 * 1.5), 60)
+            self.assertGreater(sum(parts) * delta, 0)
             self.assertLessEqual(max(map(abs, parts)), 20)
         with self.assertRaises(ValueError):
             action("wheel-lines 100 100 0 1000000")
@@ -328,3 +329,13 @@ class DesktopControls(unittest.TestCase):
         ]:
             self.assertIsNone(target(xml.replace('name="Home"', link), 120, 150))
         self.assertIsNone(target(xml, 489, 719))
+
+class TaskBudget(unittest.TestCase):
+    def test_model_turns_are_shared_across_phases_not_counted_as_clicks(self):
+        from livestage.osworld_direct import remaining_budget
+
+        phases = [{"turns": 110, "actions": 321}, {"turns": 42, "actions": 90}]
+        self.assertEqual(remaining_budget(3600, 799, phases), (2801, 348))
+        self.assertEqual(remaining_budget(3600, 3601, phases), (0, 348))
+        self.assertEqual(remaining_budget(3600, 3, [{"turns": 500}]), (3597, 0))
+        self.assertEqual(remaining_budget(600, 510, phases), (600, 200))

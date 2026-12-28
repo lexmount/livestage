@@ -9,7 +9,7 @@ from pathlib import Path
 
 REVISION = "3d778a3c9a34a079316f70df023b166700445792"
 RELEASE = "osworld-v2.1"
-DIRECT_INTERFACE = "direct-v3"
+DIRECT_INTERFACE = "direct-v4"
 
 
 def check_checkout(root, revision):

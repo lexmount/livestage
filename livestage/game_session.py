@@ -24,3 +24,14 @@ def check_log(folder, *, pilot=False):
         or len(json.loads((folder / "record.json").read_bytes())) != 1
     ):
         raise RuntimeError("Incomplete game session")
+
+
+def failure_streak(previous, result):
+    """Back off after consecutive failed runs without commands."""
+    from .provider_errors import exhausted
+
+    if exhausted(getattr(result, "error", None) or ""):
+        raise RuntimeError("No credits remaining")
+    if result is None or (result.status == "error" and not result.commands):
+        return previous + 1
+    return 0

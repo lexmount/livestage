@@ -694,7 +694,10 @@ async def run(a, uid, gate, prepare, released):
             if a.official:
                 result["decision_policy"] = "brain-deadline"
                 result["interface"] = DIRECT_INTERFACE
-                result["phase_seconds"] = a.seconds
+                if a.seconds == 3600:
+                    result.update(task_seconds=3600, task_turns=500)
+                else:
+                    result["phase_seconds"] = a.seconds
                 result["execution_host"] = "local" if a.host == "local" else "ssh"
                 result["planner_policy"] = PLANNER_POLICY
                 result["blank_turns"] = decisions.blanks
@@ -764,7 +767,7 @@ if __name__ == "__main__":
     parser.add_argument("ids", nargs="+")
     parser.add_argument("product", choices=("skydive", "freefall"))
     parser.add_argument("--launcher", type=Path)
-    parser.add_argument("--seconds", type=int, choices=(600, 1800), default=600)
+    parser.add_argument("--seconds", type=int, choices=(600, 1800, 3600), default=600)
     parser.add_argument("--checkout", type=Path, required=True)
     parser.add_argument("--judge-python", type=Path, required=True)
     parser.add_argument("--confirm-guest", action="store_true")
@@ -795,7 +798,8 @@ if __name__ == "__main__":
             saved = json.loads(file.read_bytes())
             if args.official and (
                 saved.get("interface") != DIRECT_INTERFACE
-                or saved.get("phase_seconds") != args.seconds
+                or saved.get("task_seconds", saved.get("phase_seconds")) != args.seconds
+                or (args.seconds == 3600 and saved.get("task_turns") != 500)
                 or saved.get("execution_host") != ("local" if args.host == "local" else "ssh")
             ):
                 parser.error("Use a new output for direct guest execution or a changed budget")

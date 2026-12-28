@@ -27,6 +27,20 @@ def prepare(checkout, out, *, animated=False):
     # Retain the game's planner prompt, native deadlines, frame transport and scoring.
     changes = [
         (
+            "from freefall.providers.openai_responses import OpenAIResponses",
+            "from freefall.providers.openai_responses import OpenAIResponses\n"
+            "from livestage.osworld_live import osworld_planner\n"
+            "from livestage.game_session import failure_streak",
+        ),
+        (
+            "else OpenAIResponses(a.model, base_url=a.base_url)",
+            "else osworld_planner(OpenAIResponses)(a.model, base_url=a.base_url)",
+        ),
+        (
+            'errors = errors + 1 if r is None or r.status == "error" else 0',
+            "errors = failure_streak(errors, r)",
+        ),
+        (
             "from freefall.decide.local import LocalDecider",
             "from livestage.freefall_profile import decisions",
         ),

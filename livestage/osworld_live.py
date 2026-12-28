@@ -263,7 +263,11 @@ def guest_keyboard(events, allowed, held=()):
         if 0 < len(text) <= 256 and text.isascii() and text.isprintable():
             return "write " + text
         return "text " + text
-    keys = [_KEY_NAMES.get(e.key, e.key) for e in events if e.kind == "key_down"]
+    pressed = [e.key for e in events if e.kind == "key_down"]
+    # Freefall normalizes Linux win/super to cmd. A lone Super opens app search.
+    if not held and pressed == ["cmd"] and "super" in allowed:
+        return "super"
+    keys = [_KEY_NAMES.get(key, key) for key in pressed]
     keys.extend(held)
     modifiers = ("ctrl", "alt", "shift")
     keys = [k for k in modifiers if k in keys] + [k for k in keys if k not in modifiers]
@@ -398,6 +402,14 @@ def osworld_planner(provider, telemetry=None, *, recover_empty=True):
                                     chunk = prefix
                                 yield chunk
                     except Exception as exc:
+                        from livestage.provider_errors import exhausted
+
+                        if exhausted(str(exc)):
+                            import sys
+
+                            # Brain replaces provider details with a generic terminal error.
+                            print("credit_balance_exhausted", file=sys.stderr, flush=True)
+                            raise
                         # The pinned Responses providers expose this reason only in the error.
                         if (
                             started

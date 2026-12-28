@@ -79,7 +79,7 @@ def review(directory):
     events = trace / "executor.jsonl"
     if events.exists() and any(json.loads(line)[2] for line in events.read_text().splitlines()):
         flags.append("unsupported_input")
-    if record.get("interface") in {"direct-v1", "direct-v2", DIRECT_INTERFACE}:
+    if record.get("interface") in {"direct-v1", "direct-v2", "direct-v3", DIRECT_INTERFACE}:
         commands = [c.split()[0] for _, c, _ in steps if not c.startswith("ask ")]
         delivered = [line.split()[1] for line in log.splitlines() if line.startswith("gui ")]
         if commands != delivered:

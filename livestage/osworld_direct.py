@@ -8,7 +8,7 @@ import json
 import os
 import time
 
-from .freefall_profile import LUNA, Screens, settings, terminal_outcome
+from .freefall_profile import LUNA, REV, Screens, desktop_revision, settings, terminal_outcome
 from .osworld_live import (
     UNMAPPED_KEY,
     guest_keyboard,
@@ -25,6 +25,12 @@ def point(event):
     return f"{int((int(event.x) + 0.5) * 1.5)} {int((int(event.y) + 0.5) * 1.5)}"
 
 
+def wheel_ticks(lines):
+    # 40 screenshot pixels per Freefall line, 1.5x guest scale and
+    # 120 desktop pixels per X11 wheel notch in Chromium.
+    return (1 if lines > 0 else -1) * ((abs(lines) + 1) // 2)
+
+
 def wire(result, allowed, held):
     cmd = result.command
     keys = sorted(guest_modifiers(held))
@@ -32,10 +38,11 @@ def wire(result, allowed, held):
         return guest_keyboard(result.events, allowed, keys)
     if cmd.verb == "scroll" and not keys:
         e = result.events[-1]
-        if max(abs(e.dx), abs(e.dy)) <= 20:
-            return f"wheel {point(e)} {e.dx} {e.dy}"
+        dx, dy = wheel_ticks(e.dx), wheel_ticks(e.dy)
+        if max(abs(dx), abs(dy)) <= 20:
+            return f"wheel {point(e)} {dx} {dy}"
         if max(abs(e.dx), abs(e.dy)) <= 100:
-            return f"wheel-lines {point(e)} {e.dx} {e.dy}"
+            return f"wheel-lines {point(e)} {dx} {dy}"
         return None
     if cmd.verb == "move" and not keys:
         return "hover " + point(result.events[0])
@@ -75,6 +82,13 @@ async def deliver(send, action):
         raise
 
 
+def remaining_budget(seconds, elapsed, phases):
+    """The extended run shares model turns and acting time across all phases."""
+    if seconds == 3600:
+        return max(0, seconds - elapsed), max(0, 500 - sum(p["turns"] for p in phases))
+    return seconds, 200
+
+
 async def drive(
     first,
     feed,
@@ -101,6 +115,12 @@ async def drive(
     from freefall.safety.gate import SafetyGate
     from freefall.safety.killswitch import KillSwitch
 
+    extended = seconds == 3600
+    seconds, turns = remaining_budget(seconds, total, observations)
+    if not seconds:
+        return "timeout"
+    if not turns:
+        return "max_turns"
     start = time.monotonic()
     clock, ring, stop = SessionClock(), FrameRing(), KillSwitch()
     endpoint = os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
@@ -113,6 +133,7 @@ async def drive(
         return await asyncio.to_thread(image_bytes, (feed.latest if live else None) or latest)
 
     screens = Screens(grab, ring, clock, settings(desktop=True))
+    screens.stats["turns"] = 0
     observations.append(screens.stats)
 
     async def send(action):
@@ -175,7 +196,7 @@ async def drive(
                 and cmd.args["key"] in ("cmd", "shift", "control", "option", "all")
             ):
                 return await super()._post_events(res)
-            if stop.stopped or count >= 200:
+            if stop.stopped or (not extended and count >= 200):
                 res.error = "Execution budget exhausted"
                 stop.trigger("step limit")
                 return
@@ -205,8 +226,13 @@ async def drive(
                     raise
             with (work / "executor.jsonl").open("a") as log:
                 print(json.dumps([before, cmd.verb, bool(res.error), len(steps)]), file=log)
-            if count >= 200:
+            if not extended and count >= 200:
                 stop.trigger("step limit")
+
+    class TaskBrain(osworld_brain(Brain)):
+        async def _turn(self, turn):
+            screens.stats["turns"] += 1
+            return await super()._turn(turn)
 
     request = first["instruction"]
     if first.get("interactive"):
@@ -215,7 +241,7 @@ async def drive(
         try:
             async with asyncio.timeout(seconds):
                 while True:
-                    brain = osworld_brain(Brain)(
+                    brain = TaskBrain(
                         provider=osworld_planner(OpenAIResponses, telemetry)(
                             LUNA, base_url=endpoint
                         ),
@@ -233,7 +259,7 @@ async def drive(
                         telemetry=telemetry,
                         killswitch=stop,
                         config=BrainConfig(
-                            max_turns=200,
+                            max_turns=turns,
                             max_seconds=seconds,
                             max_tokens=tokens,
                             platform="linux",
@@ -241,14 +267,24 @@ async def drive(
                         ),
                         printer=lambda _: None,
                     )
+                    if extended and desktop_revision() == REV:
+                        brain.hints.append(
+                            "For multi-step tasks, use note to keep facts and progress across "
+                            "screens. Only the last 12 commands are shown. If navigation repeats "
+                            "without progress, switch strategy. Check the saved result before done."
+                        )
                     result = await brain.run(request)
+                    if extended:
+                        turns -= result.turns
                     if failure:
                         raise failure[0]
-                    if count >= 200:
+                    if not extended and count >= 200:
                         return "step_limit"
                     if result.status == "error":
                         return terminal_outcome(result.error or "")
                     if result.status == "asked" and first.get("interactive") and result.summary:
+                        if turns <= 0 or result.turns == 0:
+                            return "max_turns"
                         answer = await deliver(send, "ask " + result.summary)
                         request += (
                             "\nQuestion: " + result.summary + "\nUser reply: " + answer["answer"]

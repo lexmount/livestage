@@ -105,6 +105,7 @@ class KeyboardTests(unittest.IsolatedAsyncioTestCase):
 
     def test_guest_commands(self):
         for keys, expected in [
+            (["cmd"], "super"),
             (["cmd", "o"], "ctrl+o"),
             (["option", "f"], "alt+f"),
             (["option", "control", "o"], "ctrl+alt+o"),

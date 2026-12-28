@@ -11,16 +11,15 @@ output limit stays in the results.
 | --- | ---: | --- |
 | MiniWoB++ | 260 | 130 tasks each with text and speech, 600 output tokens per turn, 16 turns, 60 seconds |
 | macOSWorld | 217 | One clean clone per task, 4,096 tokens, 25 turns, 100 seconds |
-| OSWorld v2.1 | 108 | Linux target, 16,384 tokens, 200 turns, 600 seconds per phase |
+| OSWorld v2.1 | 108 | Linux target, 16,384 tokens, 500 model turns and 3,600 seconds per task |
 | Game Bench | 50 | Chinese page, seed 1, upstream 4,096-token budget and game clock |
 | Cekura | 84 | GPT-Realtime 2.1, 39 interruptions and 45 acknowledgements |
 | Full-Duplex-Bench actions | 498 | GPT-Realtime 2.1, 400 interruptions and 98 acknowledgements |
-| Full-Duplex-Bench audio | 400 | Gemini 4 Live, recorded loopback and provider events |
+| Full-Duplex-Bench audio | 400 | GPT-Realtime 2.1, recorded loopback and provider events |
 
 The table describes **lex-freefall** on [Freefall 0.3.2](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.2).
-Both desktop models use GPT-6 Luna. The two click tests use GPT-Realtime 2.1
-to keep acting during speech. The speech stop test retains Gemini 4 Live,
-which stopped on 291 of 400 clips in the previous round. The click tests
+Both desktop models use GPT-6 Luna. All three voice tests use GPT-Realtime 2.1.
+The click tests
 also honor requested waits and run with exclusive desktop access.
 These changes affect the whole configuration. They do not isolate a model effect.
 
@@ -52,7 +51,7 @@ round web
 round mac --tart "$TART" --machines "$MACHINES" --base "$BASE" --office "$OFFICE" --ssh "$SSH_HELPER"
 # Copy the local Ubuntu run directory into "$OUT/ubuntu" before export.
 round actions --route openai-realtime:gpt-realtime-2.1
-LIVESTAGE_FOREGROUND=1 round audio --route gemini-live:gemini-4-live
+LIVESTAGE_FOREGROUND=1 round audio --route openai-realtime:gpt-realtime-2.1
 round game
 ```
 
@@ -117,7 +116,7 @@ chat session participates. Use a fresh output directory for this profile.
 
 Use a dedicated Mac with Chrome. Install the controller and a separate Python 3.13
 worker in the same checkout. Set OPENAI_API_KEY in the environment and add
-GEMINI_API_KEY for voice sessions. Only use inputs cleared for the selected
+GEMINI_API_KEY only for the Gemini profile. Only use inputs cleared for the selected
 providers. Keep recordings private. Run one desktop agent at a time.
 
 ```sh
@@ -192,8 +191,10 @@ submit a form, the guest checks its accessibility tree twice. Only a visible
 tab, navigation button or address field in the browser toolbar can pass.
 The guest rejects page content and cancels the click if the tree changes.
 Named payment, credential and system prompts remain blocked. Task 050
-permits action snapshots only. The controlled budget is 600 seconds per phase,
-200 actions and up to 16,384 output tokens per turn. These are study settings.
+permits action snapshots only. The local launcher sets a shared limit of 3,600 seconds and 500 model turns per task. A model turn may issue several desktop actions. Setup and grading time are excluded. Each turn allows up to 16,384 output tokens.
+The tuned 0.3.2 worker also reminds the planner to keep notes, change strategy
+when navigation repeats and verify the saved result. Both versions use GUI
+controls. Neither receives a shell API, direct file access or grader feedback.
 A timeout includes unfinished work and does not imply completion.
 
 Review a partial run without replaying tasks with

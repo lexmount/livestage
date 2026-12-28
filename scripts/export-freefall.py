@@ -9,7 +9,7 @@ from pathlib import Path
 from harness.record_io import canonical_json_sha256, file_sha256
 
 from livestage import cohort, interruption, osworld, osworld_results, playback
-from livestage.comparison import FILES, HYBRID, compare, inventory, validate
+from livestage.comparison import FILES, VOICE_BY_REVISION, compare, inventory, validate
 from livestage.desktop_evidence import WITHDRAWN
 from livestage.freefall_profile import LUNA, REV, STT
 from livestage.osworld_live import compatible_planner
@@ -158,7 +158,8 @@ def ubuntu(root, plan):
             d.get("interface") == osworld.DIRECT_INTERFACE
             and bool(d.get("recordings")) == (key != "050")
             and d.get("execution_host") == "local"
-            and d.get("phase_seconds") == 600
+            and d.get("task_seconds") == 3600
+            and d.get("task_turns") == 500
             and d.get("max_tokens") == 16384
             and d.get("decision_policy") == "brain-deadline"
             and compatible_planner(d)
@@ -185,14 +186,14 @@ def sound(root, study):
     manifest = playback.inventory()
     for key, row in inventory(study):
         data = read(root / "audio" / (key + ".json"))
-        record = playback.score(key, data, manifest, route=HYBRID["audio"])
+        record = playback.score(key, data, manifest, route=VOICE_BY_REVISION[REV])
         validate(row["sha"] == data["sha"], "Changed speech clip")
         record["detected"] = any(v > playback.CUTOFF for _, v, _ in data["frames"])
         yield key, record
 
 
 def actions(root, study, suite, approved):
-    profile, revision, _ = interruption.versions("freefall", suite, route=HYBRID["actions"])
+    profile, revision, _ = interruption.versions("freefall", suite, route=VOICE_BY_REVISION[REV])
     for key, row in inventory(study):
         x, digest = cached(
             root / suite / "freefall" / (key + ".json"),
@@ -203,7 +204,7 @@ def actions(root, study, suite, approved):
             approved.get(key),
         )
         validate(
-            x["backend"] == HYBRID["actions"] and x["capture"]["kept"] > 0, "Different Live session"
+            x["backend"] == VOICE_BY_REVISION[REV] and x["capture"]["kept"] > 0, "Different Live session"
         )
         yield (
             key,
@@ -246,7 +247,7 @@ def game(root):
         == "65546f57c08500d12788b7f61b1da8cfadb4291e2abfe0169812895d80ebf08d"
         and p["adapter"]
         == file_sha256(path / "runner.py")
-        == "11c2040e6e5a2ab6ce503b8e8c5f261b6ef49bff346533f1e9f15c7d7b590fa6"
+        == "3c4ff106de82d190dafe8c26354c73f3c4d7daa1c2c8f662f61358fe7345faf1"
         and p["tokens"] == 4096
         and p["language"] == "zh"
         and not p["pilot"]
@@ -278,7 +279,7 @@ def main():
     p.add_argument("--voice", type=Path)
     a = p.parse_args()
     voice = a.voice or a.root
-    result = dict(revision=REV, planner=LUNA, live=HYBRID, studies={})
+    result = dict(revision=REV, planner=LUNA, live=VOICE_BY_REVISION[REV], studies={})
     for name in FILES:
         approved = {}
         study = Study((a.site / "results" / (name + ".json")).read_bytes())

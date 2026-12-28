@@ -16,6 +16,7 @@ from pathlib import Path
 from time import sleep as backoff
 
 from livestage.freefall_profile import LIVE_ROUTES, LUNA
+from livestage.provider_errors import exhausted
 
 HERE = Path(__file__).resolve().parent
 DESKTOP = HERE / "desktop"
@@ -221,6 +222,8 @@ def run(out, name, command, *, env=None, retry=False, receipt=None, report=None)
                 return False
             log.seek(pos)
             error = log.read().lower()
+        if exhausted(error.decode("utf-8", errors="replace")):
+            raise RuntimeError("Provider has no credits remaining. Resume after funding.")
         i = 1 if retry and sum(1 for _ in cache.rglob("*.json")) > before else i + 1
         if not any(
             k in error
@@ -308,7 +311,7 @@ def ubuntu(args):
     common = [
         "freefall",
         "--seconds",
-        str(getattr(args, "seconds", 600)),
+        str(getattr(args, "seconds", 3600)),
         "--checkout",
         args.checkout,
         "--judge-python",
@@ -357,9 +360,11 @@ def main():
         "--case", action="append", help="Select a macOSWorld UUID or OSWorld ID (repeatable)"
     )
     p.add_argument("--route", choices=LIVE_ROUTES)
-    p.add_argument("--seconds", choices=(600, 1800), type=int, default=600)
+    p.add_argument("--seconds", choices=(600, 1800, 3600), type=int)
     a = p.parse_args()
-    if a.seconds != 600 and a.lane != "ubuntu":
+    if a.seconds is None and a.lane == "ubuntu":
+        a.seconds = 3600
+    if a.seconds is not None and a.lane != "ubuntu":
         p.error("--seconds only applies to Ubuntu")
     if a.route and a.lane not in ("audio", "actions"):
         p.error("--route is for audio and actions only")
@@ -381,9 +386,9 @@ def main():
         lock = directory / "freefall-desktop.lock"
     ctl = [sys.executable, "-I", "-m"]
     w = ["--worker", a.worker]
-    from livestage.freefall_profile import GEMINI_FALLBACK, REALTIME
+    from livestage.freefall_profile import REALTIME
 
-    live = w + ["--route", a.route or (REALTIME if a.lane == "actions" else GEMINI_FALLBACK)]
+    live = w + ["--route", a.route or REALTIME]
     with progress(out, a.lane) as report, lock.open("a") as guard:
         deadline = time.monotonic() + 24 * 3600
         while True:
