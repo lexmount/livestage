@@ -517,7 +517,7 @@ async def run(a, uid, gate, prepare, released):
                             if launch("remote") != "submitted":
                                 raise RuntimeError("Not submitted")
                             try:
-                                await review.start(page, launch, ubuntu=True)
+                                await review.start(page, launch)
                                 end = SessionEnd()
                                 stopped = False
                                 observed = None

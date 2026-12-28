@@ -156,7 +156,7 @@ async def drive(
             v.action == "confirm"
             and (
                 not v.force
-                or target in {"browser_tab", "navigation", "search_field", "static_content"}
+                or target in {"browser_tab", "navigation", "search_field"}
             )
             and not stop.stopped
             and cmd.verb

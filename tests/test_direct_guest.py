@@ -8,7 +8,12 @@ class DirectGuest(unittest.TestCase):
     def test_finder_navigation_and_clipboard(self):
         from livestage.freefall_mac import command
 
-        for key, expected in [("[", "finder-back"), ("]", "finder-forward"), ("v", "paste"), ("c", "copy")]:
+        for key, expected in [
+            ("[", "finder-back"),
+            ("]", "finder-forward"),
+            ("v", "paste"),
+            ("c", "copy"),
+        ]:
             self.assertEqual(command(Obj(verb="press", args={"keys": ["cmd", key]})), expected)
         self.assertIsNone(command(Obj(verb="press", args={"keys": ["cmd", "option", "["]})))
 
@@ -303,7 +308,7 @@ class DesktopControls(unittest.TestCase):
         with self.assertRaises(ValueError):
             action("wheel-lines 100 100 0 1000000")
 
-    def test_only_navigation_in_the_active_static_fixture_receives_consent(self):
+    def test_local_documents_cannot_grant_consent(self):
         import runpy
         from pathlib import Path
 
@@ -315,14 +320,11 @@ class DesktopControls(unittest.TestCase):
         <document-web showing="true" screencoord="(70, 114)" size="(1850, 966)">
         <landmark tag="nav"><link name="Home" tag="a" showing="true" enabled="true" visible="true" screencoord="(100, 137)" size="(300, 220)"/>
         </landmark></document-web></frame></application></desktop-frame>"""
-        self.assertIsNone(target(xml, 120, 150))
-        self.assertEqual(target(xml, 120, 150, {"9876"}), "navigation")
-        for replacement in ("Pay", "Send", "Sign in", "Delete"):
-            self.assertIsNone(target(xml.replace("Home", replacement), 120, 150, {"9876"}))
-        self.assertIsNone(target(xml.replace("localhost", "example.org"), 120, 150, {"9876"}))
-
-        self.assertEqual(target(xml, 489, 719, {"9876"}), "static_content")
-        self.assertIsNone(target(xml, 489, 719, {"9000"}))
-        self.assertIsNone(target(xml, 489, 100, {"9876"}))
-        for role in ["push-button", "password-text", "dialog"]:
-            self.assertIsNone(target(xml.replace("<link ", "<" + role + " "), 120, 150, {"9876"}))
+        for link in [
+            'name="Home"',
+            'name="Remove"',
+            'name="Home" download="file"',
+            'name="Home" onclick="remove()"',
+        ]:
+            self.assertIsNone(target(xml.replace('name="Home"', link), 120, 150))
+        self.assertIsNone(target(xml, 489, 719))

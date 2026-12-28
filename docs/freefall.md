@@ -189,7 +189,8 @@ The worker samples the 1920 × 1080 guest at 4 Hz and scales it to 1280 × 720.
 It sends inputs directly to the disposable guest. The safety gate can confirm
 ordinary guest interactions. If Freefall cannot tell whether a click would
 submit a form, the guest checks its accessibility tree twice. Only a visible
-browser tab, navigation or search control, or plain content on a static page served by the fixture can pass this check.
+tab, navigation button or address field in the browser toolbar can pass.
+The guest rejects page content and cancels the click if the tree changes.
 Named payment, credential and system prompts remain blocked. Task 050
 permits action snapshots only. The controlled budget is 600 seconds per phase,
 200 actions and up to 16,384 output tokens per turn. These are study settings.

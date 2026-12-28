@@ -50,10 +50,10 @@ Keep new measurements separate. Model updates and timing can change outcomes.
 
 Build the launcher from the same checkout as the runner. On an English
 Skydive installation, the runner watches the launcher during each trial.
-It can answer a single pointer request when the foreground Chrome tab
-matches the trial. A pause, system prompt or unrelated window never grants
-consent. An unrecognized approval control interrupts the trial. Check the
-worker log before including it in a comparison.
+Skydive reviews proposed actions itself. The runner can continue after a weekly
+usage reminder if the tagged tab is in front and quota remains. If Skydive asks
+for explicit action approval, the runner interrupts the trial without scoring
+it. The launcher exposes a description but no verifiable input target.
 
 Freefall runs with ordinary confirmations off in the test worker.
 The [fixture policy](freefall.md) covers mandatory prompts. Both runners

@@ -310,19 +310,9 @@ assert p.poll() is None""")
         env.setup_controller.reset_cache_dir(env.cache_dir)
         env._apply_task_runtime_overrides(task)
         original_launch = env.setup_controller.launch
-        static_ports = set()
 
         def launch_clean(command, shell=False):
-            result = original_launch(clean_browser_launch(command), shell=shell)
-            if (
-                not shell
-                and isinstance(command, list)
-                and len(command) >= 4
-                and command[:3] == ["python3", "-m", "http.server"]
-                and str(command[3]).isdigit()
-            ):
-                static_ports.add(str(command[3]))
-            return result
+            return original_launch(clean_browser_launch(command), shell=shell)
 
         env.setup_controller.launch = launch_clean
         if task_id == "035":
@@ -476,7 +466,7 @@ shutil.rmtree("/tmp/LIBERO.git")
                 frame_requests.put(response)
                 return response.get(timeout=8)
 
-        interact(task, env, snap, execute, static_ports)
+        interact(task, env, snap, execute)
 
 
 # Advertise the same shortcuts we accept. The host never sends raw key names
@@ -496,7 +486,7 @@ GUEST_KEYS = (
 )
 
 
-def interact(task, env, snap, execute, static_ports=()):
+def interact(task, env, snap, execute):
     phases = getattr(task, "get_phases", lambda: [])()
     scores = []
     count = 0
@@ -527,7 +517,7 @@ def interact(task, env, snap, execute, static_ports=()):
                 response = requests.get(env.controller.http_server + "/accessibility", timeout=4)
                 response.raise_for_status()
                 tree = response.json()["AT"]
-                kind = navigation_target(tree, int(x), int(y), static_ports)
+                kind = navigation_target(tree, int(x), int(y))
                 # Keep the snapshot local. A replacement sharing the same role
                 # and bounds must not inherit the preceding approval.
                 return (kind, hashlib.sha256(tree.encode()).digest()) if kind else None
@@ -579,7 +569,7 @@ def interact(task, env, snap, execute, static_ports=()):
     reply(dict(score={"score": total, "phases": scores}, actions=count))
 
 
-def navigation_target(xml, x, y, static_ports=()):
+def navigation_target(xml, x, y):
     """Classify visible browser navigation controls without exposing page text."""
     import xml.etree.ElementTree as ET
 
@@ -613,46 +603,12 @@ def navigation_target(xml, x, y, static_ports=()):
         return None
     documents = list(windows[0].iter("document-web"))
     web = {node for doc in documents for node in doc.iter()}
-    local_nav = set()
-    passive = False
-    for field in windows[0].iter("entry"):
-        a = props(field)
-        url = re.fullmatch(
-            r"(?:http://)?(?:127\.0\.0\.1|localhost):(\d+)(?:/.*)?", field.text or ""
-        )
-        if (
-            url
-            and field not in web
-            and len(documents) == 1
-            and url[1] in static_ports
-            and a.get("class") == "OmniboxViewViews"
-            and a.get("showing") == "true"
-            and a.get("focused") != "true"
-        ):
-            # A click on plain content can dismiss Find or restore focus. Only
-            # accept it inside the guest's own static document. Interactive
-            # descendants and overlays are still classified below.
-            passive = any(
-                contains(props(doc)) and props(doc).get("showing") == "true"
-                for doc in windows[0].iter("document-web")
-            )
-            local_nav = {
-                node
-                for area in documents[0].iter("landmark")
-                if props(area).get("tag") in {"aside", "nav"}
-                for node in area.iter()
-            }
+    if any(contains(props(doc)) for doc in documents):
+        return None
     hits = []
-    # Scrolled content can report negative screen coordinates above the viewport.
-    # Clip it to the web document before testing controls in Chrome's own toolbar.
-    outside = {
-        node
-        for doc in windows[0].iter("document-web")
-        if not contains(props(doc))
-        for node in doc.iter()
-    }
+    # Ignore scrolled document nodes whose bounds extend over the toolbar.
     for n in windows[0].iter():
-        if n in outside:
+        if n in web:
             continue
         a = props(n)
         if a.get("showing") != "true":
@@ -660,10 +616,6 @@ def navigation_target(xml, x, y, static_ports=()):
         if n.tag in {"dialog", "alert", "menu", "password-text"}:
             return None
         if not contains(a):
-            continue
-        if passive and n.tag in {"paragraph", "heading"}:
-            continue
-        if n in local_nav and n.tag in {"list", "list-item"}:
             continue
         if n.tag in {
             "panel",
@@ -687,23 +639,10 @@ def navigation_target(xml, x, y, static_ports=()):
             continue
         if a.get("enabled") != "true" or a.get("visible") != "true":
             return None
-        if n not in web and n.tag == "page-tab" and a.get("class") == "Tab" and y < 90:
+        if n.tag == "page-tab" and a.get("class") == "Tab" and y < 90:
             hits.append("browser_tab")
         elif (
-            n in local_nav
-            and n.tag == "link"
-            and a.get("tag") == "a"
-            and a.get("name")
-            and not re.search(
-                r"pay|buy|purchase|order|send|submit|delete|sign|account|login|checkout|credential|password|permission|download",
-                a["name"],
-                re.I,
-            )
-        ):
-            hits.append("navigation")
-        elif (
-            n not in web
-            and n.tag == "push-button"
+            n.tag == "push-button"
             and a.get("class")
             in {
                 "BackButton",
@@ -713,12 +652,10 @@ def navigation_target(xml, x, y, static_ports=()):
             and a.get("name", "").casefold() in {"back", "forward", "reload"}
         ):
             hits.append("navigation")
-        elif n not in web and n.tag == "entry" and a.get("class") == "OmniboxViewViews":
+        elif n.tag == "entry" and a.get("class") == "OmniboxViewViews":
             hits.append("search_field")
         else:
             return None
-    if not hits and passive:
-        return "static_content"
     return hits[0] if len(hits) == 1 else None
 
 
