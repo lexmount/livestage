@@ -14,7 +14,9 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,6 +28,43 @@ from livestage import macarena, macarena_results  # noqa: E402
 HERE = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE = "LiveStageMacArena"
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+_SYSTEM_READ_SUBPATHS = (
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/dev",
+    "/Library/Apple",
+    "/Library/Developer",
+    "/Library/Frameworks",
+    "/Library/Preferences/Logging",
+    "/Applications/Xcode.app",
+    "/opt/homebrew",
+    "/usr/local",
+    "/private/etc",
+    "/private/var/db/timezone",
+    "/private/var/select",
+    "/private/var/run/mDNSResponder",
+)
+_SYSTEM_METADATA_LITERALS = (
+    "/",
+    "/Users",
+    "/Volumes",
+    "/Library",
+    "/Applications",
+    "/System",
+    "/opt",
+    "/private",
+    "/private/var",
+    "/private/tmp",
+    "/var",
+    "/tmp",
+    "/etc",
+)
+
+
+class InfraBootstrapError(RuntimeError):
+    """Raised for VM setup or pre-action provider failures that may be retried on resume."""
 _FORBIDS_CDP = re.compile(
     r"\b(?:do not|don['’]t|never|must not|cannot|without)\b[^.;\n]{0,160}"
     r"\b(?:dev(?:eloper)?[ -]?tools?|devtools|cdp|chrome devtools protocol)\b",
@@ -155,23 +194,56 @@ def _group_alive(pgid: int, proc: subprocess.Popen) -> bool:
         return proc.poll() is None
 
 
-def _terminate_process_group(pgid: int, proc: subprocess.Popen) -> None:
-    """Terminate and reap an adapter process group so no child survives the trial."""
-    if not _group_alive(pgid, proc):
+def _pids_with_token(token: str) -> set[int]:
+    """Locate any lingering local processes still carrying this trial's environment token."""
+    found: set[int] = set()
+    me = os.getpid()
+    needle = f"LIVESTAGE_TRIAL_TOKEN={token}".encode()
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            if pid == me:
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                if needle in (entry / "environ").read_bytes():
+                    found.add(pid)
+    return found
+
+
+def _terminate_process_group(pgid: int, proc: subprocess.Popen, token: str = "") -> None:
+    """Terminate and reap an adapter process group and any token-tagged descendants."""
+    extra_pids = _pids_with_token(token) if token else set()
+    if not _group_alive(pgid, proc) and not extra_pids:
         with contextlib.suppress(Exception):
             proc.wait(timeout=1.0)
         return
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, signal.SIGTERM)
+    for pid in extra_pids:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGTERM)
     term_deadline = time.monotonic() + 0.5
-    while time.monotonic() < term_deadline and _group_alive(pgid, proc):
+    while time.monotonic() < term_deadline and (
+        _group_alive(pgid, proc) or (token and _pids_with_token(token))
+    ):
         time.sleep(0.05)
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, signal.SIGKILL)
+    for pid in (_pids_with_token(token) if token else ()):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.kill(pid, signal.SIGKILL)
     with contextlib.suppress(Exception):
         proc.wait(timeout=2.0)
     reap_deadline = time.monotonic() + 1.0
-    while time.monotonic() < reap_deadline and _group_alive(pgid, proc):
+    while time.monotonic() < reap_deadline and (
+        _group_alive(pgid, proc) or (token and _pids_with_token(token))
+    ):
+        for pid in (_pids_with_token(token) if token else ()):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
         time.sleep(0.05)
 
 
@@ -212,8 +284,9 @@ def build_seatbelt_policy(
     allowed_roots: tuple[Path, ...],
     protected_roots: tuple[Path, ...],
     real_home: Path,
+    extra_tcp_ports: tuple[int, ...] = (),
 ) -> str:
-    """Build a macOS Seatbelt profile isolating the adapter from host secrets and graders."""
+    """Build a default-deny macOS Seatbelt profile isolating filesystem, network and sessions."""
     sbox = sandbox_dir.resolve()
     home = real_home.resolve()
     secret_dirs = tuple(
@@ -234,37 +307,80 @@ def build_seatbelt_policy(
                     f"Adapter runtime directory {allowed} overlaps protected path {bad}"
                 )
 
-    meta_rules = "\n  ".join(
-        sorted(
-            {
-                f"(literal {_sbpl_quote(anc)})"
-                for target in (sbox, *resolved_allowed)
-                for anc in _ancestors(target)
-            }
-        )
-    )
-    allow_read_rules = "\n  ".join(
-        f"(subpath {_sbpl_quote(p)})" for p in (sbox, *resolved_allowed)
-    )
-    deny_initial_rules = "\n  ".join(
-        f"(subpath {_sbpl_quote(p)})"
-        for p in dict.fromkeys(p.resolve() for p in (home, *protected_roots))
-    )
+    runtime_roots = [sbox, *resolved_allowed]
+    base_py = Path(sys.base_prefix).resolve()
+    if (
+        base_py != home
+        and not home.is_relative_to(base_py)
+        and not any(_paths_overlap(base_py, bad) for bad in forbidden)
+    ):
+        runtime_roots.append(base_py)
+    unique_runtime = tuple(dict.fromkeys(runtime_roots))
+
+    meta_set = {f'(literal "{lit}")' for lit in _SYSTEM_METADATA_LITERALS}
+    for target in unique_runtime:
+        for anc in _ancestors(target):
+            meta_set.add(f"(literal {_sbpl_quote(anc)})")
+    meta_rules = "\n  ".join(sorted(meta_set))
+
+    sys_read_rules = "\n  ".join(f'(subpath "{sp}")' for sp in _SYSTEM_READ_SUBPATHS)
+    runtime_read_rules = "\n  ".join(f"(subpath {_sbpl_quote(p)})" for p in unique_runtime)
     deny_final_rules = "\n  ".join(f"(subpath {_sbpl_quote(p)})" for p in forbidden)
+
+    ports = sorted({22, 443, 5000, 9222, *(p for p in extra_tcp_ports if 1 <= int(p) <= 65535)})
+    tcp_rules = "\n  ".join(f'(remote tcp "*:{port}")' for port in ports)
+
+    # Deny setpgid (82) and setsid (147) so no child can detach from the trial process group,
+    # deny all writes outside sbox, deny all file reads except system and declared runtime roots,
+    # and restrict outbound network to DNS, local IPC, guest ports and HTTPS/API ports.
     return (
         "(version 1)\n"
         "(allow default)\n"
+        "(deny syscall-unix (syscall-number 82) (syscall-number 147))\n"
         "(deny file-write*)\n"
         "(allow file-write*\n"
         f"  (subpath {_sbpl_quote(sbox)})\n"
         '  (literal "/dev/null")\n'
         '  (literal "/dev/zero")\n'
         '  (literal "/dev/dtracehelper"))\n'
-        f"(deny file-read*\n  {deny_initial_rules})\n"
-        + (f"(allow file-read-metadata\n  {meta_rules})\n" if meta_rules else "")
-        + f"(allow file-read*\n  {allow_read_rules})\n"
+        "(deny file-read*)\n"
+        f"(allow file-read-metadata\n  {meta_rules})\n"
+        '(allow file-read*\n  (literal "/")\n'
+        f"  {sys_read_rules}\n"
+        f"  {runtime_read_rules})\n"
         f"(deny file-read*\n  {deny_final_rules})\n"
+        "(deny network*)\n"
+        '(allow network-bind (local ip "localhost:*"))\n'
+        "(allow network-outbound\n"
+        '  (remote unix-socket (path-literal "/private/var/run/mDNSResponder"))\n'
+        f"  (remote unix-socket (subpath {_sbpl_quote(sbox)}))\n"
+        '  (remote ip "localhost:*")\n'
+        f"  {tcp_rules})\n"
     )
+
+
+def _valid_structured_output(data: dict, *, max_turns: int, returncode: int) -> bool:
+    """Return True if adapter output is a complete valid record usable verbatim."""
+    status = data.get("status")
+    effective_status = "completed" if status is None or status == "" else status
+    if not isinstance(effective_status, str) or effective_status not in macarena.STOPS:
+        return False
+    if returncode != 0 and effective_status == "completed":
+        return False
+    for key in ("turns", "actions", "input_tokens", "cache_read_tokens", "output_tokens"):
+        val = data.get(key)
+        if val is not None and (type(val) is not int or val < 0):
+            return False
+    turns = data.get("turns") or 0
+    in_tok = data.get("input_tokens") or 0
+    ca_tok = data.get("cache_read_tokens") or 0
+    if turns > max_turns or ca_tok > in_tok:
+        return False
+    rep_ms = data.get("elapsed_ms")
+    if rep_ms is not None and (type(rep_ms) is not int or rep_ms <= 0):
+        return False
+    timed_out_flag = data.get("timed_out")
+    return timed_out_flag is None or isinstance(timed_out_flag, bool)
 
 
 def invoke_adapter(
@@ -284,7 +400,7 @@ def invoke_adapter(
 ) -> dict:
     """Invoke an external product adapter inside an OS-enforced filesystem sandbox."""
     if not SANDBOX_EXEC.is_file() or not os.access(SANDBOX_EXEC, os.X_OK):
-        raise RuntimeError(
+        raise InfraBootstrapError(
             f"MacArena live execution requires macOS Seatbelt ({SANDBOX_EXEC}) to isolate adapters"
         )
     trace_dir = trace_dir.resolve()
@@ -300,10 +416,20 @@ def invoke_adapter(
     max_turns = profile["max_turns"]
     timeout_s = profile["timeout_s"]
 
+    extra_ports: tuple[int, ...] = ()
+    base_url = os.environ.get("LIVESTAGE_MODEL_BASE_URL") or ""
+    if base_url:
+        parsed_url = urllib.parse.urlparse(base_url)
+        if parsed_url.port:
+            extra_ports = (parsed_url.port,)
+        elif parsed_url.scheme == "http":
+            extra_ports = (80,)
+
     request_copy = trace_dir / "adapter_request.json"
     output_file = trace_dir / "agent_result.json"
     log_file = trace_dir / "adapter.log"
     grace_s = min(5, max(1, timeout_s // 20))
+    trial_token = uuid.uuid4().hex
 
     with (
         tempfile.TemporaryDirectory(prefix="livestage-macarena-sbox-") as raw_sbox,
@@ -356,6 +482,7 @@ def invoke_adapter(
             allowed_roots=allowed_roots,
             protected_roots=(*protected_roots, pol_dir, ROOT),
             real_home=real_home,
+            extra_tcp_ports=extra_ports,
         )
         policy_file = pol_dir / "adapter.sb"
         policy_file.write_text(policy_text, encoding="utf-8")
@@ -367,6 +494,7 @@ def invoke_adapter(
             "LANG": "en_US.UTF-8",
             "LIVESTAGE_ADAPTER_REQUEST": str(staged_req),
             "LIVESTAGE_ADAPTER_OUTPUT": str(staged_out),
+            "LIVESTAGE_TRIAL_TOKEN": trial_token,
         }
         for key in ("LIVESTAGE_MODEL_API_KEY", "LIVESTAGE_MODEL_BASE_URL", "OPENAI_API_KEY"):
             if os.environ.get(key):
@@ -377,7 +505,14 @@ def invoke_adapter(
         returncode = None
         with log_file.open("wb") as log_handle:
             proc = subprocess.Popen(
-                [str(SANDBOX_EXEC), "-f", str(policy_file), exec_path, str(staged_req), str(staged_out)],
+                [
+                    str(SANDBOX_EXEC),
+                    "-f",
+                    str(policy_file),
+                    exec_path,
+                    str(staged_req),
+                    str(staged_out),
+                ],
                 cwd=sbox_cwd,
                 env=env,
                 stdin=subprocess.DEVNULL,
@@ -389,23 +524,24 @@ def invoke_adapter(
                 returncode = proc.wait(timeout=timeout_s + grace_s)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                _terminate_process_group(proc.pid, proc)
+                _terminate_process_group(proc.pid, proc, trial_token)
             finally:
-                _terminate_process_group(proc.pid, proc)
+                _terminate_process_group(proc.pid, proc, trial_token)
         wall_ms = max(1, round((time.monotonic() - started) * 1000))
 
         staged_bytes = None
         if staged_out.is_file() and not staged_out.is_symlink():
             staged_bytes = staged_out.read_bytes()
 
+    salvaged: dict = {}
+    if staged_bytes is not None:
+        with contextlib.suppress(OSError, ValueError):
+            loaded = json.loads(staged_bytes)
+            if isinstance(loaded, dict):
+                salvaged = loaded
+
     if timed_out:
         elapsed_ms = max(wall_ms, timeout_s * 1000 + 1)
-        salvaged = {}
-        if staged_bytes is not None:
-            with contextlib.suppress(OSError, ValueError):
-                loaded = json.loads(staged_bytes)
-                if isinstance(loaded, dict):
-                    salvaged = loaded
         in_tok = _nonneg_int(salvaged.get("input_tokens"))
         timeout_payload = dict(
             status="timeout",
@@ -422,19 +558,49 @@ def invoke_adapter(
         )
         return {**timeout_payload, "timed_out": True}
 
-    if returncode != 0 or staged_bytes is None:
-        tail = _read_bounded_tail(log_file)
-        raise RuntimeError(f"Adapter exited with {returncode}: {tail}")
-    output_file.write_bytes(staged_bytes)
-    result = json.loads(staged_bytes)
-    if not isinstance(result, dict):
-        raise ValueError("Adapter output must be a JSON object")
-    reported_ms = result.get("elapsed_ms")
-    if reported_ms is not None and (type(reported_ms) is not int or reported_ms <= 0):
-        raise ValueError("Adapter reported an invalid elapsed_ms")
-    actual_ms = max(wall_ms, reported_ms) if reported_ms is not None else wall_ms
-    over_budget = actual_ms > timeout_s * 1000 or result.get("status") == "timeout"
-    return {**result, "elapsed_ms": actual_ms, "timed_out": over_budget}
+    # Only an explicit pre-action bootstrap/provider failure (0 turns, 0 actions) is retryable.
+    if (
+        salvaged.get("status") == "infra_failed"
+        and _nonneg_int(salvaged.get("turns")) == 0
+        and _nonneg_int(salvaged.get("actions")) == 0
+    ):
+        reason = str(salvaged.get("error") or _read_bounded_tail(log_file) or "bootstrap failure")
+        raise InfraBootstrapError(f"Pre-action adapter bootstrap failure: {reason[:240]}")
+
+    if staged_bytes is not None and _valid_structured_output(
+        salvaged, max_turns=max_turns, returncode=0 if returncode is None else returncode
+    ):
+        output_file.write_bytes(staged_bytes)
+        reported_ms = salvaged.get("elapsed_ms")
+        actual_ms = max(wall_ms, reported_ms) if reported_ms is not None else wall_ms
+        over_budget = (
+            actual_ms > timeout_s * 1000
+            or salvaged.get("status") == "timeout"
+            or bool(salvaged.get("timed_out"))
+        )
+        return {**salvaged, "elapsed_ms": actual_ms, "timed_out": over_budget}
+
+    # Any other crash, nonzero exit, or missing/malformed result during an established trial
+    # is preserved as a terminal failed (or timed-out) product attempt, never infra_failed.
+    in_tok = _nonneg_int(salvaged.get("input_tokens"))
+    actual_ms = max(wall_ms, _nonneg_int(salvaged.get("elapsed_ms")))
+    over_budget = actual_ms > timeout_s * 1000
+    crash_payload = dict(
+        status="timeout" if over_budget else "failed",
+        exit_code=returncode,
+        error=_read_bounded_tail(log_file),
+        turns=_nonneg_int(salvaged.get("turns"), cap=max_turns),
+        actions=_nonneg_int(salvaged.get("actions")),
+        elapsed_ms=actual_ms,
+        input_tokens=in_tok,
+        cache_read_tokens=_nonneg_int(salvaged.get("cache_read_tokens"), cap=in_tok),
+        output_tokens=_nonneg_int(salvaged.get("output_tokens")),
+    )
+    output_file.write_text(
+        json.dumps(crash_payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return {**crash_payload, "timed_out": over_budget}
 
 
 def utmctl(*args: str) -> str:
@@ -822,19 +988,28 @@ def main():
         )
         ov_map = macarena.overrides()
         by_id = {t["id"]: t for t in current_plan["trials"]}
+        infra_errors: list[str] = []
         for uid in todo:
-            run_single_trial(
-                upstream=upstream,
-                work=work,
-                runs_root=runs_root,
-                product=args.product,
-                product_meta=product_meta,
-                profile=profile,
-                trial_spec=by_id[uid],
-                ov=ov_map.get(uid),
-                template_name=args.template,
-                adapter_cmd=adapter_path,
-                adapter_roots=extra_roots,
+            try:
+                run_single_trial(
+                    upstream=upstream,
+                    work=work,
+                    runs_root=runs_root,
+                    product=args.product,
+                    product_meta=product_meta,
+                    profile=profile,
+                    trial_spec=by_id[uid],
+                    ov=ov_map.get(uid),
+                    template_name=args.template,
+                    adapter_cmd=adapter_path,
+                    adapter_roots=extra_roots,
+                )
+            except Exception as trial_exc:  # noqa: BLE001
+                infra_errors.append(f"{uid}: {trial_exc}")
+                print(f"[infra_failed] {uid}: {trial_exc}", file=sys.stderr)
+        if infra_errors:
+            raise RuntimeError(
+                f"{len(infra_errors)} task(s) hit infrastructure errors; rerun to retry: {infra_errors[0]}"
             )
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.error(str(error))

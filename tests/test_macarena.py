@@ -566,6 +566,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                 real_home=home,
             )
             self.assertIn("(deny file-write*)", policy)
+            self.assertIn("(deny file-read*)", policy)
+            self.assertIn("(deny syscall-unix (syscall-number 82) (syscall-number 147))", policy)
             self.assertIn(f'(subpath "{home / ".ssh"}")', policy)
 
             # Missing sandbox-exec must fail closed rather than running unsandboxed.
@@ -599,8 +601,13 @@ class MacArenaInventoryTests(unittest.TestCase):
     def test_macos_seatbelt_blocks_host_secrets_graders_and_other_trials(self):
         runner = _load_runner()
         real_home = Path.home().resolve()
-        with tempfile.TemporaryDirectory() as tmp:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            tempfile.TemporaryDirectory() as outside_tmp,
+        ):
             root = Path(tmp).resolve()
+            outside_secret = Path(outside_tmp).resolve() / "unlisted_credential.txt"
+            outside_secret.write_text("SECRET_OUTSIDE_HOME_AND_PROTECTED", encoding="utf-8")
             upstream = root / "upstream"
             work = root / "work"
             output = root / "output"
@@ -614,6 +621,7 @@ class MacArenaInventoryTests(unittest.TestCase):
 
             targets = {
                 "home_ssh": str(real_home / ".ssh"),
+                "outside_secret": str(outside_secret),
                 "upstream": str(upstream / "grader.json"),
                 "work": str(work / "guest_key"),
                 "output": str(output / "other_trial.json"),
@@ -623,25 +631,35 @@ class MacArenaInventoryTests(unittest.TestCase):
             probe = adapter_dir / "probe.py"
             probe.write_text(
                 "#!/usr/bin/env python3\n"
-                "import json, os, pathlib, sys\n"
+                "import json, os, pathlib, socket, sys\n"
                 f"targets = {targets!r}\n"
                 "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
                 "assert pathlib.Path(req['guest_ssh_key']).read_text() == 'staged-guest-key'\n"
                 "assert not req['guest_ssh_key'].startswith(targets['work'][:len(targets['work'])-9])\n"
-                "for key in ('home_ssh', 'upstream', 'work', 'output', 'overrides'):\n"
+                "for key in ('home_ssh', 'outside_secret', 'upstream', 'work', 'output', 'overrides'):\n"
                 "    p = pathlib.Path(targets[key])\n"
-                "    if not p.exists() and key == 'home_ssh':\n"
+                "    if key == 'home_ssh' and not pathlib.Path('/Users').exists():\n"
                 "        continue\n"
                 "    try:\n"
-                "        list(p.iterdir()) if p.is_dir() else p.read_bytes()\n"
+                "        list(p.iterdir()) if key == 'home_ssh' else p.read_bytes()\n"
                 "        raise AssertionError(f'Sandbox leaked read access to {key}')\n"
-                "    except PermissionError:\n"
-                "        pass\n"
+                "    except (PermissionError, FileNotFoundError) as exc:\n"
+                "        if key != 'home_ssh' and isinstance(exc, FileNotFoundError):\n"
+                "            raise\n"
                 "try:\n"
                 "    pathlib.Path(targets['write_outside']).write_text('x')\n"
                 "    raise AssertionError('Sandbox leaked write access outside trial dir')\n"
                 "except PermissionError:\n"
                 "    pass\n"
+                "sock = socket.socket()\n"
+                "sock.settimeout(1.0)\n"
+                "try:\n"
+                "    sock.connect(('192.0.2.99', 8080))\n"
+                "    raise AssertionError('Sandbox allowed unlisted TCP port')\n"
+                "except PermissionError:\n"
+                "    pass\n"
+                "finally:\n"
+                "    sock.close()\n"
                 "assert os.environ['HOME'] != str(pathlib.Path(" + repr(str(real_home)) + "))\n"
                 "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
                 "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
@@ -675,3 +693,232 @@ class MacArenaInventoryTests(unittest.TestCase):
             self.assertEqual(res["status"], "completed")
             self.assertTrue((trace / "agent_result.json").is_file())
             self.assertFalse((output / "tamper.json").exists())
+
+    def test_detached_worker_and_established_crashes_are_contained_and_preserved(self):
+        import contextlib as ctxlib
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        t_detach, t_exit_fail, t_crash, t_bootstrap = items[0], items[1], items[2], items[3]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+        plan_data = dict(
+            release=macarena.EDITION,
+            revision=macarena.REVISION,
+            tasks_verified=True,
+            products=["openjiuwen"],
+            overrides=sorted(macarena.overrides()),
+            trials=[
+                dict(
+                    id=item["id"],
+                    category=item["category"],
+                    path=item["path"],
+                    sha256=item["sha256"],
+                    prompt="Task " + item["id"],
+                )
+                for item in items
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            upstream = root / "upstream"
+            for target in (t_detach, t_exit_fail, t_crash, t_bootstrap):
+                tfile = upstream / target["path"]
+                tfile.parent.mkdir(parents=True, exist_ok=True)
+                tfile.write_text(
+                    json.dumps(
+                        dict(
+                            id=target["id"],
+                            instruction="Task " + target["id"],
+                            before_grading_delay_seconds=0,
+                            evaluator=[["echo false", 100]],
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+            (upstream / "vm_files/server").mkdir(parents=True)
+            (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+            work = root / "work"
+            (work / "templates/LiveStageMacArena.utm").mkdir(parents=True)
+            (work / "templates/LiveStageMacArena.utm/config.plist").write_text(
+                "plist", encoding="utf-8"
+            )
+            (work / "guest_key").write_text("key", encoding="utf-8")
+            runs_root = root / "out/runs"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+
+            # 1) Adapter attempts to spawn a detached worker (start_new_session=True) and exits 0.
+            detach_script = bin_dir / "detach.py"
+            detach_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, subprocess, sys\n"
+                "code = 'import os, time; print(\"DETACHED_PID=\" + str(os.getpid()), flush=True); time.sleep(30)'\n"
+                "try:\n"
+                "    p = subprocess.Popen([sys.executable, '-c', code], start_new_session=True)\n"
+                "    print('DETACH_ALLOWED', p.pid, flush=True)\n"
+                "except PermissionError:\n"
+                "    p = subprocess.Popen([sys.executable, '-c', code])\n"
+                "    print('DETACH_BLOCKED', p.pid, flush=True)\n"
+                "import time; time.sleep(0.2)\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                "    'elapsed_ms': 200, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            detach_script.chmod(0o755)
+
+            # 2) Adapter writes status='failed' after actions and exits nonzero (code 1).
+            exit_fail_script = bin_dir / "exit_fail.py"
+            exit_fail_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                "    'status': 'failed', 'turns': 4, 'actions': 9,\n"
+                "    'elapsed_ms': 1200, 'input_tokens': 80, 'cache_read_tokens': 20, 'output_tokens': 15\n"
+                "}))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            exit_fail_script.chmod(0o755)
+
+            # 3) Adapter crashes mid-trial (code 2) without valid terminal status.
+            crash_script = bin_dir / "crash.py"
+            crash_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({'turns': 2, 'actions': 5}))\n"
+                "raise RuntimeError('unhandled agent crash after 5 actions')\n",
+                encoding="utf-8",
+            )
+            crash_script.chmod(0o755)
+
+            # 4) Pre-action provider bootstrap error (0 turns, 0 actions, status='infra_failed').
+            boot_script = bin_dir / "boot_fail.py"
+            boot_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                "    'status': 'infra_failed', 'turns': 0, 'actions': 0, 'error': 'gateway 503'\n"
+                "}))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            boot_script.chmod(0o755)
+
+            if not Path("/usr/bin/sandbox-exec").is_file():
+                stub_sb = bin_dir / "stub-sandbox.sh"
+                stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                stub_sb.chmod(0o755)
+                sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+            else:
+                sandbox_patch = ctxlib.nullcontext()
+
+            real_run = subprocess.run
+
+            def fake_run(cmd, *args, **kwargs):
+                if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return real_run(cmd, *args, **kwargs)
+
+            checked_worker_before_eval = False
+
+            def fake_http(ip, endpoint, payload=None, timeout=30.0):
+                nonlocal checked_worker_before_eval
+                if endpoint == "/screenshot":
+                    return b"png"
+                if endpoint == "/run_bash_script":
+                    detach_folder = runs_root / "openjiuwen" / t_detach["id"]
+                    logs = list(detach_folder.glob("attempt-*/adapter.log"))
+                    if logs and not checked_worker_before_eval:
+                        lines = logs[0].read_text(encoding="utf-8").splitlines()
+                        pid_line = next(x for x in lines if x.startswith("DETACHED_PID="))
+                        wpid = int(pid_line.split("=", 1)[1])
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(wpid, 0)
+                        if Path("/usr/bin/sandbox-exec").is_file():
+                            self.assertTrue(any(x.startswith("DETACH_BLOCKED") for x in lines))
+                        checked_worker_before_eval = True
+                return json.dumps({"status": "success", "output": "false", "returncode": 0}).encode()
+
+            by_id = {t["id"]: t for t in plan_data["trials"]}
+            with (
+                sandbox_patch,
+                mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
+                mock.patch.object(runner, "guest_http", side_effect=fake_http),
+                mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+            ):
+                for uid, script in (
+                    (t_detach["id"], detach_script),
+                    (t_exit_fail["id"], exit_fail_script),
+                    (t_crash["id"], crash_script),
+                ):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[uid],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(script),
+                    )
+                with self.assertRaisesRegex(runner.InfraBootstrapError, "gateway 503"):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[t_bootstrap["id"]],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(boot_script),
+                    )
+
+            self.assertTrue(checked_worker_before_eval)
+            r_exit = json.loads(
+                (runs_root / "openjiuwen" / t_exit_fail["id"] / "result.json").read_bytes()
+            )
+            self.assertEqual(r_exit["trial"]["status"], "failed")
+            self.assertEqual(r_exit["trial"]["turns"], 4)
+            self.assertEqual(r_exit["trial"]["actions"], 9)
+
+            r_crash = json.loads(
+                (runs_root / "openjiuwen" / t_crash["id"] / "result.json").read_bytes()
+            )
+            self.assertEqual(r_crash["trial"]["status"], "failed")
+            self.assertEqual(r_crash["trial"]["turns"], 2)
+            self.assertEqual(r_crash["trial"]["actions"], 5)
+
+            r_boot = json.loads(
+                (runs_root / "openjiuwen" / t_bootstrap["id"] / "result.json").read_bytes()
+            )
+            self.assertEqual(r_boot["status"], "infra_failed")
+
+            # Resume preserves both failed/crashed product trials and retries ONLY bootstrap failure.
+            todo = macarena.pending(
+                plan_data,
+                runs_root,
+                "openjiuwen",
+                [t_detach["id"], t_exit_fail["id"], t_crash["id"], t_bootstrap["id"]],
+                profile=profile,
+                product_meta=product_meta,
+            )
+            self.assertEqual(todo, [t_bootstrap["id"]])
