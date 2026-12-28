@@ -6,8 +6,6 @@ from collections import Counter
 from html import escape as esc
 from pathlib import Path
 
-from harness.reporting import charts, explorer
-
 from .macarena import (
     EDITION,
     FAMILIES,
@@ -19,7 +17,6 @@ from .macarena import (
     overrides,
     pending,
 )
-from .paired import case_link, table
 
 
 def read(data):
@@ -183,6 +180,10 @@ def _std_cost_usd(trial):
 
 
 def _task_explorer(rows, t):
+    from harness.reporting import explorer
+
+    from .paired import case_link
+
     names = product_names(rows)
     baseline = next(iter(names))
     labels = explorer.Labels(
@@ -241,6 +242,8 @@ def _task_explorer(rows, t):
 
 
 def detail(r, t):
+    from .paired import table
+
     names = r["products"]
     cat = t(*FAMILIES[r["arm"]])
     rows = []
@@ -316,6 +319,10 @@ def detail(r, t):
 
 
 def sections(rows, t, digest):
+    from harness.reporting import charts
+
+    from .paired import case_link, table
+
     names = product_names(rows)
     pids = list(names)
     total = len(rows)
