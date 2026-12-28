@@ -385,22 +385,32 @@ class MacArenaInventoryTests(unittest.TestCase):
                 overbudget_adapter.chmod(0o755)
 
                 hanging_adapter = rel_bin / "hang.py"
-                child_pid_file = Path("child.pid").resolve()
                 hanging_adapter.write_text(
                     "#!/usr/bin/env python3\n"
                     "import json, pathlib, subprocess, sys\n"
                     "child = subprocess.Popen([\n"
                     "    sys.executable, '-c',\n"
                     "    'import json, os, pathlib, sys, time; '\n"
-                    "    'pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); '\n"
-                    "    'pathlib.Path(sys.argv[2]).write_text(json.dumps({\"turns\": 3, \"actions\": 4})); '\n"
+                    "    'print(\"CHILD_PID=\" + str(os.getpid()), flush=True); '\n"
+                    "    'pathlib.Path(sys.argv[1]).write_text(json.dumps({\"turns\": 3, \"actions\": 4})); '\n"
                     "    'time.sleep(30)',\n"
-                    f"    {str(child_pid_file)!r}, sys.argv[2]\n"
+                    "    sys.argv[2]\n"
                     "])\n"
                     "child.wait()\n",
                     encoding="utf-8",
                 )
                 hanging_adapter.chmod(0o755)
+
+                sandbox_patch = mock.MagicMock()
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = rel_bin / "stub-sandbox.sh"
+                    stub_sb.write_text("#!/bin/sh\nshift 2\nexec \"$@\"\n", encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb.resolve())
+                else:
+                    import contextlib
+
+                    sandbox_patch = contextlib.nullcontext()
 
                 real_run = subprocess.run
 
@@ -416,6 +426,7 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                 rel_runs = Path("rel_out/runs")
                 with (
+                    sandbox_patch,
                     mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
                     mock.patch.object(runner, "guest_http", side_effect=fake_http),
                     mock.patch.object(runner, "probe_guest_cdp", return_value=""),
@@ -468,7 +479,12 @@ class MacArenaInventoryTests(unittest.TestCase):
                 self.assertGreater(rec_hang["trial"]["elapsed_ms"], 1000)
 
                 # Spawned child process in the adapter's session MUST be terminated and reaped.
-                child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+                hang_trace = (
+                    rel_runs / "openjiuwen" / second["id"] / rec_hang["trace_dir"] / "adapter.log"
+                )
+                log_lines = hang_trace.read_text(encoding="utf-8").splitlines()
+                pid_line = next(line for line in log_lines if line.startswith("CHILD_PID="))
+                child_pid = int(pid_line.split("=", 1)[1])
                 with self.assertRaises(ProcessLookupError):
                     os.kill(child_pid, 0)
 
@@ -519,3 +535,143 @@ class MacArenaInventoryTests(unittest.TestCase):
                     )
             finally:
                 os.chdir(old_cwd)
+
+    def test_seatbelt_policy_guards_and_missing_sandbox_fails_closed(self):
+        runner = _load_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / "home"
+            sbox = root / "sbox"
+            upstream = root / "upstream"
+            work = root / "work"
+            output = root / "output"
+            adapter_dir = home / "adapters/openjiuwen"
+            for d in (home / ".ssh", sbox, upstream, work, output, adapter_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # Reject adapter_root equal to HOME or overlapping protected paths.
+            for bad_root in (home, root, upstream, output, home / ".ssh"):
+                with self.assertRaises(ValueError):
+                    runner.build_seatbelt_policy(
+                        sandbox_dir=sbox,
+                        allowed_roots=(bad_root,),
+                        protected_roots=(upstream, work, output),
+                        real_home=home,
+                    )
+
+            policy = runner.build_seatbelt_policy(
+                sandbox_dir=sbox,
+                allowed_roots=(adapter_dir,),
+                protected_roots=(upstream, work, output),
+                real_home=home,
+            )
+            self.assertIn("(deny file-write*)", policy)
+            self.assertIn(f'(subpath "{home / ".ssh"}")', policy)
+
+            # Missing sandbox-exec must fail closed rather than running unsandboxed.
+            with (
+                mock.patch.object(runner, "SANDBOX_EXEC", root / "missing-sandbox-exec"),
+                self.assertRaisesRegex(RuntimeError, "Seatbelt"),
+            ):
+                runner.invoke_adapter(
+                    str(adapter_dir / "missing"),
+                    product="openjiuwen",
+                    product_meta={
+                        "name": "openJiuwen",
+                        "revision": "41f28a14943074793dea3c267b9be704c22058ad",
+                    },
+                    profile={
+                        "model": "m",
+                        "reasoning_effort": "high",
+                        "max_turns": 10,
+                        "timeout_s": 5,
+                    },
+                    task_id="t",
+                    instruction="i",
+                    guest_ip="192.0.2.1",
+                    guest_key=work / "k",
+                    guest_cdp="",
+                    trace_dir=output,
+                    protected_roots=(upstream, work, output),
+                )
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "macOS sandbox-exec required")
+    def test_macos_seatbelt_blocks_host_secrets_graders_and_other_trials(self):
+        runner = _load_runner()
+        real_home = Path.home().resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            upstream = root / "upstream"
+            work = root / "work"
+            output = root / "output"
+            trace = output / "runs/openjiuwen/task1/attempt-1"
+            adapter_dir = root / "adapter"
+            for d in (upstream, work, trace, adapter_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            (upstream / "grader.json").write_text("secret-grader", encoding="utf-8")
+            (work / "guest_key").write_text("staged-guest-key", encoding="utf-8")
+            (output / "other_trial.json").write_text("other-trial", encoding="utf-8")
+
+            targets = {
+                "home_ssh": str(real_home / ".ssh"),
+                "upstream": str(upstream / "grader.json"),
+                "work": str(work / "guest_key"),
+                "output": str(output / "other_trial.json"),
+                "overrides": str(ROOT / "livestage/macarena_overrides.json"),
+                "write_outside": str(output / "tamper.json"),
+            }
+            probe = adapter_dir / "probe.py"
+            probe.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                f"targets = {targets!r}\n"
+                "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                "assert pathlib.Path(req['guest_ssh_key']).read_text() == 'staged-guest-key'\n"
+                "assert not req['guest_ssh_key'].startswith(targets['work'][:len(targets['work'])-9])\n"
+                "for key in ('home_ssh', 'upstream', 'work', 'output', 'overrides'):\n"
+                "    p = pathlib.Path(targets[key])\n"
+                "    if not p.exists() and key == 'home_ssh':\n"
+                "        continue\n"
+                "    try:\n"
+                "        list(p.iterdir()) if p.is_dir() else p.read_bytes()\n"
+                "        raise AssertionError(f'Sandbox leaked read access to {key}')\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "try:\n"
+                "    pathlib.Path(targets['write_outside']).write_text('x')\n"
+                "    raise AssertionError('Sandbox leaked write access outside trial dir')\n"
+                "except PermissionError:\n"
+                "    pass\n"
+                "assert os.environ['HOME'] != str(pathlib.Path(" + repr(str(real_home)) + "))\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                "    'elapsed_ms': 25, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            probe.chmod(0o755)
+
+            res = runner.invoke_adapter(
+                str(probe),
+                product="openjiuwen",
+                product_meta={
+                    "name": "openJiuwen",
+                    "revision": "41f28a14943074793dea3c267b9be704c22058ad",
+                },
+                profile={
+                    "model": "deepseek-v4.1-flash-1214",
+                    "reasoning_effort": "high",
+                    "max_turns": 10,
+                    "timeout_s": 10,
+                },
+                task_id="task1",
+                instruction="Test sandbox isolation",
+                guest_ip="192.0.2.10",
+                guest_key=work / "guest_key",
+                guest_cdp="",
+                trace_dir=trace,
+                protected_roots=(upstream, work, output),
+            )
+            self.assertEqual(res["status"], "completed")
+            self.assertTrue((trace / "agent_result.json").is_file())
+            self.assertFalse((output / "tamper.json").exists())

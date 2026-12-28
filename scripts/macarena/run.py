@@ -25,6 +25,7 @@ from livestage import macarena, macarena_results  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE = "LiveStageMacArena"
+SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
 _FORBIDS_CDP = re.compile(
     r"\b(?:do not|don['’]t|never|must not|cannot|without)\b[^.;\n]{0,160}"
     r"\b(?:dev(?:eloper)?[ -]?tools?|devtools|cdp|chrome devtools protocol)\b",
@@ -183,6 +184,89 @@ def _read_bounded_tail(path: Path, max_bytes: int = 4096, max_chars: int = 400) 
         return handle.read().decode("utf-8", errors="replace")[-max_chars:]
 
 
+def _sbpl_quote(path: Path) -> str:
+    raw = str(path.resolve())
+    if any(ch in raw for ch in ("\x00", "\r", "\n")):
+        raise ValueError(f"Unsupported control character in sandbox path: {raw!r}")
+    escaped = raw.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _ancestors(path: Path) -> list[Path]:
+    cur = path.resolve()
+    items = []
+    while cur != cur.parent:
+        cur = cur.parent
+        items.append(cur)
+    return items
+
+
+def _paths_overlap(left: Path, right: Path) -> bool:
+    a, b = left.resolve(), right.resolve()
+    return a == b or a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def build_seatbelt_policy(
+    *,
+    sandbox_dir: Path,
+    allowed_roots: tuple[Path, ...],
+    protected_roots: tuple[Path, ...],
+    real_home: Path,
+) -> str:
+    """Build a macOS Seatbelt profile isolating the adapter from host secrets and graders."""
+    sbox = sandbox_dir.resolve()
+    home = real_home.resolve()
+    secret_dirs = tuple(
+        home / name for name in (".ssh", ".aws", ".gnupg", ".config", ".netrc", "Library")
+    )
+    forbidden = tuple(dict.fromkeys(p.resolve() for p in (*protected_roots, *secret_dirs)))
+    resolved_allowed = tuple(dict.fromkeys(p.resolve() for p in allowed_roots))
+    if not resolved_allowed:
+        raise ValueError("At least one adapter runtime directory is required")
+    for allowed in resolved_allowed:
+        if allowed == home or home.is_relative_to(allowed):
+            raise ValueError(
+                f"Adapter runtime directory {allowed} cannot be HOME or an ancestor of HOME"
+            )
+        for bad in forbidden:
+            if _paths_overlap(allowed, bad):
+                raise ValueError(
+                    f"Adapter runtime directory {allowed} overlaps protected path {bad}"
+                )
+
+    meta_rules = "\n  ".join(
+        sorted(
+            {
+                f"(literal {_sbpl_quote(anc)})"
+                for target in (sbox, *resolved_allowed)
+                for anc in _ancestors(target)
+            }
+        )
+    )
+    allow_read_rules = "\n  ".join(
+        f"(subpath {_sbpl_quote(p)})" for p in (sbox, *resolved_allowed)
+    )
+    deny_initial_rules = "\n  ".join(
+        f"(subpath {_sbpl_quote(p)})"
+        for p in dict.fromkeys(p.resolve() for p in (home, *protected_roots))
+    )
+    deny_final_rules = "\n  ".join(f"(subpath {_sbpl_quote(p)})" for p in forbidden)
+    return (
+        "(version 1)\n"
+        "(allow default)\n"
+        "(deny file-write*)\n"
+        "(allow file-write*\n"
+        f"  (subpath {_sbpl_quote(sbox)})\n"
+        '  (literal "/dev/null")\n'
+        '  (literal "/dev/zero")\n'
+        '  (literal "/dev/dtracehelper"))\n'
+        f"(deny file-read*\n  {deny_initial_rules})\n"
+        + (f"(allow file-read-metadata\n  {meta_rules})\n" if meta_rules else "")
+        + f"(allow file-read*\n  {allow_read_rules})\n"
+        f"(deny file-read*\n  {deny_final_rules})\n"
+    )
+
+
 def invoke_adapter(
     adapter_cmd: str,
     *,
@@ -195,85 +279,131 @@ def invoke_adapter(
     guest_key: Path,
     guest_cdp: str,
     trace_dir: Path,
+    protected_roots: tuple[Path, ...],
+    adapter_roots: tuple[Path, ...] = (),
 ) -> dict:
-    """Invoke an external product adapter with resolved paths and deadline enforcement."""
+    """Invoke an external product adapter inside an OS-enforced filesystem sandbox."""
+    if not SANDBOX_EXEC.is_file() or not os.access(SANDBOX_EXEC, os.X_OK):
+        raise RuntimeError(
+            f"MacArena live execution requires macOS Seatbelt ({SANDBOX_EXEC}) to isolate adapters"
+        )
     trace_dir = trace_dir.resolve()
     guest_key = guest_key.resolve()
     found_cmd = shutil.which(adapter_cmd)
-    exec_path = str((Path(found_cmd) if found_cmd else Path(adapter_cmd)).resolve())
+    exec_file = (Path(found_cmd) if found_cmd else Path(adapter_cmd)).resolve()
+    exec_path = str(exec_file)
+    allowed_roots = (exec_file.parent, *(Path(p).resolve() for p in adapter_roots))
+    real_home = Path.home().resolve()
+
     model = profile["model"]
     reasoning_effort = profile["reasoning_effort"]
     max_turns = profile["max_turns"]
     timeout_s = profile["timeout_s"]
 
-    request_file = trace_dir / "adapter_request.json"
+    request_copy = trace_dir / "adapter_request.json"
     output_file = trace_dir / "agent_result.json"
-    request_file.write_text(
-        json.dumps(
-            dict(
-                product=product,
-                product_name=product_meta["name"],
-                product_revision=product_meta["revision"],
-                product_repository=product_meta.get("repository"),
-                task_id=task_id,
-                instruction=instruction,
-                guest_ip=guest_ip,
-                guest_user="admin",
-                guest_ssh_key=str(guest_key),
-                guest_cdp_url=guest_cdp or None,
-                model=model,
-                reasoning_effort=reasoning_effort,
-                max_turns=max_turns,
-                timeout_s=timeout_s,
-                output_path=str(output_file),
-            ),
-            indent=2,
-            ensure_ascii=False,
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    env = {
-        "HOME": str(Path.home()),
-        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-        "LANG": "en_US.UTF-8",
-        "LIVESTAGE_ADAPTER_REQUEST": str(request_file),
-        "LIVESTAGE_ADAPTER_OUTPUT": str(output_file),
-    }
-    for key in ("LIVESTAGE_MODEL_API_KEY", "LIVESTAGE_MODEL_BASE_URL", "OPENAI_API_KEY"):
-        if os.environ.get(key):
-            env[key] = os.environ[key]
-
-    started = time.monotonic()
-    timed_out = False
-    returncode = None
-    grace_s = min(5, max(1, timeout_s // 20))
     log_file = trace_dir / "adapter.log"
-    with tempfile.TemporaryDirectory() as sandbox_cwd, log_file.open("wb") as log_handle:
-        proc = subprocess.Popen(
-            [exec_path, str(request_file), str(output_file)],
-            cwd=sandbox_cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
+    grace_s = min(5, max(1, timeout_s // 20))
+
+    with (
+        tempfile.TemporaryDirectory(prefix="livestage-macarena-sbox-") as raw_sbox,
+        tempfile.TemporaryDirectory(prefix="livestage-macarena-pol-") as raw_pol,
+    ):
+        sbox = Path(raw_sbox).resolve()
+        pol_dir = Path(raw_pol).resolve()
+        sbox_home = sbox / "home"
+        sbox_tmp = sbox / "tmp"
+        sbox_cwd = sbox / "cwd"
+        sbox_home.mkdir()
+        sbox_tmp.mkdir()
+        sbox_cwd.mkdir()
+
+        staged_key = sbox / "guest_key"
+        staged_key.write_bytes(guest_key.read_bytes())
+        staged_key.chmod(0o600)
+        staged_req = sbox / "request.json"
+        staged_out = sbox / "result.json"
+
+        req_payload = (
+            json.dumps(
+                dict(
+                    product=product,
+                    product_name=product_meta["name"],
+                    product_revision=product_meta["revision"],
+                    product_repository=product_meta.get("repository"),
+                    task_id=task_id,
+                    instruction=instruction,
+                    guest_ip=guest_ip,
+                    guest_user="admin",
+                    guest_ssh_key=str(staged_key),
+                    guest_cdp_url=guest_cdp or None,
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    max_turns=max_turns,
+                    timeout_s=timeout_s,
+                    output_path=str(staged_out),
+                ),
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n"
         )
-        try:
-            returncode = proc.wait(timeout=timeout_s + grace_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _terminate_process_group(proc.pid, proc)
-        finally:
-            _terminate_process_group(proc.pid, proc)
-    wall_ms = max(1, round((time.monotonic() - started) * 1000))
+        staged_req.write_text(req_payload, encoding="utf-8")
+        request_copy.write_text(req_payload, encoding="utf-8")
+
+        policy_text = build_seatbelt_policy(
+            sandbox_dir=sbox,
+            allowed_roots=allowed_roots,
+            protected_roots=(*protected_roots, pol_dir, ROOT),
+            real_home=real_home,
+        )
+        policy_file = pol_dir / "adapter.sb"
+        policy_file.write_text(policy_text, encoding="utf-8")
+
+        env = {
+            "HOME": str(sbox_home),
+            "TMPDIR": str(sbox_tmp),
+            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+            "LANG": "en_US.UTF-8",
+            "LIVESTAGE_ADAPTER_REQUEST": str(staged_req),
+            "LIVESTAGE_ADAPTER_OUTPUT": str(staged_out),
+        }
+        for key in ("LIVESTAGE_MODEL_API_KEY", "LIVESTAGE_MODEL_BASE_URL", "OPENAI_API_KEY"):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
+
+        started = time.monotonic()
+        timed_out = False
+        returncode = None
+        with log_file.open("wb") as log_handle:
+            proc = subprocess.Popen(
+                [str(SANDBOX_EXEC), "-f", str(policy_file), exec_path, str(staged_req), str(staged_out)],
+                cwd=sbox_cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                returncode = proc.wait(timeout=timeout_s + grace_s)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process_group(proc.pid, proc)
+            finally:
+                _terminate_process_group(proc.pid, proc)
+        wall_ms = max(1, round((time.monotonic() - started) * 1000))
+
+        staged_bytes = None
+        if staged_out.is_file() and not staged_out.is_symlink():
+            staged_bytes = staged_out.read_bytes()
 
     if timed_out:
         elapsed_ms = max(wall_ms, timeout_s * 1000 + 1)
         salvaged = {}
-        if output_file.is_file() and not output_file.is_symlink():
+        if staged_bytes is not None:
             with contextlib.suppress(OSError, ValueError):
-                loaded = json.loads(output_file.read_bytes())
+                loaded = json.loads(staged_bytes)
                 if isinstance(loaded, dict):
                     salvaged = loaded
         in_tok = _nonneg_int(salvaged.get("input_tokens"))
@@ -292,10 +422,11 @@ def invoke_adapter(
         )
         return {**timeout_payload, "timed_out": True}
 
-    if returncode != 0 or not output_file.is_file():
+    if returncode != 0 or staged_bytes is None:
         tail = _read_bounded_tail(log_file)
         raise RuntimeError(f"Adapter exited with {returncode}: {tail}")
-    result = json.loads(output_file.read_bytes())
+    output_file.write_bytes(staged_bytes)
+    result = json.loads(staged_bytes)
     if not isinstance(result, dict):
         raise ValueError("Adapter output must be a JSON object")
     reported_ms = result.get("elapsed_ms")
@@ -326,7 +457,11 @@ def run_single_trial(
     ov: dict | None,
     template_name: str,
     adapter_cmd: str,
+    adapter_roots: tuple[Path, ...] = (),
 ) -> None:
+    upstream = upstream.resolve()
+    work = work.resolve()
+    runs_root = runs_root.resolve()
     max_turns = profile["max_turns"]
     timeout_s = profile["timeout_s"]
     uid = trial_spec["id"]
@@ -423,6 +558,8 @@ def run_single_trial(
             guest_key=guest_key,
             guest_cdp=cdp_url,
             trace_dir=trace_dir,
+            protected_roots=(upstream, work, runs_root.parent, runs_root),
+            adapter_roots=adapter_roots,
         )
         (trace_dir / "final.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
 
@@ -590,6 +727,13 @@ def main():
     parser.add_argument("--product-revision", help="40-char git commit SHA of the product")
     parser.add_argument("--product-repo", help="Optional public HTTPS repository URL")
     parser.add_argument("--adapter-cmd", help="Executable adapter invoked per trial")
+    parser.add_argument(
+        "--adapter-root",
+        action="append",
+        type=Path,
+        default=[],
+        help="Additional read-only runtime directory exposed inside the adapter sandbox",
+    )
     parser.add_argument("--template", default=DEFAULT_TEMPLATE, help="Prepared stopped UTM name")
     parser.add_argument("--ids", nargs="+", help="Optional subset of task UUIDs to run")
     parser.add_argument("--model", help="Model name (defaults to deepseek-v4.1-flash-1214 on init)")
@@ -636,6 +780,7 @@ def main():
         adapter_path = str(cmd_candidate.resolve()) if cmd_candidate.is_file() else None
         if not adapter_path or not os.access(adapter_path, os.X_OK):
             parser.error(f"Adapter executable is unavailable: {args.adapter_cmd}")
+        extra_roots = tuple(p.resolve() for p in args.adapter_root)
 
         output.mkdir(parents=True, exist_ok=True)
         profile = resolve_profile(
@@ -689,6 +834,7 @@ def main():
                 ov=ov_map.get(uid),
                 template_name=args.template,
                 adapter_cmd=adapter_path,
+                adapter_roots=extra_roots,
             )
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.error(str(error))

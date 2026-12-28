@@ -66,7 +66,7 @@ In the published `macarena-1` comparison, all four harnesses used `deepseek-v4.1
 | `deepseek-harness` | deepseek-harness | `351da92bc9ee` | [`deepseek-ai/deepseek-harness`](https://github.com/deepseek-ai/deepseek-harness/tree/351da92bc9ee8242a98d36f9aca8101055655d46) |
 | `nvidia-noca` | NVIDIA NOCA | `0807956d52a0` | [`NVIDIA/NOCA`](https://github.com/NVIDIA/NOCA/tree/0807956d52a0da2664259973ceb5d1e9122dd00f) |
 
-An adapter executable receives two arguments (`<request.json>` and `<agent_result.json>`) in a fresh temporary working directory with a sanitized environment (`HOME`, `PATH`, `LANG`, and `LIVESTAGE_MODEL_API_KEY` / `LIVESTAGE_MODEL_BASE_URL` when set). It writes `status`, `turns`, `actions`, `elapsed_ms`, `input_tokens`, `cache_read_tokens` and `output_tokens` to `<agent_result.json>`.
+An adapter executable must reside in its own directory outside the `livestage`, `MacArena`, `work` and `output` trees. It receives two arguments (`<request.json>` and `<result.json>`) inside a macOS Seatbelt sandbox (`/usr/bin/sandbox-exec`) with a dedicated per-trial temporary `HOME`, `TMPDIR` and staged guest SSH key. The sandbox denies all writes outside the trial staging directory and denies read access to the operator's `$HOME` (including `~/.ssh` and `~/Library`), the `MacPaw/MacArena` checkout, `livestage` grader overrides, UTM templates and all saved trials. Pass `--adapter-root /path/to/runtime` if the adapter imports files outside its own directory. The adapter writes `status`, `turns`, `actions`, `elapsed_ms`, `input_tokens`, `cache_read_tokens` and `output_tokens` to `<result.json>`.
 
 ## Run live trials and export a cohort
 
