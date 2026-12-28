@@ -1,0 +1,97 @@
+# MacArena (49 native macOS tasks)
+
+Evaluate computer-use agents on the 49 MIT-licensed native macOS tasks from [MacPaw/MacArena](https://github.com/MacPaw/MacArena/tree/dcdc7d366da12641578ab90f085d69db91651c58/evaluation_examples/macarena) (`dcdc7d3`). Each trial boots a fresh APFS clone of a stopped macOS Sequoia UTM guest (`1920 × 1200`), runs the official task setup over the guest server on port `5000`, invokes the selected agent adapter in an isolated directory without host secrets or grader files, grades the final guest state, and destroys the disposable VM.
+
+[Browse all 49 tasks, categories, overrides and SHA-256 digests](tasks.csv).
+
+## Offline score verification and report generation
+
+No VM, macOS guest image or provider API key is needed to verify the published 49-task cohort and rebuild the bilingual report:
+
+```sh
+livestage snapshot ../livestage-site/results/macarena.json
+livestage report ../livestage-site/results/macarena.json out/macarena-report
+```
+
+Open `out/macarena-report/en/index.html` or `out/macarena-report/zh/index.html`. Every task page shows the prompt, per-harness pass/fail outcome, unmodified upstream grader result, turn count, desktop call count, elapsed time, token breakdown and trial evidence SHA-256.
+
+## Pinned task inventory and reviewed overrides
+
+| Category | Tasks | Scope |
+| --- | ---: | --- |
+| `productivity` | 14 | Notes, Calendar, Reminders, Obsidian, Pages, Numbers, Keynote |
+| `system_apps` | 12 | Contacts, Clock, Calculator, Finder, Preview, Shortcuts |
+| `advanced_apps` | 9 | VS Code, Jupyter Notebook, Terminal workflows, developer tools |
+| `system_and_interface` | 8 | System Settings, Automator batch actions, appearance and PDF assembly |
+| `file_management` | 6 | Archive management, PDF page manipulation, folder organization |
+
+Before launching any VM, `livestage macarena-plan` verifies a clean `MacPaw/MacArena` checkout at `dcdc7d366da12641578ab90f085d69db91651c58` and matches every file in `evaluation_examples/macarena/*/*.json` against [`livestage/macarena.tsv`](../../livestage/macarena.tsv).
+
+Five upstream tasks contain confirmed setup or grader bugs documented in [`livestage/macarena_overrides.json`](../../livestage/macarena_overrides.json):
+
+- `450f6f33-bf2c-43bf-a349-4363e9b75740` (`system_apps`): upstream evaluator pasted a multiline `def` script into a single semicolon-joined `python3 -c` one-liner (`SyntaxError`).
+- `5649b5ef-5592-4c35-bed0-631809292b61` (`productivity`): Obsidian installs community plugins under `<vault>/.obsidian/plugins/<id>`, whereas the upstream check looked under `<vault>/<id>`.
+- `7b655b3b-5c21-41cb-a7ba-52cfe076e92f` (`file_management`): upstream `pre_command` ran `rm -f ~/Documents/PreviewTasks/proposal_draft.pdf` after `DesktopEnv` uploaded `proposal_draft.pdf`.
+- `881123b1-c858-4eef-96bf-0fa6c2394b83` (`system_and_interface`): upstream `pre_command` and evaluator were copy-pasted from a `~/Pictures/To Convert` task instead of `~/Desktop/Images` (`600 px` width).
+- `d2b53cf2-aa18-44aa-a8d5-84194a7791d0` (`advanced_apps`): instruction and `pre_command` target `~/Desktop/Data_Exploration.ipynb`, whereas the upstream evaluator checked `~/Documents/Data_Exploration.ipynb`.
+
+The runner executes both the unmodified upstream check (`upstream_score`) and the verified override (`score`) and records both values on every trial.
+
+## Provision the Apple Silicon host and UTM template
+
+Use an Apple Silicon Mac on APFS with UTM (`utmctl` in `/Applications/UTM.app/Contents/MacOS`), Python 3.13, `uv` and a licensed macOS Sequoia guest prepared per the [upstream MacArena VM guide](https://github.com/MacPaw/MacArena/tree/dcdc7d366da12641578ab90f085d69db91651c58). Apple's Virtualization framework permits at most two concurrent macOS guests per host.
+
+Run template setup from a macOS Terminal window that has Automation permission to control UTM:
+
+```sh
+git clone https://github.com/MacPaw/MacArena.git out/MacArena
+git -C out/MacArena checkout dcdc7d366da12641578ab90f085d69db91651c58
+.venv/bin/livestage macarena-plan out/MacArena
+
+sh scripts/macarena/make_template.sh /path/to/MacArena.utm out/macarena-work /path/to/ui-harness
+# Inside the booted guest, enable Accessibility and Screen Recording for Terminal and the guest helper, then seal:
+sh scripts/macarena/make_template.sh finish out/macarena-work
+```
+
+`make_template.sh` creates an APFS copy at `out/macarena-work/templates/LiveStageMacArena.utm` with a fresh UUID and MAC address, `ClipboardSharing=false`, `DynamicResolution=false` (`1920 × 1200`), and a dedicated `out/macarena-work/guest_key`. Keep the sealed template stopped during evaluation.
+
+## Tested harness configurations
+
+In the published `macarena-1` comparison, all four harnesses used `deepseek-v4.1-flash-1214` (`reasoning_effort="high"`), up to `60` model turns and `1800` seconds per task:
+
+| Product ID | Name | Pinned revision | Source |
+| --- | --- | --- | --- |
+| `lexmount-cua` | Lexmount CUA | `9740f6499b20` | Lexmount internal repository |
+| `openjiuwen` | openJiuwen | `41f28a149430` | [`openJiuwen-ai/computer-use`](https://github.com/openJiuwen-ai/computer-use/tree/41f28a14943074793dea3c267b9be704c22058ad) |
+| `deepseek-harness` | deepseek-harness | `351da92bc9ee` | [`deepseek-ai/deepseek-harness`](https://github.com/deepseek-ai/deepseek-harness/tree/351da92bc9ee8242a98d36f9aca8101055655d46) |
+| `nvidia-noca` | NVIDIA NOCA | `0807956d52a0` | [`NVIDIA/NOCA`](https://github.com/NVIDIA/NOCA/tree/0807956d52a0da2664259973ceb5d1e9122dd00f) |
+
+An adapter executable receives two arguments (`<request.json>` and `<agent_result.json>`) in a fresh temporary working directory with a sanitized environment (`HOME`, `PATH`, `LANG`, and `LIVESTAGE_MODEL_API_KEY` / `LIVESTAGE_MODEL_BASE_URL` when set). It writes `status`, `turns`, `actions`, `elapsed_ms`, `input_tokens`, `cache_read_tokens` and `output_tokens` to `<agent_result.json>`.
+
+## Run live trials and export a cohort
+
+```sh
+export LIVESTAGE_MODEL_API_KEY="..."
+export LIVESTAGE_MODEL_BASE_URL="https://api.deepseek.com/v1"
+
+# Bounded single-task smoke check before a full run:
+.venv/bin/python -I scripts/macarena/run.py out/MacArena out/macarena-work out/macarena-runs \
+  --product openjiuwen \
+  --product-name "openJiuwen" \
+  --product-revision 41f28a14943074793dea3c267b9be704c22058ad \
+  --product-repo https://github.com/openJiuwen-ai/computer-use \
+  --adapter-cmd /path/to/openjiuwen-adapter \
+  --ids 0963f66e-d57d-4eb3-a393-19925431c317
+
+# Full 49-task run (resumes missing or infra_failed cases only; preserves completed failures):
+.venv/bin/python -I scripts/macarena/run.py out/MacArena out/macarena-work out/macarena-runs \
+  --product openjiuwen \
+  --adapter-cmd /path/to/openjiuwen-adapter
+
+# Verify all saved evidence offline and export macarena.json:
+.venv/bin/python -I scripts/macarena/run.py out/MacArena out/macarena-work out/macarena-runs \
+  --offline --export out/macarena.json
+.venv/bin/livestage report out/macarena.json out/macarena-report
+```
+
+Rerunning the same command skips every graded trial (including `0`-point failures) and retries only unrun tasks or `infra_failed` VM bootstrap errors. Changing a task file, result digest or adapter profile stops the export with a validation error. Keep raw guest screenshots and model call logs outside Git.

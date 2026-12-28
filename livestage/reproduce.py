@@ -26,6 +26,14 @@ def totals(study):
         points = study.snapshot()["points"]
         return dict(trials=len(rows), metric="passes",
                     **{p: sum(r[p] for r in rows) for p in points}, points=points)
+    if study.kind == "macarena":
+        from . import macarena_results
+
+        return dict(
+            trials=len(rows),
+            metric="passes",
+            **{p: sum(r[p] for r in rows) for p in macarena_results.products(study.rows)},
+        )
     if study.kind == "ubuntu":
         return dict(trials=len(rows),metric="mean score",
                     skydive=fmean(r["skydive"] for r in rows),freefall=fmean(r["freefall"] for r in rows))
@@ -64,6 +72,11 @@ def reproduce(site, output, *, baseline=False):
         revised = "95556ed0c60202915095c173b4f556065e84e7bf8576e4f9e35e4e9a34ca68a0"
         study = site / "results/osworld-v21.json"
         inputs["osworld-v21"] = original if hashlib.sha256(study.read_bytes()).hexdigest() == original else revised
+    if not baseline and (
+        (site / "results/macarena.json").exists()
+        or (metadata.exists() and "macarena" in json.loads(metadata.read_bytes())["reports"])
+    ):
+        inputs["macarena"] = "bab00f7a9350160275b9b9ac172547dc5bb3f88d54cd9aa4747ee8daf476df42"
     if baseline:
         inputs["mac-desktop"] = budget.BASELINES["macosworld-1"]
         inputs["standalone"] = budget.BASELINES["standalone-1"]
@@ -80,8 +93,17 @@ def reproduce(site, output, *, baseline=False):
         if not baseline and metadata.exists():
             digest = json.loads(metadata.read_bytes()).get("comparisonSha256")
             if digest or (site / "results/freefall-031.json").exists():
+                from . import comparison
                 from .round_report import build
-                build(site, stage, inputs, digest)
+
+                paired_inputs = {k: v for k, v in inputs.items() if k in comparison.FILES}
+                build(site, stage, paired_inputs, digest)
+                for name in set(inputs) - set(comparison.FILES):
+                    paired.build(site / "results" / (name + ".json"), stage / name)
+                    for lang in ("en", "zh"):
+                        copy = stage / name / lang / "paired.json"
+                        if hashlib.sha256(copy.read_bytes()).hexdigest() != inputs[name]:
+                            raise ValueError(f"Changed report input for {name}/{lang}")
                 stage.rename(output)
                 return
         for name in summary:

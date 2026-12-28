@@ -1,0 +1,316 @@
+"""Verify the pinned 49-task MacArena inventory and per-trial evidence."""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+
+EDITION = "macarena-1"
+REVISION = "dcdc7d366da12641578ab90f085d69db91651c58"
+SOURCE = f"https://github.com/MacPaw/MacArena/tree/{REVISION}/evaluation_examples/macarena"
+BLOB = f"https://github.com/MacPaw/MacArena/blob/{REVISION}/"
+FAMILIES = {
+    "productivity": ("Productivity", "生产力"),
+    "system_apps": ("Apps", "系统应用"),
+    "advanced_apps": ("Advanced", "高级应用"),
+    "system_and_interface": ("System", "系统与界面"),
+    "file_management": ("Files", "文件管理"),
+}
+LABELS = {
+    "lexmount-cua": "Lexmount CUA",
+    "openjiuwen": "openJiuwen",
+    "deepseek-harness": "deepseek-harness",
+    "nvidia-noca": "NVIDIA NOCA",
+}
+STOPS = {"completed", "failed", "max_turns", "timeout", "stopped"}
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_HEX40 = re.compile(r"^[0-9a-f]{40}$")
+_PRODUCT_ID = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+
+
+def inventory():
+    """Return the frozen 49-task MacArena manifest from macarena.tsv."""
+    raw = Path(__file__).with_name("macarena.tsv").read_text(encoding="utf-8")
+    items = []
+    seen = set()
+    for line in raw.splitlines():
+        path, sha, label = line.split("\t")
+        parts = path.split("/")
+        if (
+            len(parts) != 4
+            or parts[:2] != ["evaluation_examples", "macarena"]
+            or parts[2] not in FAMILIES
+            or not parts[3].endswith(".json")
+            or not _HEX64.fullmatch(sha)
+        ):
+            raise ValueError(f"Invalid macarena.tsv row: {line}")
+        uid = parts[3][:-5]
+        if uid in seen:
+            raise ValueError(f"Duplicate MacArena task: {uid}")
+        seen.add(uid)
+        items.append(
+            dict(
+                id=uid,
+                category=parts[2],
+                path=path,
+                sha256=sha,
+                label=label,
+                url=BLOB + path,
+            )
+        )
+    if len(items) != 49:
+        raise ValueError(f"Expected 49 MacArena tasks, found {len(items)}")
+    return items
+
+
+def overrides():
+    """Return the five reviewed setup and grader defect overrides for MacArena."""
+    path = Path(__file__).with_name("macarena_overrides.json")
+    return json.loads(path.read_bytes())
+
+
+def check_checkout(root):
+    """Verify a clean MacPaw/MacArena checkout at the pinned revision and all 49 task files."""
+    root = Path(root)
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+
+    if git("rev-parse", "HEAD") != REVISION or git("status", "--porcelain", "-uno"):
+        raise ValueError(f"Expected clean tracked files at {REVISION} in {root}")
+    manifest_path = root / "evaluation_examples/machine_0_test.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError("Missing evaluation_examples/machine_0_test.json")
+    listed = json.loads(manifest_path.read_bytes())
+    declared = {
+        (domain.split("/", 1)[1], uid)
+        for domain, ids in listed.items()
+        if domain.startswith("macarena/")
+        for uid in ids
+    }
+    expected = inventory()
+    if declared != {(item["category"], item["id"]) for item in expected}:
+        raise ValueError("MacArena task list differs from pinned inventory")
+    prompts = {}
+    for item in expected:
+        file = root / item["path"]
+        if file.is_symlink() or not file.is_file():
+            raise ValueError(f"Not a regular task file: {item['path']}")
+        raw = file.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != item["sha256"]:
+            raise ValueError(f"Task digest mismatch: {item['path']}")
+        spec = json.loads(raw)
+        if spec.get("id") != item["id"] or not str(spec.get("instruction") or "").strip():
+            raise ValueError(f"Malformed task definition: {item['path']}")
+        prompts[item["id"]] = str(spec["instruction"]).strip()
+    return prompts
+
+
+def check_product_id(product):
+    if not isinstance(product, str) or not _PRODUCT_ID.fullmatch(product):
+        raise ValueError(f"Invalid product identifier: {product!r}")
+
+
+def check_product_meta(product, meta):
+    check_product_id(product)
+    if not isinstance(meta, dict):
+        raise ValueError(f"Invalid product metadata for {product}")
+    allowed = {"name", "revision", "repository"}
+    if not {"name", "revision"}.issubset(meta) or not set(meta).issubset(allowed):
+        raise ValueError(f"Unexpected product metadata fields for {product}")
+    if not isinstance(meta["name"], str) or not meta["name"].strip():
+        raise ValueError(f"Missing product name for {product}")
+    if not isinstance(meta["revision"], str) or not _HEX40.fullmatch(meta["revision"]):
+        raise ValueError(f"Expected a 40-character commit SHA for {product}")
+    repo = meta.get("repository")
+    if repo is not None and (not isinstance(repo, str) or not repo.startswith("https://")):
+        raise ValueError(f"Expected an HTTPS repository URL for {product}")
+
+
+def check_trial(record, *, max_turns=60, timeout_s=1800):
+    keys = {
+        "score",
+        "upstream_score",
+        "status",
+        "turns",
+        "actions",
+        "elapsed_ms",
+        "input_tokens",
+        "cache_read_tokens",
+        "output_tokens",
+        "trace",
+    }
+    if not isinstance(record, dict) or set(record) != keys:
+        raise ValueError("Unexpected MacArena trial fields")
+    if type(record["score"]) is not int or record["score"] not in (0, 1):
+        raise ValueError("Score must be 0 or 1")
+    up = record["upstream_score"]
+    if up is not None and (type(up) is not int or up not in (0, 1)):
+        raise ValueError("Upstream score must be 0, 1 or null")
+    if record["status"] not in STOPS:
+        raise ValueError(f"Unknown terminal status: {record['status']!r}")
+    for field in (
+        "turns",
+        "actions",
+        "elapsed_ms",
+        "input_tokens",
+        "cache_read_tokens",
+        "output_tokens",
+    ):
+        if type(record[field]) is not int or record[field] < 0:
+            raise ValueError(f"Invalid integer field: {field}")
+    if record["turns"] > max_turns:
+        raise ValueError("Turn count exceeds configured turn budget")
+    if not 0 < record["elapsed_ms"] <= timeout_s * 1000:
+        raise ValueError("Elapsed duration out of range")
+    if record["cache_read_tokens"] > record["input_tokens"]:
+        raise ValueError("Cached tokens cannot exceed input tokens")
+    if not isinstance(record["trace"], str) or not _HEX64.fullmatch(record["trace"]):
+        raise ValueError("Missing 64-character SHA-256 trace digest")
+
+
+def plan(checkout, products=tuple(LABELS)):
+    if not products:
+        raise ValueError("At least one product is required")
+    for product in products:
+        check_product_id(product)
+    if len(set(products)) != len(products):
+        raise ValueError("Duplicate product in plan")
+    prompts = check_checkout(checkout)
+    items = inventory()
+    ov = overrides()
+    return dict(
+        release=EDITION,
+        revision=REVISION,
+        source=SOURCE,
+        tasks_verified=True,
+        products=list(products),
+        overrides=sorted(ov),
+        trials=[
+            dict(
+                id=item["id"],
+                category=item["category"],
+                path=item["path"],
+                sha256=item["sha256"],
+                prompt=prompts[item["id"]],
+                override=ov.get(item["id"], {}).get("override_type"),
+            )
+            for item in items
+        ],
+    )
+
+
+def pending(plan_data, runs_root, product, ids=None, *, max_turns=60, timeout_s=1800):
+    """Return missing or infra-interrupted task IDs while preserving completed failures."""
+    check_product_id(product)
+    if (
+        not isinstance(plan_data, dict)
+        or plan_data.get("release") != EDITION
+        or plan_data.get("revision") != REVISION
+        or plan_data.get("tasks_verified") is not True
+    ):
+        raise ValueError("Unverified MacArena plan")
+    if product not in plan_data.get("products", ()):
+        raise ValueError(f"Product {product!r} is not part of this plan")
+    expected = inventory()
+    trials = plan_data.get("trials")
+    if not isinstance(trials, list) or len(trials) != len(expected):
+        raise ValueError("Incomplete MacArena plan inventory")
+    by_id = {}
+    for item, trial in zip(expected, trials, strict=True):
+        if (
+            not isinstance(trial, dict)
+            or trial.get("id") != item["id"]
+            or trial.get("category") != item["category"]
+            or trial.get("sha256") != item["sha256"]
+        ):
+            raise ValueError("Plan inventory differs from pinned MacArena manifest")
+        by_id[item["id"]] = trial
+
+    selected = [item["id"] for item in expected] if ids is None else list(ids)
+    if not selected or len(selected) != len(set(selected)) or not set(selected).issubset(by_id):
+        raise ValueError("Unknown or duplicate MacArena task ID")
+
+    runs_root = Path(runs_root)
+    todo = []
+    seen_traces = set()
+    for uid in selected:
+        folder = runs_root / product / uid
+        file = folder / "result.json"
+        if not file.exists():
+            todo.append(uid)
+            continue
+        if file.is_symlink() or not file.is_file():
+            raise ValueError(f"Invalid result file for {product} {uid}")
+        saved = json.loads(file.read_bytes())
+        if (
+            not isinstance(saved, dict)
+            or saved.get("release") != EDITION
+            or saved.get("product") != product
+            or saved.get("id") != uid
+            or saved.get("category") != by_id[uid]["category"]
+            or saved.get("task_sha256") != by_id[uid]["sha256"]
+        ):
+            raise ValueError(f"Stale or mismatched trial metadata for {product} {uid}")
+        if saved.get("status") == "infra_failed":
+            todo.append(uid)
+            continue
+        trace_name = saved.get("trace_dir")
+        if not isinstance(trace_name, str) or not trace_name:
+            raise ValueError(f"Missing trace directory for {product} {uid}")
+        trace_dir = (folder / trace_name).resolve()
+        if trace_dir.parent != folder.resolve() or not trace_dir.is_dir():
+            raise ValueError(f"Invalid trace path for {product} {uid}")
+        agent_file = trace_dir / "agent_result.json"
+        copy_file = trace_dir / "result.json"
+        if (
+            not agent_file.is_file()
+            or agent_file.is_symlink()
+            or not copy_file.is_file()
+            or copy_file.is_symlink()
+            or not (trace_dir / "start.png").is_file()
+            or not (trace_dir / "final.png").is_file()
+        ):
+            raise ValueError(f"Incomplete trial evidence for {product} {uid}")
+        if json.loads(copy_file.read_bytes()) != saved:
+            raise ValueError(f"Result differs from trace copy for {product} {uid}")
+        trial = saved.get("trial")
+        check_trial(trial, max_turns=max_turns, timeout_s=timeout_s)
+        digest = hashlib.sha256(agent_file.read_bytes()).hexdigest()
+        if digest != trial["trace"]:
+            raise ValueError(f"Tampered agent evidence for {product} {uid}")
+        if digest in seen_traces:
+            raise ValueError(f"Reused trace evidence in {product}")
+        seen_traces.add(digest)
+    return todo
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkout", type=Path, help="Clean MacPaw/MacArena checkout at dcdc7d3")
+    parser.add_argument(
+        "--products",
+        nargs="+",
+        default=list(LABELS),
+        help="Product identifiers to schedule",
+    )
+    parser.add_argument("--output", type=Path, help="Optional file to write plan.json")
+    args = parser.parse_args()
+    try:
+        result = plan(args.checkout, tuple(args.products))
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    text = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+    if args.output:
+        if args.output.exists():
+            parser.error(f"Choose a new output file: {args.output}")
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text, encoding="utf-8")
+    else:
+        print(text, end="")
+
+
+if __name__ == "__main__":
+    main()

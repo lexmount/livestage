@@ -82,6 +82,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "add-glide.py",
         "desktop/coverage.py",
         "desktop/inputs.py",
+        "macarena/run.py",
         "check-voice.py",
         "record-example.py",
         "render-comparisons.py",
@@ -98,6 +99,8 @@ with tempfile.TemporaryDirectory() as tmp:
         "osworld",
         "osworld_compare",
         "osworld_results",
+        "macarena",
+        "macarena_results",
         "interruption",
         "browser_live",
         "game_live",
@@ -167,6 +170,8 @@ print('{"ok":true}')
         "wob.tsv",
         "miniwob.tsv",
         "fdb.tsv",
+        "macarena.tsv",
+        "macarena_overrides.json",
     ):
         if not (installed / name).stat().st_size:
             raise RuntimeError(f"Empty asset {name}")
@@ -233,3 +238,96 @@ with tempfile.TemporaryDirectory() as tmp:
     (base / "runs/freefall/052/result.json").unlink()
     if not offline("-m", "livestage.osworld_results", tmp).returncode:
         raise RuntimeError("Export accepted a missing counterpart")
+
+# Exercise the installed MacArena planner, offline resumption and exporter without UTM or network.
+with tempfile.TemporaryDirectory() as tmp:
+    from livestage.macarena import EDITION, REVISION, inventory
+
+    base = Path(tmp)
+    items = inventory()
+    plan_data = dict(
+        release=EDITION,
+        revision=REVISION,
+        tasks_verified=True,
+        products=["openjiuwen"],
+        overrides=[],
+        trials=[
+            dict(
+                id=item["id"],
+                category=item["category"],
+                path=item["path"],
+                sha256=item["sha256"],
+                prompt="Complete task " + item["id"],
+            )
+            for item in items
+        ],
+    )
+    (base / "plan.json").write_text(json.dumps(plan_data))
+    (base / "products.json").write_text(
+        json.dumps(
+            {
+                "openjiuwen": {
+                    "name": "openJiuwen",
+                    "revision": "41f28a14943074793dea3c267b9be704c22058ad",
+                    "repository": "https://github.com/openJiuwen-ai/computer-use",
+                }
+            }
+        )
+    )
+    for idx, item in enumerate(items):
+        trace = base / "runs/openjiuwen" / item["id"] / "attempt-1"
+        trace.mkdir(parents=True)
+        agent_payload = json.dumps({"idx": idx, "status": "completed"}).encode()
+        (trace / "agent_result.json").write_bytes(agent_payload)
+        (trace / "start.png").write_bytes(b"png")
+        (trace / "final.png").write_bytes(b"png")
+        import hashlib
+
+        digest = hashlib.sha256(agent_payload).hexdigest()
+        rec = dict(
+            release=EDITION,
+            product="openjiuwen",
+            id=item["id"],
+            category=item["category"],
+            task_sha256=item["sha256"],
+            trace_dir="attempt-1",
+            trial=dict(
+                score=1 if idx else 0,
+                upstream_score=1 if idx else 0,
+                status="completed",
+                turns=12,
+                actions=20,
+                elapsed_ms=45000,
+                input_tokens=10000,
+                cache_read_tokens=5000,
+                output_tokens=400,
+                trace=digest,
+            ),
+        )
+        encoded = json.dumps(rec).encode()
+        (trace / "result.json").write_bytes(encoded)
+        (trace.parent / "result.json").write_bytes(encoded)
+
+    exported = subprocess.run(
+        [sys.executable, "-I", "-m", "livestage.macarena_results", tmp],
+        cwd=tmp,
+        env={"PATH": tmp, "HOME": tmp},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    exported.check_returncode()
+    parsed = json.loads(exported.stdout)
+    if len(parsed["rows"]) != 49 or parsed["rows"][0]["runs"]["openjiuwen"]["score"] != 0:
+        raise RuntimeError("MacArena export dropped a completed failure")
+    (base / "runs/openjiuwen" / items[-1]["id"] / "result.json").unlink()
+    missing = subprocess.run(
+        [sys.executable, "-I", "-m", "livestage.macarena_results", tmp],
+        cwd=tmp,
+        env={"PATH": tmp, "HOME": tmp},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if not missing.returncode:
+        raise RuntimeError("MacArena export accepted a partial cohort")

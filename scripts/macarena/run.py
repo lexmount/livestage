@@ -1,0 +1,517 @@
+"""Run or verify the 49-task MacArena suite on disposable UTM macOS clones."""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from livestage import macarena, macarena_results  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_TEMPLATE = "LiveStageMacArena"
+_FORBIDS_CDP = re.compile(
+    r"\b(?:do not|don['’]t|never|must not|cannot|without)\b[^.;\n]{0,160}"
+    r"\b(?:dev(?:eloper)?[ -]?tools?|devtools|cdp|chrome devtools protocol)\b",
+    re.IGNORECASE,
+)
+
+
+@contextlib.contextmanager
+def file_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def guest_http(ip: str, endpoint: str, payload: dict | None = None, timeout: float = 30.0):
+    url = f"http://{ip}:5000{endpoint}"
+    if payload is None:
+        req = urllib.request.Request(url, method="GET")
+    else:
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def upload_guest_file(ip: str, local_file: Path, guest_path: str, timeout: float = 60.0) -> None:
+    """Upload a task fixture through the guest server /setup/upload endpoint."""
+    if not local_file.is_file():
+        raise FileNotFoundError(f"Missing task upload fixture: {local_file}")
+    boundary = f"----LiveStageMacArena{os.getpid()}{int(time.time() * 1000)}"
+    filename = Path(guest_path).name or local_file.name
+    body = b"".join(
+        [
+            f"--{boundary}\r\n".encode(),
+            b'Content-Disposition: form-data; name="file_path"\r\n\r\n',
+            guest_path.encode("utf-8"),
+            f"\r\n--{boundary}\r\n".encode(),
+            f'Content-Disposition: form-data; name="file_data"; filename="{filename}"\r\n'.encode(),
+            b"Content-Type: application/octet-stream\r\n\r\n",
+            local_file.read_bytes(),
+            f"\r\n--{boundary}--\r\n".encode(),
+        ]
+    )
+    req = urllib.request.Request(
+        f"http://{ip}:5000/setup/upload",
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"Guest file upload failed ({resp.status}) for {guest_path}")
+
+
+def run_guest_bash(ip: str, script: str, timeout: int = 30) -> dict:
+    raw = guest_http(
+        ip,
+        "/run_bash_script",
+        {"script": script, "timeout": timeout, "working_dir": None},
+        timeout=float(timeout + 60),
+    )
+    return json.loads(raw.decode("utf-8", errors="replace"))
+
+
+def eval_bash_spec(ip: str, spec: list) -> tuple[int | None, str | None]:
+    """Evaluate a MacArena [[bash_cmd, weight], ...] grader spec inside the guest VM."""
+    checks = [item for item in spec if isinstance(item, list) and len(item) >= 2 and item[1] == 100]
+    if not checks:
+        return 0, "no_100pt_check"
+    for command, _ in checks:
+        try:
+            resp = run_guest_bash(ip, str(command), timeout=30)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            return None, str(exc)
+        status = resp.get("status")
+        output = str(resp.get("output") or "")
+        error = str(resp.get("error") or "")
+        if "SyntaxError" in error or "SyntaxError" in output:
+            return None, f"SyntaxError: {(error or output)[:240]}"
+        if status != "success":
+            return None, f"Evaluator error ({status}): {(error or output)[:240]}"
+        if "true" in output.strip().lower():
+            return 1, None
+    return 0, None
+
+
+def probe_guest_cdp(ip: str, instruction: str) -> str:
+    if _FORBIDS_CDP.search(instruction):
+        return ""
+    try:
+        with urllib.request.urlopen(f"http://{ip}:9222/json/version", timeout=2.5) as resp:
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data, dict) and data.get("webSocketDebuggerUrl"):
+                    return f"http://{ip}:9222"
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+def invoke_adapter(
+    adapter_cmd: str,
+    *,
+    product: str,
+    task_id: str,
+    instruction: str,
+    guest_ip: str,
+    guest_key: Path,
+    guest_cdp: str,
+    trace_dir: Path,
+    model: str,
+    reasoning_effort: str,
+    max_turns: int,
+    timeout_s: int,
+) -> dict:
+    """Invoke an external product adapter with a minimal sanitized environment."""
+    request_file = trace_dir / "adapter_request.json"
+    output_file = trace_dir / "agent_result.json"
+    request_file.write_text(
+        json.dumps(
+            dict(
+                product=product,
+                task_id=task_id,
+                instruction=instruction,
+                guest_ip=guest_ip,
+                guest_user="admin",
+                guest_ssh_key=str(guest_key),
+                guest_cdp_url=guest_cdp or None,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                max_turns=max_turns,
+                timeout_s=timeout_s,
+                output_path=str(output_file),
+            ),
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    env = {
+        "HOME": str(Path.home()),
+        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "LANG": "en_US.UTF-8",
+        "LIVESTAGE_ADAPTER_REQUEST": str(request_file),
+        "LIVESTAGE_ADAPTER_OUTPUT": str(output_file),
+    }
+    for key in ("LIVESTAGE_MODEL_API_KEY", "LIVESTAGE_MODEL_BASE_URL", "OPENAI_API_KEY"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory() as sandbox_cwd:
+        proc = subprocess.run(
+            [adapter_cmd, str(request_file), str(output_file)],
+            cwd=sandbox_cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s + 60,
+            check=False,
+        )
+    elapsed_ms = max(1, round((time.monotonic() - started) * 1000))
+    if proc.returncode != 0 or not output_file.is_file():
+        raise RuntimeError(
+            f"Adapter exited with {proc.returncode}: {(proc.stderr or proc.stdout)[-400:]}"
+        )
+    result = json.loads(output_file.read_bytes())
+    result.setdefault("elapsed_ms", elapsed_ms)
+    return result
+
+
+def utmctl(*args: str) -> str:
+    env = {
+        "HOME": str(Path.home()),
+        "PATH": "/Applications/UTM.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin",
+    }
+    return subprocess.check_output(["utmctl", *args], env=env, text=True, timeout=60).strip()
+
+
+def run_single_trial(
+    *,
+    upstream: Path,
+    work: Path,
+    runs_root: Path,
+    product: str,
+    trial_spec: dict,
+    ov: dict | None,
+    template_name: str,
+    adapter_cmd: str,
+    model: str,
+    reasoning_effort: str,
+    max_turns: int,
+    timeout_s: int,
+) -> None:
+    uid = trial_spec["id"]
+    task_file = upstream / trial_spec["path"]
+    task_def = json.loads(task_file.read_bytes())
+    guest_key = work / "guest_key"
+    template_plist = work / "templates" / f"{template_name}.utm" / "config.plist"
+    if not guest_key.is_file() or not template_plist.is_file():
+        raise FileNotFoundError(
+            f"Prepared guest_key and template {template_plist} are required; see scripts/macarena/README.md"
+        )
+
+    folder = runs_root / product / uid
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = f"attempt-{int(time.time() * 1000)}"
+    trace_dir = folder / stamp
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    clone_name = f"livestage-{uid[:8]}-{os.getpid()}"
+    ip = ""
+
+    try:
+        with file_lock(work / "utm_clone.lock"):
+            utmctl("clone", template_name, "--name", clone_name)
+            utmctl("start", clone_name)
+
+        for _ in range(60):
+            candidate = utmctl("ip-address", clone_name).splitlines()
+            if candidate and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", candidate[0].strip()):
+                ip = candidate[0].strip()
+                break
+            time.sleep(3)
+        if not ip:
+            raise RuntimeError(f"Timed out waiting for UTM clone IP ({clone_name})")
+
+        # Stage and start official MacArena :5000 server inside the disposable guest.
+        stage = trace_dir / "vm_stage"
+        shutil.copytree(upstream / "vm_files/server", stage / "server")
+        shutil.copy2(HERE / "guest-start.sh", stage / "install.sh")
+        ssh_opts = [
+            "-i",
+            str(guest_key),
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "LogLevel=ERROR",
+        ]
+        subprocess.run(
+            ["/usr/bin/scp", "-rq", *ssh_opts, str(stage), f"admin@{ip}:~/vm_files"],
+            check=True,
+            timeout=120,
+        )
+        shutil.rmtree(stage, ignore_errors=True)
+        subprocess.run(
+            ["/usr/bin/ssh", "-T", *ssh_opts, f"admin@{ip}", "sh ~/vm_files/install.sh"],
+            check=True,
+            timeout=120,
+        )
+
+        # Upload task fixtures and run pre_command (with reviewed override if applicable).
+        for upload in task_def.get("pre_upload_files") or []:
+            rel = str(upload["local_path"]).lstrip("/")
+            src = (upstream / rel).resolve()
+            if not src.is_relative_to(upstream.resolve()):
+                raise ValueError(f"Task upload path escapes checkout: {rel}")
+            dst = str(upload.get("path") or upload["vm_path"])
+            upload_guest_file(ip, src, dst)
+        pre_cmd = (ov or {}).get("pre_command", task_def.get("pre_command"))
+        if pre_cmd:
+            pre_resp = run_guest_bash(ip, str(pre_cmd), timeout=180)
+            if pre_resp.get("status") != "success":
+                raise RuntimeError(
+                    f"pre_command failed: {(pre_resp.get('error') or pre_resp.get('output') or '')[:240]}"
+                )
+        pre_delay = float(task_def.get("before_action_delay_seconds") or 0)
+        if pre_delay > 0:
+            time.sleep(min(pre_delay, 30.0))
+
+        (trace_dir / "start.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
+        cdp_url = probe_guest_cdp(ip, trial_spec["prompt"])
+        agent_out = invoke_adapter(
+            adapter_cmd,
+            product=product,
+            task_id=uid,
+            instruction=trial_spec["prompt"],
+            guest_ip=ip,
+            guest_key=guest_key,
+            guest_cdp=cdp_url,
+            trace_dir=trace_dir,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            max_turns=max_turns,
+            timeout_s=timeout_s,
+        )
+        (trace_dir / "final.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
+
+        raw_wait = task_def.get("before_grading_delay_seconds")
+        wait_s = float(5 if raw_wait is None else raw_wait)
+        if wait_s > 0:
+            time.sleep(min(wait_s, 30.0))
+
+        up_score, _ = eval_bash_spec(ip, task_def.get("evaluator") or [])
+        if ov and "evaluator" in ov:
+            ver_score, ver_err = eval_bash_spec(ip, ov["evaluator"])
+            if ver_score is None:
+                raise RuntimeError(f"Verified override evaluator failed: {ver_err}")
+        else:
+            if up_score is None:
+                raise RuntimeError("Upstream evaluator returned an execution error")
+            ver_score = up_score
+
+        agent_bytes = (trace_dir / "agent_result.json").read_bytes()
+        trace_sha = hashlib.sha256(agent_bytes).hexdigest()
+        trial = dict(
+            score=int(ver_score),
+            upstream_score=up_score,
+            status=str(agent_out.get("status") or "completed"),
+            turns=int(agent_out.get("turns") or 0),
+            actions=int(agent_out.get("actions") or 0),
+            elapsed_ms=min(timeout_s * 1000, max(1, int(agent_out.get("elapsed_ms") or 1))),
+            input_tokens=int(agent_out.get("input_tokens") or 0),
+            cache_read_tokens=int(agent_out.get("cache_read_tokens") or 0),
+            output_tokens=int(agent_out.get("output_tokens") or 0),
+            trace=trace_sha,
+        )
+        macarena.check_trial(trial, max_turns=max_turns, timeout_s=timeout_s)
+        record = dict(
+            release=macarena.EDITION,
+            product=product,
+            id=uid,
+            category=trial_spec["category"],
+            task_sha256=trial_spec["sha256"],
+            trace_dir=stamp,
+            trial=trial,
+        )
+        encoded = (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        (trace_dir / "result.json").write_bytes(encoded)
+        (folder / "result.json").write_bytes(encoded)
+    except Exception as exc:  # noqa: BLE001
+        fail_rec = dict(
+            release=macarena.EDITION,
+            product=product,
+            id=uid,
+            category=trial_spec["category"],
+            task_sha256=trial_spec["sha256"],
+            status="infra_failed",
+            error=str(exc)[:500],
+        )
+        res_file = folder / "result.json"
+        can_write_fail = not res_file.is_file()
+        if not can_write_fail:
+            with contextlib.suppress(OSError, ValueError):
+                can_write_fail = json.loads(res_file.read_bytes()).get("status") == "infra_failed"
+        if can_write_fail:
+            res_file.write_text(
+                json.dumps(fail_rec, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        raise
+    finally:
+        with contextlib.suppress(Exception), file_lock(work / "utm_clone.lock"):
+            utmctl("stop", clone_name)
+        with contextlib.suppress(Exception), file_lock(work / "utm_clone.lock"):
+            utmctl("delete", clone_name)
+
+
+def register_product(out_dir: Path, product: str, name: str, revision: str, repository: str | None):
+    meta_path = out_dir / "products.json"
+    existing = json.loads(meta_path.read_bytes()) if meta_path.is_file() else {}
+    entry = {"name": name, "revision": revision}
+    if repository:
+        entry["repository"] = repository
+    macarena.check_product_meta(product, entry)
+    existing[product] = entry
+    meta_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("upstream", type=Path, help="Clean MacPaw/MacArena checkout at dcdc7d3")
+    parser.add_argument("work", type=Path, help="UTM template and guest_key working directory")
+    parser.add_argument("output", type=Path, help="Run directory holding plan.json and runs/")
+    parser.add_argument("--product", default="lexmount-cua", help="Product ID to run or check")
+    parser.add_argument("--product-name", help="Display name when registering a product")
+    parser.add_argument("--product-revision", help="40-char git commit SHA of the product")
+    parser.add_argument("--product-repo", help="Optional public HTTPS repository URL")
+    parser.add_argument("--adapter-cmd", help="Executable adapter invoked per trial")
+    parser.add_argument("--template", default=DEFAULT_TEMPLATE, help="Prepared stopped UTM name")
+    parser.add_argument("--ids", nargs="+", help="Optional subset of task UUIDs to run")
+    parser.add_argument("--model", default="deepseek-v4.1-flash-1214")
+    parser.add_argument("--reasoning-effort", default="high")
+    parser.add_argument("--max-turns", type=int, default=60)
+    parser.add_argument("--timeout-s", type=int, default=1800)
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Verify saved trial evidence and export macarena.json without launching VMs",
+    )
+    parser.add_argument("--export", type=Path, help="Write exported macarena.json to this path")
+    args = parser.parse_args()
+
+    try:
+        if args.offline:
+            macarena.check_checkout(args.upstream)
+            exported = macarena_results.export(
+                args.output,
+                model=args.model,
+                reasoning_effort=args.reasoning_effort,
+                max_turns=args.max_turns,
+                timeout_s=args.timeout_s,
+            )
+            text = json.dumps(exported, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+            if args.export:
+                if args.export.exists():
+                    parser.error(f"Choose a new export path: {args.export}")
+                args.export.parent.mkdir(parents=True, exist_ok=True)
+                args.export.write_text(text, encoding="utf-8")
+            else:
+                print(text, end="")
+            return
+
+        args.output.mkdir(parents=True, exist_ok=True)
+        plan_file = args.output / "plan.json"
+        if plan_file.is_file():
+            saved_plan = json.loads(plan_file.read_bytes())
+            prods = list(saved_plan.get("products") or [])
+            if args.product not in prods:
+                prods.append(args.product)
+        else:
+            prods = [args.product]
+
+        current_plan = macarena.plan(args.upstream, tuple(prods))
+        plan_file.write_text(
+            json.dumps(current_plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        if args.product_revision:
+            register_product(
+                args.output,
+                args.product,
+                args.product_name or macarena.LABELS.get(args.product, args.product),
+                args.product_revision,
+                args.product_repo,
+            )
+
+        if not args.adapter_cmd:
+            parser.error("--adapter-cmd is required for live execution (or pass --offline)")
+        adapter_path = shutil.which(args.adapter_cmd) or (
+            str(Path(args.adapter_cmd).resolve()) if Path(args.adapter_cmd).is_file() else None
+        )
+        if not adapter_path or not os.access(adapter_path, os.X_OK):
+            parser.error(f"Adapter executable is unavailable: {args.adapter_cmd}")
+
+        runs_root = args.output / "runs"
+        todo = macarena.pending(
+            current_plan,
+            runs_root,
+            args.product,
+            args.ids,
+            max_turns=args.max_turns,
+            timeout_s=args.timeout_s,
+        )
+        ov_map = macarena.overrides()
+        by_id = {t["id"]: t for t in current_plan["trials"]}
+        for uid in todo:
+            run_single_trial(
+                upstream=args.upstream,
+                work=args.work,
+                runs_root=runs_root,
+                product=args.product,
+                trial_spec=by_id[uid],
+                ov=ov_map.get(uid),
+                template_name=args.template,
+                adapter_cmd=adapter_path,
+                model=args.model,
+                reasoning_effort=args.reasoning_effort,
+                max_turns=args.max_turns,
+                timeout_s=args.timeout_s,
+            )
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

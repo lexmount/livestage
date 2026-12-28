@@ -7,6 +7,7 @@ These commands drive real products. They can control the keyboard and pointer, r
 | Evaluation | Start here |
 | --- | --- |
 | MiniWoB++ | [Paired browser evaluation](#run-a-paired-browser-evaluation) |
+| MacArena | [49-task UTM runner](../scripts/macarena/README.md) |
 | macOSWorld | [macOSWorld](#macosworld) and the [desktop setup](../scripts/desktop/README.md) |
 | OSWorld v2.1 | [Ubuntu setup](osworld.md) |
 | Game Bench | [Run Game Bench](#run-game-bench) |
