@@ -54,6 +54,28 @@ func picture() throws -> String {
 
 guard AXIsProcessTrusted(), CGDisplayPixelsWide(CGMainDisplayID()) == 1024,
   CGDisplayPixelsHigh(CGMainDisplayID()) == 768 else { exit(4) }
+func focusTarget() -> (String,String)? {
+    let sys = AXUIElementCreateSystemWide()
+    var elem: CFTypeRef?
+    var role: CFTypeRef?
+    var pid: pid_t = 0
+    var subrole: CFTypeRef?
+    if AXUIElementCopyAttributeValue(sys,kAXFocusedUIElementAttribute as CFString,&elem) == .success,
+       let el = elem, CFGetTypeID(el) == AXUIElementGetTypeID(),
+       AXUIElementCopyAttributeValue(el as! AXUIElement,kAXRoleAttribute as CFString,&role) == .success,
+       AXUIElementGetPid(el as! AXUIElement,&pid) == .success,
+       let app = NSRunningApplication(processIdentifier:pid)?.bundleIdentifier,
+       let name = role as? String {
+      AXUIElementCopyAttributeValue(el as! AXUIElement,kAXSubroleAttribute as CFString,&subrole)
+      return (app, (subrole as? String) == "AXSecureTextField" ? "AXSecureTextField" : name)
+    }
+    // Finder's desktop can have no focused element. This role permits navigation only.
+    if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.finder" {
+      return ("com.apple.finder","AXDesktop")
+    }
+    return nil
+}
+
 while let line = readLine() {
   switch line {
   case "reset":
@@ -87,20 +109,8 @@ while let line = readLine() {
       usleep(250000)
     }
   case "focus":
-    let sys = AXUIElementCreateSystemWide()
-    var elem: CFTypeRef?
-    var role: CFTypeRef?
-    var pid: pid_t = 0
-    var subrole: CFTypeRef?
-    if AXUIElementCopyAttributeValue(sys,kAXFocusedUIElementAttribute as CFString,&elem) == .success,
-       let el = elem, CFGetTypeID(el) == AXUIElementGetTypeID(),
-       AXUIElementCopyAttributeValue(el as! AXUIElement,kAXRoleAttribute as CFString,&role) == .success,
-       AXUIElementGetPid(el as! AXUIElement,&pid) == .success,
-       let app = NSRunningApplication(processIdentifier:pid)?.bundleIdentifier,
-       let name = role as? String {
-      AXUIElementCopyAttributeValue(el as! AXUIElement,kAXSubroleAttribute as CFString,&subrole)
-      print(app + " " + ((subrole as? String) == "AXSecureTextField" ? "AXSecureTextField" : name))
-    } else { print("unknown") }
+    if let (app,role) = focusTarget() { print(app + " " + role) }
+    else { print("unknown") }
     fflush(stdout)
     continue
   case "screen": print(try picture()); fflush(stdout); continue
@@ -246,6 +256,18 @@ while let line = readLine() {
         guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.calculator"
         else { exit(8) }
         if ch == "=" { key(36) } else { key(0, [], String(ch)) }
+      }
+    } else if line.hasPrefix("editor-text "), let data = Data(base64Encoded:String(line.dropFirst(12))),
+       let value = String(data:data,encoding:.utf8), (1...512).contains(value.unicodeScalars.count),
+       value.unicodeScalars.allSatisfy({ $0 == "\n" || !CharacterSet.controlCharacters.contains($0) }) {
+      guard let (app,role) = focusTarget(),
+            ["com.apple.Notes","com.apple.Stickies","com.apple.TextEdit","com.apple.iWork.Pages",
+             "com.apple.iWork.Keynote","com.apple.iWork.Numbers"].contains(app),
+            ["AXTextField","AXTextArea","AXComboBox","AXSearchField"].contains(role)
+      else { print("unavailable"); fflush(stdout); continue }
+      for ch in value {
+        guard let target = focusTarget(), target.0 == app, target.1 == role else { exit(8) }
+        if ch == "\n" { key(36) } else { key(0,[],String(ch)) }
       }
     } else if line.hasPrefix("source "), let data = Data(base64Encoded: String(line.dropFirst(7))),
        let value = String(data:data, encoding:.utf8), (1...512).contains(value.count),

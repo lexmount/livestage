@@ -46,6 +46,20 @@ host keyboard, screen and virtual microphone. Leave it unset on a shared Mac.
 New action runs use Skydive 1002610. The archived Cekura run used 1002552.
 Keep new measurements separate. Model updates and timing can change outcomes.
 
+### Unattended trials
+
+Build the launcher from the same checkout as the runner. On an English
+Skydive installation, the runner watches the launcher during each trial.
+It can answer a single pointer request when the foreground Chrome tab
+matches the trial. A pause, system prompt or unrelated window never grants
+consent. An unrecognized approval control interrupts the trial. Check the
+worker log before including it in a comparison.
+
+Freefall runs with ordinary confirmations off in the test worker.
+The [fixture policy](freefall.md) covers mandatory prompts. Both runners
+work without a chat client supervising the trial. Provision product sign-in
+and OS permissions before starting.
+
 ## Run a paired browser evaluation
 
 Use a dedicated macOS 26 or later VM with Chrome, Swift command line tools, uv and a signed-in Skydive app. Grant the terminal Accessibility access and Skydive the screen and microphone permissions it needs. Show the English composer with voice input off. Use BlackHole 2ch as the default input and a separate device as output. Keep private windows closed. Skydive controls the desktop and has access beyond the browser.

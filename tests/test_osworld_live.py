@@ -82,7 +82,7 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
 
         producer = asyncio.create_task(frames())
         try:
-            with patch("asyncio.create_subprocess_exec", return_value=encoder):
+            with patch("livestage.osworld_live.video_sync", return_value=("-vsync", "vfr")), patch("asyncio.create_subprocess_exec", return_value=encoder):
                 with self.assertRaises(ExceptionGroup) as error:
                     async with feed.capture(page, Path("unused"), "ffmpeg", clips):
                         await asyncio.sleep(1)
@@ -184,6 +184,7 @@ class DecisionTransportTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(importlib.util.find_spec("httpx"), "requires worker HTTP client")
     async def test_retry_only_transient_decision_failures(self):
         import httpx
+
         from livestage.osworld_live import osworld_decider
 
         class Provider:
@@ -207,6 +208,7 @@ class DecisionTransportTests(unittest.IsolatedAsyncioTestCase):
     @unittest.skipUnless(importlib.util.find_spec("PIL"), "requires worker image decoder")
     async def test_wait_for_visible_desktop_before_handoff(self):
         import base64
+
         from PIL import Image, ImageDraw
 
         def frame(ready):
@@ -230,7 +232,33 @@ class DecisionTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await feed.visible_start(desktop), desktop)
 
     @unittest.skipUnless(importlib.util.find_spec("httpx"), "requires worker HTTP client")
-    async def test_stalled_read_reconnects_without_extending_brain_deadline(self):
+    async def test_slow_decision_uses_the_brain_deadline_without_duplicate_requests(self):
+        from livestage.osworld_live import osworld_decider
+
+        class Provider:
+            calls = 0
+
+            async def decide(self):
+                self.calls += 1
+                await asyncio.sleep(5)
+                return "ok"
+
+        telemetry = Mock()
+        client = osworld_decider(Provider, telemetry)()
+        async with asyncio.timeout(8):
+            self.assertEqual(await client.decide(), "ok")
+        self.assertEqual(client.calls, 1)
+        telemetry.event.assert_not_called()
+        with self.assertRaises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await client.decide()
+        self.assertEqual(client.calls, 2)
+        self.assertFalse(telemetry.event.call_args.kwargs["retry"])
+
+    @unittest.skipUnless(importlib.util.find_spec("httpx"), "requires worker HTTP client")
+    async def test_transient_disconnect_can_recover_within_deadline(self):
+        import httpx
+
         from livestage.osworld_live import osworld_decider
 
         class Provider:
@@ -239,18 +267,12 @@ class DecisionTransportTests(unittest.IsolatedAsyncioTestCase):
             async def decide(self):
                 self.calls += 1
                 if self.calls == 1:
-                    await asyncio.Event().wait()
-                return "ok"
+                    raise httpx.ReadError("connection lost")
+                return "reconnected"
 
         telemetry = Mock()
-        client = osworld_decider(Provider, telemetry, first_timeout=0.01)()
-        async with asyncio.timeout(0.5):
-            self.assertEqual(await client.decide(), "ok")
+        client = osworld_decider(Provider, telemetry)()
+        async with asyncio.timeout(8):
+            self.assertEqual(await client.decide(), "reconnected")
         self.assertEqual(client.calls, 2)
-        self.assertEqual(telemetry.event.call_args.kwargs["reason"], "TimeoutError")
         self.assertTrue(telemetry.event.call_args.kwargs["retry"])
-        client.calls = 0
-        with self.assertRaises(TimeoutError):
-            async with asyncio.timeout(0.001):
-                await client.decide()
-        self.assertEqual(client.calls, 1)

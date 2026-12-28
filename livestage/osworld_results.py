@@ -32,7 +32,7 @@ def check_trial(record, product):
     if product == "freefall":
         keys.add("max_tokens")
         if isinstance(record, dict) and "input_mode" in record:
-            if record["input_mode"] != "live-guest-v1":
+            if record["input_mode"] not in {"live-guest-v1","direct-v1"}:
                 raise ValueError("Unknown input mode")
             keys.add("input_mode")
             if "decision_errors" in record:
@@ -46,7 +46,9 @@ def check_trial(record, product):
                 raise ValueError("Invalid approval count")
     if not isinstance(record, dict) or set(record) != keys:
         raise ValueError("Unexpected trial fields")
-    if not 0 <= numeric_score(record) <= 1 or record["status"] not in STOPS:
+    # Freefall can leave a graded desktop even when its own verifier cannot confirm completion.
+    stops = STOPS | {"unverified", "stuck"} if product == "freefall" else STOPS
+    if not 0 <= numeric_score(record) <= 1 or record["status"] not in stops:
         raise ValueError("Invalid score or terminal reason")
     if product == "freefall":
         if record["model"] != "gpt-6-luna" or record["max_tokens"] not in (4096, 16384):
@@ -94,7 +96,7 @@ def public_trial(result, steps):
             and result.get("decider") == "openai:gpt-6-luna"
             and result.get("recordings")
         ):
-            record["input_mode"] = "live-guest-v1"
+            record["input_mode"] = result.get("interface","live-guest-v1")
             counts = result.get("decisions", {})
             if any(name in counts for name in ("step_done", "needs_replan", "errors")):
                 record["decision_errors"] = counts.get("errors", 0)

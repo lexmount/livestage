@@ -58,6 +58,32 @@ def review(directory):
         flags.append("limit_or_gate")
     if record["status"] in ("finish", "done") and record["score"] < 1:
         flags.append("incomplete_on_finish")
+    composer = trace / "composer.jsonl"
+    if composer.exists():
+        states = [json.loads(line)[2] for line in composer.read_text().splitlines()]
+        if "active" not in states:
+            flags.append("session_not_observed")
+        if states and states[-1] == "unknown":
+            flags.append("session_state_lost")
+    if record.get("blank_turns") or record["status"] == "empty_response":
+        flags.append("blank_planner_turn")
+    if record.get("decisions", {}).get("errors"):
+        flags.append("decision_error")
+    reasons = trace / "approval-reasons.jsonl"
+    if reasons.exists():
+        for line in reasons.read_text().splitlines():
+            _, _, approved, forced = json.loads(line)
+            reason = "forced_confirmation" if forced else "declined_confirmation"
+            if not approved and reason not in flags:
+                flags.append(reason)
+    events = trace / "executor.jsonl"
+    if events.exists() and any(json.loads(line)[2] for line in events.read_text().splitlines()):
+        flags.append("unsupported_input")
+    if record.get("interface") in {"direct-v1", "direct-v2", "direct-v3"}:
+        commands = [c.split()[0] for _, c, _ in steps if not c.startswith("ask ")]
+        delivered = [line.split()[1] for line in log.splitlines() if line.startswith("gui ")]
+        if commands != delivered:
+            flags.append("input_mismatch")
     phases = trace / "phases.json"
     if phases.exists():
         values = json.loads(phases.read_bytes())
@@ -81,12 +107,25 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--require-complete", action="store_true")
     parser.add_argument("--review", action="store_true")
+    parser.add_argument("--local", choices=("031", "032"), help="Inspect a local Freefall cohort")
+    parser.add_argument("--skydive-only", action="store_true")
     args = parser.parse_args()
+    if args.skydive_only and args.local:
+        parser.error("Select one execution mode")
     plan = json.loads((args.output / "plan.json").read_bytes())
-    root = args.output / "runs"
+    root = args.output / args.local / "ubuntu" if args.local else args.output / "runs"
+    if args.skydive_only:
+        root = args.output / "skydive-live"
     ids = [f"{i:03}" for i in range(1, 109)]
     scores = {}
-    for p in ("skydive", "freefall"):
+    products = (
+        ("skydive",)
+        if args.skydive_only
+        else ("freefall",)
+        if args.local
+        else ("skydive", "freefall")
+    )
+    for p in products:
         missing = pending(
             plan, root, p, ids, confirm_guest=os.environ.get("OSWORLD_CONFIRM_GUEST") == "1"
         )
@@ -95,8 +134,16 @@ def main():
             for uid in ids
             if uid not in missing
         }
-    report = compare(scores, ids)
-    if args.require_complete and len(report["paired"]) != len(ids):
+    if len(products) == 1:
+        rows = scores[products[0]]
+        report = dict(
+            total=len(ids), completed=len(rows), missing=[i for i in ids if i not in rows]
+        )
+        if args.require_complete and report["missing"]:
+            raise SystemExit(f"Incomplete OSWorld run ({len(rows)} tasks)")
+    else:
+        report = compare(scores, ids)
+    if len(products) == 2 and args.require_complete and len(report["paired"]) != len(ids):
         raise SystemExit(f"Incomplete OSWorld run ({len(report['paired'])} matched tasks)")
     if args.review:
         report["review"] = {

@@ -21,7 +21,11 @@ bundle() {
     mv "$file.tmp" "$file"
   fi
   [[ "$(git bundle list-heads "$file")" == "$commit refs/heads/$branch" ]]
-  rsync -rt --checksum "$file" "$host:acttempo/osworld-v21/"
+  if [[ $host == local ]]; then
+    rsync -rt --checksum "$file" "$HOME/acttempo/osworld-v21/"
+  else
+    rsync -rt --checksum "$file" "$host:acttempo/osworld-v21/"
+  fi
 }
 bundle Lifelong-Robot-Learning 8f1084e3132a39270c3a13ebe37270a43ece2a01 osworld LIBERO.bundle
 bundle ThisisXXZ 36cca4b242a957079753977935fccddd3cc185e0 task033 LIBERO033.bundle

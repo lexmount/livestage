@@ -2,19 +2,17 @@
 
 import argparse
 import hashlib
-import runpy
 import json
+import runpy
 from pathlib import Path
 
 from harness.record_io import canonical_json_sha256, file_sha256
 
 from livestage import cohort, interruption, osworld, osworld_results, playback
-from livestage.comparison import FILES, REVIEWED, compare, inventory, validate
+from livestage.comparison import FILES, HYBRID, compare, inventory, validate
 from livestage.desktop_evidence import WITHDRAWN
 from livestage.freefall_profile import LUNA, REV, STT
 from livestage.studies import Study
-
-VOICE = "gemini-live:gemini-4-live"
 
 
 def read(path):
@@ -28,6 +26,7 @@ def browser_revision():
             file_sha256(Path(cohort.__file__).with_name(f))
             for f in (
                 "Launcher.swift",
+                "skydive_review.py",
                 "browser_trial.py",
                 "freefall_profile.py",
                 "browser_live.py",
@@ -116,6 +115,7 @@ def mac(roots, study, approved):
             and cfg["version"] == REV + " " + LUNA
             and cfg["decider"] == LUNA
             and cfg["input"] == "guest-direct"
+            and cfg.get("confirmation_policy") == "unattended-v1"
             and (cfg["fps"], cfg["max_tokens"], cfg["max_turns"], cfg["max_seconds"])
             == (4, 4096, 25, 100),
             "Different guest or task",
@@ -125,6 +125,7 @@ def mac(roots, study, approved):
             "Stale guest worker",
         )
         metrics = d["metrics"]
+        validate(all(ok for _, ok in metrics["confirmations"]), "Unresolved guest confirmation")
         validate(metrics["capture"]["kept"] > 0, "Missing Mac display")
         first = next((round(t * 1000) for t, cmd, _ in d["actions"] if cmd != "screen"), None)
         yield (
@@ -149,12 +150,20 @@ def ubuntu(root, plan):
         ),
         "Incomplete OSWorld",
     )
-    recovery = set()
     for key in osworld_results.IDS:
         path = folder / "freefall" / key
         d = read(path / "result.json")
-        recovery.add("blank_turns" in d)
-        validate(len(recovery) == 1, "Mixed OSWorld blank-turn policies")
+        validate(
+            d.get("interface") == "direct-v3"
+            and d.get("execution_host") == "local"
+            and d.get("phase_seconds") == 600
+            and d.get("max_tokens") == 16384
+            and d.get("decision_policy") == "brain-deadline"
+            and isinstance(d.get("blank_turns"), list)
+            and "guest_confirmations" in d
+            and d["status"] != "unconfirmed",
+            "Expected a complete local OSWorld cohort with the same execution policy",
+        )
         validate(
             d["freefall_revision"] == REV
             and d["platform"] == "linux"
@@ -174,19 +183,26 @@ def sound(root, study):
     manifest = playback.inventory()
     for key, row in inventory(study):
         data = read(root / "audio" / (key + ".json"))
-        record = playback.score(key, data, manifest, route=VOICE)
+        record = playback.score(key, data, manifest, route=HYBRID["audio"])
         validate(row["sha"] == data["sha"], "Changed speech clip")
         record["detected"] = any(v > playback.CUTOFF for _, v, _ in data["frames"])
         yield key, record
 
 
 def actions(root, study, suite, approved):
-    profile, revision, _ = interruption.versions("freefall", suite, route=VOICE)
+    profile, revision, _ = interruption.versions("freefall", suite, route=HYBRID["actions"])
     for key, row in inventory(study):
         x, digest = cached(
-            root / suite / "freefall" / (key + ".json"), profile, key, row["sha"], revision, approved.get(key)
+            root / suite / "freefall" / (key + ".json"),
+            profile,
+            key,
+            row["sha"],
+            revision,
+            approved.get(key),
         )
-        validate(x["backend"] == VOICE and x["capture"]["kept"] > 0, "Different Live session")
+        validate(
+            x["backend"] == HYBRID["actions"] and x["capture"]["kept"] > 0, "Different Live session"
+        )
         yield (
             key,
             dict(
@@ -217,16 +233,7 @@ def game(root):
     check_log(path)
     digest = session_digest(path)
     receipt = path / "completed.sha256"
-    # The reviewed seed-1 session predates completion receipts.
-    validate(
-        digest
-        == (
-            receipt.read_text()
-            if receipt.exists()
-            else "6fbd5b95306a09d3df229b5dca1a9af85954439d5fbd498267a47ad3b4f76168"
-        ),
-        "Unverified game session",
-    )
+    validate(receipt.is_file() and receipt.read_text() == digest, "Unverified game session")
     p = read(path / "profile.json")
     validate(
         p["freefall"] == REV
@@ -237,7 +244,7 @@ def game(root):
         == "65546f57c08500d12788b7f61b1da8cfadb4291e2abfe0169812895d80ebf08d"
         and p["adapter"]
         == file_sha256(path / "runner.py")
-        == "a9a0724fdaf52ee5c24e9f1f1d06851df22bf71ea28b44a4149abea9bdbdd02f"
+        == "11c2040e6e5a2ab6ce503b8e8c5f261b6ef49bff346533f1e9f15c7d7b590fa6"
         and p["tokens"] == 4096
         and p["language"] == "zh"
         and not p["pilot"]
@@ -269,16 +276,9 @@ def main():
     p.add_argument("--voice", type=Path)
     a = p.parse_args()
     voice = a.voice or a.root
-    result = dict(revision=REV, planner=LUNA, live=VOICE, studies={})
-    # Only previously reviewed per-task digests qualify for historical compatibility.
-    prior = a.site / "results/freefall-031.json"
-    reviewed = {}
-    if prior.exists():
-        raw = prior.read_bytes()
-        if hashlib.sha256(raw).hexdigest() == REVIEWED:
-            reviewed = json.loads(raw)["studies"]
+    result = dict(revision=REV, planner=LUNA, live=HYBRID, studies={})
     for name in FILES:
-        approved = {k: v["trace"] for k, v in reviewed.get(name, {}).get("records", {}).items()}
+        approved = {}
         study = Study((a.site / "results" / (name + ".json")).read_bytes())
         records = {
             "standalone": web(a.root, study, approved),
@@ -290,7 +290,7 @@ def main():
             "game-bench": game(a.root),
         }[name]
         section = dict(baseline=study.digest, records=dict(records))
-        compare(study, section)
+        compare(study, section, revision=REV)
         result["studies"][name] = section
     with a.output.open("x") as stream:
         json.dump(result, stream, allow_nan=False, sort_keys=True)

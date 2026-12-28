@@ -163,6 +163,7 @@ print('{"ok":true}')
         "interruptions.tsv",
         "Voice.swift",
         "Launcher.swift",
+        "skydive_review.py",
         "games.json",
         "wob.tsv",
         "miniwob.tsv",

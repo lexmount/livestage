@@ -32,7 +32,8 @@ class ReleaseTests(unittest.TestCase):
 
 class ExportTests(unittest.TestCase):
     def setUp(self):
-        import tempfile, runpy
+        import runpy
+        import tempfile
         from pathlib import Path
 
         directory = tempfile.TemporaryDirectory()
@@ -44,6 +45,7 @@ class ExportTests(unittest.TestCase):
 
     def test_intact_old_browser_cache_requires_exact_review(self):
         import json
+
         from harness.record_io import canonical_json_sha256 as sha
 
         path = self.root / "case.json"
@@ -56,7 +58,9 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(cached(path, {}, "a", "input", "new", row["digest"])[0], row["result"])
 
     def test_mac_recovery_requires_reviewed_digest_or_current_executor(self):
-        import hashlib, json, runpy
+        import hashlib
+        import json
+        import runpy
         from pathlib import Path
 
         folder = self.root / "mac/lookup/freefall"
@@ -85,6 +89,7 @@ class ExportTests(unittest.TestCase):
 
     def test_completed_levels_do_not_override_failed_input_or_missing_end(self):
         import json
+
         from livestage.game_session import check_log, session_digest
 
         folder = self.root / "game"
@@ -117,3 +122,30 @@ class ExportTests(unittest.TestCase):
         log(pages + pages + [end])
         with self.assertRaisesRegex(ValueError, "Unverified"):
             list(self.api["game"](self.root))
+
+
+class MethodIsolationTests(unittest.TestCase):
+    def test_fingerprint_depends_on_task_and_prompt_not_score(self):
+        from livestage.comparison import input_digest
+        row = dict(id="A", arm="typed", prompt="Click OK", free=False)
+        study = SimpleNamespace(kind="browser", rows=[row])
+        before = input_digest(study)
+        row["free"] = True
+        self.assertEqual(input_digest(study), before)
+        row["prompt"] = "Click Cancel"
+        self.assertNotEqual(input_digest(study), before)
+
+    def test_reject_wrong_voice_profile_even_with_valid_release(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        from livestage.comparison import HYBRID, LEGACY_REV, load
+        from livestage.freefall_profile import GEMINI_FALLBACK, LUNA, REV
+        with TemporaryDirectory() as root:
+            p = Path(root) / "cohort.json"
+            for revision, live in [(LEGACY_REV, HYBRID), (REV, GEMINI_FALLBACK),
+                                   (REV, dict(HYBRID, audio=HYBRID["actions"]))]:
+                p.write_text(json.dumps(dict(revision=revision, live=live, planner=LUNA)))
+                with self.assertRaisesRegex(ValueError, "Unknown release"):
+                    list(load([], p))

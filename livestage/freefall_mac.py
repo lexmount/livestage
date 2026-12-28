@@ -3,7 +3,7 @@
 import asyncio
 import os
 
-from .freefall_profile import LUNA, Screens, decisions, settings
+from .freefall_profile import LUNA, Screens, settings
 
 KEYS = {
     "tab": "tab",
@@ -107,6 +107,8 @@ def command(cmd, held=()):
 
 
 APPS = {
+    "console",
+    "launchpad",
     "activity monitor",
     "archive utility",
     "colorsync utility",
@@ -142,17 +144,91 @@ APPS = {
 }
 
 
+EDITORS = {
+    "com.apple.Notes",
+    "com.apple.Stickies",
+    "com.apple.TextEdit",
+    "com.apple.iWork.Keynote",
+    "com.apple.iWork.Pages",
+    "com.apple.iWork.Numbers",
+}
+TEXT_ROLES = {"AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"}
+
+
+def editor_input(text):
+    return 0 < len(text) <= 512 and all(c.isprintable() or c == "\n" for c in text)
+
+
 def consent(cmd, verdict, field, recording=False, query=None):
     """Scoped consent for navigation on one disposable, host-only guest."""
-    if verdict.force or verdict.action != "confirm":
+    if verdict.action != "confirm":
         return False
     if field and field["role"] == "AXSecureTextField":
         return False
-    if field and field["app"] == "com.apple.Spotlight" and field["role"] == "AXTextField":
+    if field and field["app"] == "com.apple.Spotlight" and field["role"] in TEXT_ROLES:
         if cmd.verb == "type":
             return cmd.args["text"].lower() in APPS
         if command(cmd) == "return":
             return query in APPS
+    app = field and field["app"]
+    role = field and field["role"]
+    if verdict.force:
+        # The guest rechecks the app and focused editor for every character.
+        if app in EDITORS and role in TEXT_ROLES and cmd.verb == "type":
+            return editor_input(cmd.args["text"])
+        return app == "com.apple.calculator" and cmd.verb == "press" and command(cmd) == "return"
+    if role == "AXDesktop":
+        return app == "com.apple.finder" and cmd.verb == "press" and command(cmd) in {
+            "space", "info", "spotlight", "apps", "utilities", "esc",
+            "arrowup", "arrowdown", "arrowleft", "arrowright",
+        }
+    if app in EDITORS:
+        if cmd.verb == "type":
+            return role in TEXT_ROLES and editor_input(cmd.args["text"])
+        if cmd.verb in {"click", "double", "move", "drag", "scroll"}:
+            return True
+        if command(cmd) in {
+            "copy",
+            "paste",
+            "cut",
+            "save",
+            "undo",
+            "find",
+            "new",
+            "numberlist",
+            "tab",
+            "backtab",
+            "select",
+            "esc",
+            "arrowup",
+            "arrowdown",
+            "arrowleft",
+            "arrowright",
+        }:
+            return True
+        if command(cmd) in {"return", "space", "delete"}:
+            return role in TEXT_ROLES
+    if app == "com.apple.finder":
+        if cmd.verb == "type":
+            text = cmd.args["text"]
+            return (
+                role in TEXT_ROLES
+                and 0 < len(text) <= 48
+                and all(c.isalnum() or c in " .:-" for c in text)
+                and text.isascii()
+            )
+        if cmd.verb in {"click", "double", "move", "drag", "scroll"}:
+            return True
+        if command(cmd) == "return" and role in {
+            "AXRow",
+            "AXCell",
+            "AXIcon",
+            "AXImage",
+            "AXStaticText",
+            "AXList",
+            "AXOutline",
+        }:
+            return True
     local = field and field["app"] in {
         "com.apple.AddressBook",
         "com.apple.reminders",
@@ -221,9 +297,21 @@ async def drive(task, grab, send, focus, stats, *, recording=False):
     from freefall.safety.gate import SafetyGate
     from freefall.safety.killswitch import KillSwitch
 
-    cfg = settings()
+    cfg = settings(desktop=True)
     clock, ring, stop = SessionClock(), FrameRing(), KillSwitch()
-    d = decisions()
+    from freefall.decide.openai_decisions import OpenAIDecisions
+
+    from .osworld_live import osworld_decider, osworld_planner
+
+    class Diagnostics:
+        def event(self, kind, **fields):
+            if kind == "blank_turn":
+                stats.setdefault("blank_turns", []).append(fields)
+            elif kind == "decision_failure":
+                stats.setdefault("decision_failures", []).append(fields)
+
+    diagnostics = Diagnostics()
+    d = osworld_decider(OpenAIDecisions, diagnostics)()
     screens = Screens(grab, ring, clock, cfg)
     stats.update(capture=screens.stats, confirmations=[], unsupported=[])
 
@@ -246,6 +334,7 @@ async def drive(task, grab, send, focus, stats, *, recording=False):
                 "operation": command(cmd) if cmd.verb == "press" else cmd.verb,
                 "app": field["app"] if field else None,
                 "forced": bool(v.force),
+                "role": field["role"] if field else None,
             }
         )
         return ok
@@ -269,6 +358,14 @@ async def drive(task, grab, send, focus, stats, *, recording=False):
                 wire = command(res.command, self.held.keys)
             query = None
             target = await focus() if res.command.verb == "type" else None
+            if wire and target and target["app"] in EDITORS and res.command.verb == "type":
+                import base64
+
+                text = res.command.args["text"]
+                if target["role"] not in TEXT_ROLES or not editor_input(text):
+                    wire = None
+                else:
+                    wire = "editor-text " + base64.b64encode(text.encode()).decode()
             if not wire or stop.stopped or not await send(wire):
                 stats["unsupported"].append(res.command.verb)
                 if res.command.verb == "press":
@@ -280,11 +377,13 @@ async def drive(task, grab, send, focus, stats, *, recording=False):
             await screens.sample()
 
     brain = Brain(
-        provider=OpenAIResponses(LUNA, api_key=os.environ["OPENAI_API_KEY"]),
+        provider=osworld_planner(OpenAIResponses, diagnostics)(
+            LUNA, api_key=os.environ["OPENAI_API_KEY"]
+        ),
         decider=d,
         ring=ring,
         executor=GuestExecutor(DryRunBackend(), clock, stop, live=True),
-        gate=GuestGate(d, live=True, confirm=confirm),
+        gate=GuestGate(d, live=True, confirmations=False, confirm=confirm),
         clock=clock,
         killswitch=stop,
         config=BrainConfig(max_turns=25, max_seconds=100, max_tokens=4096, dry_run=False),

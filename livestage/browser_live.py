@@ -57,12 +57,16 @@ async def sky_trial(page, path, reference, launcher, arm, wav, *, capture=None):
     if not same_page(path.as_uri(), page.url) or not await page.evaluate("document.hasFocus()"):
         raise RuntimeError("Test page not focused")
     start = time.monotonic()
+    from livestage.skydive_review import Review
+
+    review = Review()
     marker = Path.cwd() / "skydive.active"
     try:
         if command("listen" if arm == "audio" else "start") != (
             "listening" if arm == "audio" else "submitted"
         ):
             raise RuntimeError("No acknowledgement")
+        await review.start(page, command)
         if arm == "audio":
             await asyncio.sleep(0.65)
             if capture:
@@ -84,9 +88,12 @@ async def sky_trial(page, path, reference, launcher, arm, wav, *, capture=None):
                     )
                 await asyncio.sleep(0.15)
     finally:
-        if marker.exists():
-            command("stop")
-            marker.unlink()
+        try:
+            await review.finish()
+        finally:
+            if marker.exists():
+                command("stop")
+                marker.unlink()
 
 
 # The same fixed instruction Skydive receives: the task itself is read from the screen.
@@ -366,6 +373,7 @@ def main():
             file_sha256(Path(__file__).with_name(name))
             for name in [
                 "Launcher.swift",
+                "skydive_review.py",
                 "browser_trial.py",
                 "freefall_profile.py",
                 "browser_live.py",

@@ -5,7 +5,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from livestage.worker import code_id
 
 ROOT = Path(__file__).resolve().parents[1]
 runner = runpy.run_path(str(ROOT / "scripts/freefall-round.py"))
@@ -13,7 +15,11 @@ runner = runpy.run_path(str(ROOT / "scripts/freefall-round.py"))
 
 class CohortTests(unittest.TestCase):
     def test_transient_quota_recovery_and_permanent_failure(self):
-        with tempfile.TemporaryDirectory() as folder, patch("time.sleep") as wait:
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict(runner["run"].__globals__, backoff=Mock()) as scope,
+        ):
+            wait = scope["backoff"]
             out = Path(folder)
             # A provider interruption before the second result. The first stays intact.
             marker = out / "attempt"
@@ -56,7 +62,7 @@ if not marker.exists():
         with (
             tempfile.TemporaryDirectory() as folder,
             patch.object(subprocess, "run"),
-            patch.object(subprocess, "call", return_value=0) as call,
+            patch.dict(runner["ubuntu"].__globals__, run=Mock(return_value=True)) as scope,
         ):
             args = SimpleNamespace(
                 out=Path(folder),
@@ -68,7 +74,7 @@ if not marker.exists():
                 ffmpeg="ffmpeg",
             )
             self.assertTrue(runner["ubuntu"](args))
-            jobs = [c.args[0] for c in call.call_args_list]
+            jobs = [c.args[2] for c in scope["run"].call_args_list]
             self.assertEqual(len(jobs), 108)
             self.assertEqual(
                 [j[j.index("freefall") - 1] for j in jobs if "--live" not in j], ["050"]
@@ -155,7 +161,10 @@ if not marker.exists():
                 )
 
     def test_broken_audio_capture_only_retries_missing_input(self):
-        with tempfile.TemporaryDirectory() as folder, patch("time.sleep"):
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.dict(runner["run"].__globals__, backoff=Mock()),
+        ):
             root = Path(folder)
             cached = root / "audio/user_interruption/cache/1.json"
             cached.parent.mkdir(parents=True)
@@ -185,10 +194,145 @@ class ActionResumeTests(unittest.TestCase):
 
         with (
             tempfile.TemporaryDirectory() as tmp,
+            patch("subprocess.check_output", return_value=code_id()),
             patch.object(sys, "argv", ["round", "actions", tmp, tmp, "--worker", sys.executable]),
+            patch("pathlib.Path.home", return_value=Path(tmp)),
             patch("livestage.interruption.inventory", return_value=["a", "b"]),
             patch("livestage.interruption.events", return_value=["c"]),
             patch.dict(runner["main"].__globals__, run=run),
         ):
             self.assertTrue(runner["main"]())
         self.assertEqual(calls, ["a", "b", "c", "a"])
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_lost_connection_then_success_preserves_other_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            saved = root / "ubuntu/freefall/001/result.json"
+            saved.parent.mkdir(parents=True)
+            saved.write_text('{"score":0}')
+            calls = []
+
+            def attempt(cmd, **kwargs):
+                key = cmd[cmd.index("freefall") - 1]
+                calls.append(key)
+                if key == "002" and calls.count(key) == 1:
+                    kwargs["stdout"].write(b"TimeoutError\n")
+                    return 1
+                result = root / "ubuntu/freefall" / key / "result.json"
+                result.parent.mkdir(parents=True, exist_ok=True)
+                if key != "001":
+                    result.write_text('{"score":0.5}')
+                return 0
+
+            with (
+                patch.object(subprocess, "run"),
+                patch.dict(runner["run"].__globals__, child=attempt, backoff=Mock()),
+            ):
+                args = SimpleNamespace(
+                    out=root,
+                    worker="worker",
+                    host="host",
+                    plan="plan",
+                    judge="judge",
+                    checkout="source",
+                    ffmpeg="ffmpeg",
+                    case=["001", "002", "050"],
+                )
+                self.assertTrue(runner["ubuntu"](args))
+            self.assertEqual(calls, ["001", "002", "002", "050"])
+            self.assertEqual(saved.read_text(), '{"score":0}')
+
+    def test_clean_exit_without_trial_is_not_success(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(subprocess, "run"),
+            patch.dict(runner["run"].__globals__, child=Mock(return_value=0)),
+        ):
+            args = SimpleNamespace(
+                out=Path(tmp),
+                worker="worker",
+                host="host",
+                plan="plan",
+                judge="judge",
+                checkout="source",
+                ffmpeg="ffmpeg",
+                case=["021"],
+            )
+            self.assertFalse(runner["ubuntu"](args))
+
+    def test_hung_child_releases_the_lock_and_reports_failure(self):
+        import fcntl
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            lock = out / "task.lock"
+            command = [
+                sys.executable,
+                "-c",
+                "import fcntl,time,sys; f=open(sys.argv[1],'w'); fcntl.flock(f,fcntl.LOCK_EX); time.sleep(60)",
+                str(lock),
+            ]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                with runner["progress"](out, "ubuntu", interval=0.05) as publish:
+                    publish(task="ubuntu-017", phase="running")
+                    runner["child"](command, timeout=0.5, stderr=subprocess.DEVNULL)
+            with lock.open() as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            status = json.loads(next(out.glob("ubuntu-*.json")).read_text())
+            self.assertEqual(status["phase"], "interrupted")
+            self.assertNotEqual(status["exit_code"], 0)
+
+    def test_progress_ignores_previous_attempt_and_does_not_disclose_actions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            (out / "logs").mkdir()
+            path = out / "logs/ubuntu-001.log"
+            path.write_text("001 grading\n")
+            state = dict(
+                lane="ubuntu", task="ubuntu-001", phase="running", start_byte=path.stat().st_size
+            )
+            self.assertEqual(runner["activity"](out, state)["stage"], "guest setup")
+            for line, stage in [
+                ("001 ready", "acting"),
+                ("001 3 private", "acting"),
+                ("001 grading", "grading"),
+            ]:
+                with path.open("a") as stream:
+                    stream.write(line + "\n")
+                result = runner["activity"](out, state)
+                self.assertEqual(result["stage"], stage)
+                self.assertNotIn("private", str(result))
+
+    def test_dead_guest_does_not_queue_an_entire_cohort(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(subprocess, "run"),
+            patch.dict(runner["run"].__globals__, child=Mock(return_value=1)) as scope,
+        ):
+            args = SimpleNamespace(
+                out=Path(tmp),
+                worker="worker",
+                host="host",
+                plan="plan",
+                judge="judge",
+                checkout="source",
+                ffmpeg="ffmpeg",
+                case=None,
+            )
+            self.assertFalse(runner["ubuntu"](args))
+            self.assertLessEqual(scope["child"].call_count, 3)
+
+    def test_heartbeat_cannot_keep_an_idle_job_alive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runner["child"](
+                    [sys.executable, "-c", "import time; time.sleep(10)"],
+                    timeout=5,
+                    idle_timeout=0.25,
+                    activity_path=out / "silent",
+                    stderr=subprocess.DEVNULL,
+                )

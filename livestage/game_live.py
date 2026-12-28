@@ -80,14 +80,20 @@ async def run(output, mode, launcher=None, build=None):
             service_workers="block",
             record_video_dir=output,
         )
+        from livestage.skydive_review import Review
+
+        review = Review()
         page = await context.new_page()
         try:
             await page.goto(games.SOURCE, wait_until="domcontentloaded")
             iframe = page.locator("iframe.fs-frame")
             src = urlsplit(await iframe.get_attribute("src") or "")
-            if src.netloc or src.scheme or src.path != "/artifact-site/api/preview/ALJn_HAWlm4P" or parse_qs(src.query).get(
-                "v"
-            ) != [games.REVISION]:
+            if (
+                src.netloc
+                or src.scheme
+                or src.path != "/artifact-site/api/preview/ALJn_HAWlm4P"
+                or parse_qs(src.query).get("v") != [games.REVISION]
+            ):
                 raise ValueError("Unexpected Game Bench revision")
             frame = iframe.content_frame
             start = frame.get_by_text("Start test", exact=True)
@@ -115,11 +121,16 @@ async def run(output, mode, launcher=None, build=None):
                 raise RuntimeError("Game Bench lost focus")
             elif command("games") != "submitted":
                 raise RuntimeError("Skydive did not acknowledge the task")
+            if not check:
+                await review.start(page, command)
             rows = await observe(page, frame, output, mode)
         finally:
-            if not check and Path("skydive.active").exists():
-                command("stop")
-                Path("skydive.active").unlink()
+            try:
+                await review.finish()
+            finally:
+                if not check and Path("skydive.active").exists():
+                    command("stop")
+                    Path("skydive.active").unlink()
             await context.close()
             await browser.close()
         video = await page.video.path()
@@ -188,7 +199,11 @@ def check_system():
     app = plistlib.loads(info.read_bytes())
     required = app.get("LSMinimumSystemVersion")
     current = platform.mac_ver()[0]
-    if current and required and tuple(map(int, current.split("."))) < tuple(map(int, required.split("."))):
+    if (
+        current
+        and required
+        and tuple(map(int, current.split("."))) < tuple(map(int, required.split(".")))
+    ):
         raise RuntimeError(
             f"Skydive {app['CFBundleVersion']} requires macOS {required} or newer, "
             f"found {current}. Use a compatible Mac or --check for the browser alone."
@@ -213,7 +228,7 @@ def main():
     mode = "check" if args.check else "practice" if args.practice else "test"
     output = args.output.resolve()
     target = output / ("games.json" if mode == "test" else "practice.json")
-    receipt = output/"session.sha256"
+    receipt = output / "session.sha256"
     if target.exists():
         if not receipt.is_file() or digest(target) != receipt.read_text().strip():
             parser.error("Changed or unfinished Game Bench evidence")
@@ -264,7 +279,7 @@ def main():
         result = verify(output, mode, record)
         partial = target.with_suffix(".tmp")
         partial.write_text(json.dumps(record, indent=2) + "\n")
-        receipt.write_text(digest(partial)+"\n")
+        receipt.write_text(digest(partial) + "\n")
         partial.rename(target)
     print(json.dumps(result))
 

@@ -16,10 +16,16 @@ mkdir -p "$out"
 full=0
 ffmpeg=
 runs=runs
+mode=
+if [[ ${OSWORLD_LEGACY_PANEL:-0} != 1 ]]; then
+  runs=skydive-live
+  mode=--skydive-only
+  echo "Skydive only. For Freefall use scripts/osworld-local.sh on Ubuntu."
+fi
 if [[ ${OSWORLD_LIVE:-0} == 1 ]]; then
   [[ $# -gt 0 ]] || { echo "Specify task IDs for a live capture" >&2; exit 2; }
   [[ " $* " != *" 050 "* ]] || { echo "Task 050 disables recording" >&2; exit 2; }
-  runs=live-runs
+  if [[ "$runs" == runs ]]; then runs=live-runs; fi
 fi
 if [[ $# == 0 ]]; then
   full=1
@@ -34,6 +40,10 @@ fi
 }
 mv "$out/plan.tmp" "$out/plan.json"
 finish() {
+  if [[ "$runs" == skydive-live ]]; then
+    "$worker" -I "$base/scripts/osworld-progress.py" "$out" --skydive-only --review
+    return
+  fi
   if [[ "$runs" == live-runs ]]; then
     "$worker" -I -m livestage.osworld_compare "$out" "$@"
     return
@@ -52,7 +62,7 @@ from pathlib import Path
 from livestage.osworld import pending
 root=Path(sys.argv[1])
 plan=json.loads((root/"plan.json").read_bytes())
-remaining=[pending(plan,root/sys.argv[2],p,sys.argv[3:],confirm_guest=os.getenv("OSWORLD_CONFIRM_GUEST")=="1") for p in ("skydive","freefall")]
+remaining=[pending(plan,root/sys.argv[2],p,sys.argv[3:],confirm_guest=os.getenv("OSWORLD_CONFIRM_GUEST")=="1") for p in (("skydive",) if sys.argv[2]=="skydive-live" else ("skydive","freefall"))]
 print("Remaining trials",sum(map(len,remaining)))
 sys.exit(3 if any(remaining) else 0)
 PY
@@ -62,7 +72,7 @@ then
 else
   [[ $? == 3 ]] || exit 1
 fi
-if [[ "$runs" == live-runs ]]; then
+if [[ "$runs" != runs && "$*" != "050" ]]; then
   ffmpeg=$(command -v "${OSWORLD_FFMPEG:-ffmpeg}") || { echo "Install FFmpeg" >&2; exit 2; }
   "$ffmpeg" -hide_banner -encoders 2>/dev/null | grep ' libx264 ' >/dev/null
 fi
@@ -74,21 +84,6 @@ uv pip install --python "$out/judge/bin/python" openai==1.102.0 pillow==13.0.0
 bash "$base/scripts/osworld-build.sh" "$out/build"
 remote=acttempo/osworld-v21
 ssh -T -o BatchMode=yes "$host" "cd $remote && test -x v21/.venv/bin/python && test -f osworld-v2-ubuntu-x86.qcow2 && umask 077 && mkdir -p assets"
-if [[ " $* " == *" 064 "* || " $* " == *" 033 "* ]]; then
-  bash "$base/scripts/osworld-libero.sh" "$out/git-cache" "$host"
-fi
-if [[ " $* " == *" 105 "* || " $* " == *" 106 "* ]]; then
-  slicer="$out/Slicer-5.6.2.tar.gz"
-  if [[ ! -f "$slicer" ]]; then
-    curl --fail --location --retry 3 --output "$slicer.part" 'https://download.slicer.org/download?version=5.6.2&os=linux&stability=release'
-    echo "4898c99915f132b8ca202a04eb49d9b60890b8535d6c772333a76531707fb491  $slicer.part" | shasum -a 256 -c -
-    mv "$slicer.part" "$slicer"
-  fi
-  echo "4898c99915f132b8ca202a04eb49d9b60890b8535d6c772333a76531707fb491  $slicer" | shasum -a 256 -c -
-  rsync -rt --checksum "$slicer" "$host:$remote/"
-fi
-rsync -rt --checksum --exclude='*.part' "$out/assets/" "$host:$remote/assets/"
-rsync -rt --checksum "$out"/tasks/task_*.py "$host:$remote/v21/evaluation_examples/task_class/"
-rsync -rt --checksum "$base/scripts/osworld-guest.py" "$base/scripts/osworld-host.sh" "$host:$remote/"
-"$worker" -I "$base/scripts/osworld-batch.py" ${ffmpeg:+--live "$ffmpeg"} "$checkout" "$out" "$host" "$@"
+bash "$base/scripts/osworld-inputs.sh" "$out" "$host" "$@"
+"$worker" -I "$base/scripts/osworld-batch.py" $mode ${ffmpeg:+--live "$ffmpeg"} "$checkout" "$out" "$host" "$@"
 finish "$@"

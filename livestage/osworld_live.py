@@ -4,8 +4,21 @@ import asyncio
 import base64
 import hashlib
 import json
+import subprocess
 import time
 from contextlib import asynccontextmanager
+from functools import lru_cache
+
+
+@lru_cache
+def video_sync(ffmpeg):
+    """Ubuntu 22.04 ships FFmpeg 4.4, before the per-stream fps_mode option."""
+    help_text=subprocess.check_output([ffmpeg,"-hide_banner","-h","full"],timeout=10,env={},stderr=subprocess.STDOUT)
+    if b"-fps_mode" in help_text:
+        return "-fps_mode","vfr"
+    if b"-vsync" in help_text:
+        return "-vsync","vfr"
+    raise RuntimeError("FFmpeg must support variable frame rate")
 
 
 class DesktopFeed:
@@ -50,17 +63,18 @@ class DesktopFeed:
             self.updated.clear()
             frame = self.latest
             async with asyncio.timeout(5):
-                await page.evaluate(
-                    """async jpeg=>{
-                const next=new Image();
-                next.src="data:image/jpeg;base64,"+jpeg;
-                await next.decode();
-                if(next.naturalWidth!==1920 || next.naturalHeight!==1080)
-                    throw Error("Unexpected desktop size");
-                img.src=next.src
-            }""",
-                    frame,
-                )
+                if page is not None:
+                    await page.evaluate(
+                        """async jpeg=>{
+                    const next=new Image();
+                    next.src="data:image/jpeg;base64,"+jpeg;
+                    await next.decode();
+                    if(next.naturalWidth!==1920 || next.naturalHeight!==1080)
+                        throw Error("Unexpected desktop size");
+                    img.src=next.src
+                }""",
+                        frame,
+                    )
                 encoder.write(base64.b64decode(frame, validate=True))
                 await encoder.drain()
             times.append(time.monotonic())
@@ -80,8 +94,7 @@ class DesktopFeed:
             "30",
             "-i",
             "pipe:0",
-            "-fps_mode",
-            "vfr",
+            *video_sync(ffmpeg),
             "-c:v",
             "libx264",
             "-preset",
@@ -374,7 +387,7 @@ def osworld_planner(provider, telemetry=None, *, recover_empty=True):
     return Planner
 
 
-def osworld_decider(provider, telemetry, *, first_timeout=4.5):
+def osworld_decider(provider, telemetry):
     """Retry transient read-only checks within Freefall's own decision deadline."""
     class Decisions(provider):
         async def decide(self, *args, **kwargs):
@@ -383,10 +396,8 @@ def osworld_decider(provider, telemetry, *, first_timeout=4.5):
             for attempt in range(2):
                 start = time.monotonic()
                 try:
-                    # Brain owns the 8 s deadline. Reserve time for a new
-                    # connection if a read stalls, without extending that budget.
-                    async with asyncio.timeout(first_timeout if not attempt else None):
-                        return await super().decide(*args, **kwargs)
+                    # Freefall owns the deadline. A pending read is not a network failure.
+                    return await super().decide(*args, **kwargs)
                 except (Exception, asyncio.CancelledError) as exc:
                     status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
                     retry = not attempt and (

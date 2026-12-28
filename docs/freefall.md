@@ -1,4 +1,4 @@
-# Freefall 0.3.1 evaluation profiles
+# Freefall and lex-freefall
 
 ## Full suite
 
@@ -13,13 +13,22 @@ output limit stays in the results.
 | macOSWorld | 217 | One clean clone per task, 4,096 tokens, 25 turns, 100 seconds |
 | OSWorld v2.1 | 108 | Linux target, 16,384 tokens, 200 turns, 600 seconds per phase |
 | Game Bench | 50 | Chinese page, seed 1, upstream 4,096-token budget and game clock |
-| Cekura | 84 | Gemini 4 Live, 39 interruptions and 45 acknowledgements |
-| Full-Duplex-Bench actions | 498 | Gemini 4 Live, 400 interruptions and 98 acknowledgements |
+| Cekura | 84 | GPT-Realtime 2.1, 39 interruptions and 45 acknowledgements |
+| Full-Duplex-Bench actions | 498 | GPT-Realtime 2.1, 400 interruptions and 98 acknowledgements |
 | Full-Duplex-Bench audio | 400 | Gemini 4 Live, recorded loopback and provider events |
 
-All 982 live trials use one explicit [Freefall fallback](https://github.com/walidboulanouar/freefall/blob/v0.3.1/src/freefall/live/__init__.py).
-Gemini Live 1 reached its project quota. The 45 clips from that attempt
-are excluded. Keep separate output directories for different models.
+The table describes **lex-freefall** on [Freefall 0.3.2](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.2).
+Both desktop models use GPT-6 Luna. The two click tests use GPT-Realtime 2.1
+to keep acting during speech. The speech stop test retains Gemini 4 Live,
+which stopped on 291 of 400 clips in the previous round. The click tests
+also honor requested waits and run with exclusive desktop access.
+These changes affect the whole configuration. They do not isolate a model effect.
+
+**Freefall** in the comparison is the [0.3.1 profile](https://github.com/lexmount/livestage/blob/v0.6.1/docs/freefall.md)
+with Gemini 4 Live across all three voice tests. To repeat it, check out
+LiveStage v0.6.1 in a separate directory. LiveStage measured both releases.
+The initial Lexmount settings appear in the report as the first lex-freefall
+configuration. The historical Game Bench result came from the benchmark publisher.
 
 The desktop budgets allow longer action sequences. Earlier runs hit the
 600-token ceiling on both operating systems. In the timed game, animations
@@ -34,14 +43,15 @@ the whole cohort. Run the desktop commands in sequence. Use BlackHole 2ch for th
 lane. The foreground flag opts into device access on a physical Mac. Run
 audio alongside a desktop lane only if they have independent audio devices. Use the same API project on resume.
 
-```sh
+```bash
+set -e
 round() {
   "$C" -I scripts/freefall-round.py "$1" "$INPUTS" "$OUT" --worker "$W" "${@:2}"
 }
 round web
 round mac --tart "$TART" --machines "$MACHINES" --base "$BASE" --office "$OFFICE" --ssh "$SSH_HELPER"
-round ubuntu --host "$HOST" --plan "$PLAN" --checkout "$OSWORLD" --judge "$JUDGE" --ffmpeg "$FFMPEG"
-round actions --route gemini-live:gemini-4-live
+# Copy the local Ubuntu run directory into "$OUT/ubuntu" before export.
+round actions --route openai-realtime:gpt-realtime-2.1
 LIVESTAGE_FOREGROUND=1 round audio --route gemini-live:gemini-4-live
 round game
 ```
@@ -53,8 +63,17 @@ Ubuntu tasks use live video. Inspect the display_mode field when comparing
 latencies. The game is one timed session. Its output directory blocks a
 second launch, including after an interruption. Other suites verify saved
 results and run missing trials. The logs directory records provider errors.
-For a Mac recovery, append one or more `--case UUID` arguments to the
-`round mac` command. Keep the original files and use a separate OUT when the
+The latest `$OUT/<lane>-<pid>.json` shows whether the process is waiting
+for the desktop, running a trial or backing off. It refreshes every 30 seconds.
+Check the update time as well as the phase. A stale file can survive a reboot.
+A live heartbeat alone does not establish trial progress. Check the game
+clock, frame count, guest stage or number of saved trials. Desktop jobs
+share a lock across output directories. Waits expire after 24 hours.
+Three consecutive missing Mac or Ubuntu results stop the batch. A completed
+trial with zero credit counts as a result. A failed batch exits nonzero.
+
+To resume selected cases, append one or more `--case UUID` arguments to
+`round mac` or `--case 038` style IDs to `round ubuntu`. Keep the original files and use a separate OUT when the
 adapter changes. A saved score never triggers a retry.
 
 ## Publication
@@ -70,7 +89,7 @@ scores. The export omits private recordings, prompts and provider messages.
 
 For a separate voice directory add `--voice DIR` to export. For a guest
 adapter repair, add `--mac-recovery DIR` in chronological order. The latest
-capture replaces the earlier one regardless of outcome. Reproduction uses
+capture replaces the earlier one regardless of outcome. Ubuntu trials must all use the same local guest interface and budget. Reproduction uses
 the evidence and checksum in the published site checkout.
 
 ## Pilot and component tests
@@ -83,10 +102,16 @@ A pilot checks the product path and scoring on a few cases. It does not replace 
 does not identify a winning configuration for these seven tests. We use the
 OpenAI onboarding option for both planning and decisions, with GPT-6 Luna
 through Responses and Decisions. We leave reasoning and temperature to the
-provider. [The release defaults](https://github.com/walidboulanouar/freefall/blob/v0.3.1/src/freefall/config.py)
-supply the 600-token limit, fast risk checks, confirmation, risk threshold
+provider. [The release defaults](https://github.com/walidboulanouar/freefall/blob/v0.3.2/src/freefall/config.py)
+supply the 600-token limit, fast risk checks, risk threshold
 of 0.6, GPT-4o mini Transcribe and Gemini Live 1. Duplex is a separate
 experiment. A failed provider call must never silently switch models.
+
+The unattended profile sets Freefall’s `confirmations=False` in each test
+worker, including delegated voice sessions. It leaves the installed app
+unchanged. The product can still refuse an action. For a mandatory prompt
+the adapter checks the target and answers within the trial. No operator or
+chat session participates. Use a fresh output directory for this profile.
 
 ## Setup
 
@@ -100,7 +125,7 @@ uv sync --locked
 uv venv --python 3.13 .venv/official
 W="$PWD/.venv/official/bin/python"
 C="$PWD/.venv/bin/python"
-uv pip install --python "$W" -r freefall-031.txt
+uv pip install --python "$W" -r freefall-032.txt
 uv pip install --python "$W" --no-deps .
 "$W" -m playwright install ffmpeg
 ```
@@ -132,7 +157,7 @@ Use a [disposable 1024 × 768 macOSWorld guest](../scripts/desktop/README.md).
 The Calculator pilot covers logged-in guest input. Run one case per clone. The guest
 accepts a limited set of keys and text. The adapter can confirm a short list of
 navigation shortcuts, launches of known apps and edits in local text fields.
-It declines forced confirmations and requests on secure fields. A declined
+It can confirm forced text entry in a local document, but never in a secure field. A declined
 request ends the trial. Review the recorded app, operation and decision
 alongside the score. An unsupported key indicates a guest adapter limitation.
 
@@ -146,22 +171,35 @@ macOSWorld allows 25 turns and 100 seconds. The pilot used 600 output tokens per
 screen frames while keys are being sent. The guest supplies the focused app and
 role when available. This is not a full accessibility tree.
 
-Prepare the [OSWorld host, checkout, judge and verified plan](osworld.md).
-The Linux host runs the Ubuntu guest and its fixtures. The Mac runs Freefall
-with the target OS set to Linux for planning and safety decisions. The agent
-sees the 1100 × 800 control panel. The recording shows the 1920 × 1080 guest.
+Run Freefall on the [Ubuntu KVM host](osworld.md). Set HF_TOKEN for the two
+gated repositories and OPENAI_API_KEY for the agent and judge. Use Python 3.13
+through uv and install FFmpeg with libx264. Keep the output directory private.
 
-```sh
-bash scripts/osworld-build.sh "$OUT/build"
-"$W" -I scripts/osworld-client.py "$HOST" "$PLAN" "$OUT/ubuntu" 001 freefall \
-  --launcher "$OUT/build/launcher" --checkout "$OSWORLD" --judge-python "$JUDGE" \
-  --live "$FFMPEG" --official --confirm-guest
+```bash
+bash scripts/setup-osworld.sh ubuntu
+bash scripts/osworld-local.sh 031 "$PRIVATE" 006 017 038
+bash scripts/osworld-local.sh 032 "$PRIVATE" 006 017 038
 ```
 
-OSWorld allows 200 turns and 600 seconds per phase. Use a separate directory
-for the controlled budget variant with `--tokens 16384`. Task 050 is excluded
-from the recording pilot. Keep the individual scores for both budgets.
-Only the isolated panel can receive confirmation. Forced confirmations stay blocked.
+Omit the task IDs to run the full inventory. Each version has its own output
+under `$PRIVATE`. For the tuned release copy `$PRIVATE/032/ubuntu` to
+`$OUT/ubuntu`. Keep the original 0.3.1 panel results separate from this pilot.
+
+The worker samples the 1920 × 1080 guest at 4 Hz and scales it to 1280 × 720.
+It sends inputs directly to the disposable guest. The safety gate can confirm
+ordinary guest interactions. If Freefall cannot tell whether a click would
+submit a form, the guest checks its accessibility tree twice. Only a visible
+browser tab, navigation or search control, or plain content on a static page served by the fixture can pass this check.
+Named payment, credential and system prompts remain blocked. Task 050
+permits action snapshots only. The controlled budget is 600 seconds per phase,
+200 actions and up to 16,384 output tokens per turn. These are study settings.
+A timeout includes unfinished work and does not imply completion.
+
+Review a partial run without replaying tasks with
+`python scripts/osworld-progress.py "$PRIVATE" --local 032 --review`
+from the installed environment. The review flags missing input receipts,
+declined confirmations, empty replies, decision errors and long pauses.
+It leaves the official scores unchanged.
 
 ## Voice
 
@@ -255,8 +293,8 @@ Two changes affect this comparison.
   substituted 250 ms for every wait. With the requested waits and local
   decisions the gap was 2.27 seconds. With the configured cloud decider
   it was 3.90 seconds. Each click triggered a risk check. Local decisions
-  were used only on this isolated test page. The official profile keeps
-  confirmations and risk checks enabled.
+  were used only on this isolated test page. The earlier reference run used
+  confirmations and risk checks.
 
 The full runs changed both the Live model and the executor. The earlier
 score includes the shorter waits. These controls cannot assign a percentage

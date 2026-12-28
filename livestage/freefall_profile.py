@@ -8,7 +8,7 @@ import time
 from contextlib import asynccontextmanager
 from importlib.metadata import distribution
 
-REV = "88520b21c6afdb85ad616d3486ca6cf988a40eeb"
+REV = "23c2f77a6c980ef8a0a006e224c8325723bce5bb"
 LUNA = "gpt-6-luna"
 DUPLEX = "gemini-duplex:gemini-live-duplex-1"
 LIVE = "gemini-live:gemini-live-1"
@@ -18,14 +18,23 @@ LIVE_ROUTES = (LIVE, DUPLEX, GEMINI_FALLBACK, REALTIME)
 STT = "openai:gpt-4o-mini-transcribe"
 
 
-def settings():
+LEGACY_REV = "88520b21c6afdb85ad616d3486ca6cf988a40eeb"
+
+
+def desktop_revision():
+    version = distribution("freefall").version
+    return {"0.3.1": LEGACY_REV, "0.3.2": REV}[version]
+
+
+def settings(*, desktop=False):
     from freefall.config import Config
 
     dist = distribution("freefall")
     src = json.loads(dist.read_text("direct_url.json") or "{}")
-    url = f"https://github.com/walidboulanouar/freefall/archive/{REV}.zip"
-    if dist.version != "0.3.1" or src.get("url") != url:
-        raise ValueError("Install the pinned freefall-031.txt worker")
+    revision = desktop_revision() if desktop else REV
+    url = f"https://github.com/walidboulanouar/freefall/archive/{revision}.zip"
+    if (not desktop and dist.version != "0.3.2") or src.get("url") != url:
+        raise ValueError("Install the pinned Freefall worker")
     cfg = Config(provider=f"openai:{LUNA}")
     if cfg.decider != cfg.provider or cfg.stt != STT or cfg.live_provider != LIVE:
         raise ValueError("Freefall defaults changed")
@@ -41,6 +50,8 @@ def settings():
         cfg.risk_threshold,
     ) != (4, 1280, 70, 2, 1, 600, True, True, 0.6):
         raise ValueError("Freefall capture, budget or safety defaults changed")
+    # Applies to delegated sessions as well as the direct fixture adapters.
+    cfg.confirmations = False
     return cfg
 
 

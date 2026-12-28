@@ -30,6 +30,10 @@ def prepare(checkout, out, *, animated=False):
             "from freefall.decide.local import LocalDecider",
             "from livestage.freefall_profile import decisions",
         ),
+        (
+            "SafetyGate(d, live=True, confirm=confirm)",
+            "SafetyGate(d, live=True, confirmations=False, confirm=confirm)",
+        ),
         ("KillSwitch(), LocalDecider()", "KillSwitch(), decisions()"),
         (
             "await page.add_init_script(STORE)",
@@ -37,7 +41,7 @@ def prepare(checkout, out, *, animated=False):
         ),
         (
             "return True  # the page is the agent's own test",
-            """return not verdict.force and page.url=="http://game-bench.test/" and ctx.pages==[page]""",
+            """return verdict.action=="confirm" and page.url=="http://game-bench.test/" and ctx.pages==[page]""",
         ),
         (
             'b = await pw.chromium.launch(channel="chrome")',

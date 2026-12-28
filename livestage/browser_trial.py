@@ -144,16 +144,12 @@ async def run(browser, r, record, allow, *, live=None, page=None, official=False
     approvals = []
 
     async def confirm(cmd, verdict):
-        ok = (
-            allow
-            and not getattr(verdict, "force", False)
-            and simulation_confirm(
-                verdict.action,
-                r.as_uri(),
-                page.url,
-                len(page.context.pages),
-                await page.evaluate("WOB_DONE_GLOBAL"),
-            )
+        ok = (allow or official) and simulation_confirm(
+            verdict.action,
+            r.as_uri(),
+            page.url,
+            len(page.context.pages),
+            await page.evaluate("WOB_DONE_GLOBAL"),
         )
         approvals.append(dict(verb=cmd.verb, reason=verdict.reason, accepted=ok))
         return ok
@@ -165,7 +161,7 @@ async def run(browser, r, record, allow, *, live=None, page=None, official=False
         decider=d,
         ring=ring,
         executor=Sink(DryRunBackend(), clock, ks, live=True),
-        gate=SafetyGate(d, live=True, confirm=confirm),
+        gate=SafetyGate(d, live=True, confirmations=False, confirm=confirm),
         clock=clock,
         killswitch=ks,
         config=BrainConfig(

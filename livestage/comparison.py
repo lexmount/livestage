@@ -7,9 +7,12 @@ import re
 from pathlib import Path
 
 from . import games, interruption, osworld_results, performance
-from .freefall_profile import LUNA, REV
+from .freefall_profile import GEMINI_FALLBACK, LUNA, REALTIME, REV
 from .studies import Study
 
+LEGACY_REV = "88520b21c6afdb85ad616d3486ca6cf988a40eeb"
+HYBRID = {"actions": REALTIME, "audio": GEMINI_FALLBACK}
+REVIEWED_LEX: str | None = None
 REVIEWED = "036c0176e702e50027a42161d90d69b99847794b291ba21cdce2d6883ad74964"
 
 FILES = {
@@ -33,6 +36,13 @@ def inventory(study):
         yield key, row
 
 
+def input_digest(study):
+    """Identify the ordered task set independently of any agent responses."""
+    fields = ("arm", "prompt", "task", "digest", "offset", "sha", "names")
+    inputs = [[key, {k: row[k] for k in fields if k in row}] for key, row in inventory(study)]
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
 def validate(condition, message):
     if not condition:
         raise ValueError(message)
@@ -44,7 +54,7 @@ def timing(record, field):
     return v
 
 
-def compare(study, section):
+def compare(study, section, *, revision=LEGACY_REV):
     """Derive every new score from task-level evidence, retaining reference methods."""
     validate(section["baseline"] == study.digest, "Wrong baseline")
     rows = section["records"]
@@ -93,7 +103,7 @@ def compare(study, section):
             validate(
                 record["id"] == key
                 and record["backend"] == "gemini-live:gemini-4-live"
-                and record["revision"] == REV,
+                and record["revision"] == revision,
                 "Different playback source",
             )
             score = record["detected"]
@@ -149,15 +159,16 @@ def compare(study, section):
             )
         result["performance"]["freefall"] = summary
     if result.get("benchmark") == "cekura" and result.get("observation"):
+        version = "0.3.2" if revision == REV else "0.3.1"
         note = result["observation"]
         result["observation"] = {
             "en": [
                 *note["en"][:-1],
-                "Skydive could click during the opening prompt. Freefall 0.3.1 and Glide could click once it ended. Glide ran on another Mac.",
+                f"Skydive could click during the opening prompt. Freefall {version} and Glide could click once it ended. Glide ran on another Mac.",
             ],
             "zh": [
                 *note["zh"][:-1],
-                "Skydive 在开场指令播放时即可点击。Freefall 0.3.1 和 Glide 在播放结束后才可点击。Glide 在另一台 Mac 上运行。",
+                f"Skydive 在开场指令播放时即可点击。Freefall {version} 和 Glide 在播放结束后才可点击。Glide 在另一台 Mac 上运行。",
             ],
         }
     return result
@@ -168,9 +179,9 @@ def load(paths, file):
     raw = Path(file).read_bytes()
     data = json.loads(raw)
     validate(
-        data["revision"] == REV
+        data["revision"] in (LEGACY_REV, REV)
         and data["planner"] == LUNA
-        and data["live"] == "gemini-live:gemini-4-live",
+        and data["live"] == (HYBRID if data["revision"] == REV else GEMINI_FALLBACK),
         "Unknown release",
     )
     sections = data["studies"]
@@ -184,6 +195,7 @@ def load(paths, file):
         study = Study(path.read_bytes())
         section = sections[path.stem]
         validate(len(section["records"]) == FILES[path.stem], "Incomplete benchmark")
-        result = compare(study, section)
+        result = compare(study, section, revision=data["revision"])
+        result["inputSha256"] = input_digest(study)
         result["comparisonSha256"] = hashlib.sha256(raw).hexdigest()
         yield study, section, result

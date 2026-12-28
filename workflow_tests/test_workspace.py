@@ -21,7 +21,7 @@ class WorkspaceTests(unittest.TestCase):
         pipe.stdout.readline = AsyncMock(return_value=b"/9j/2Q==")
 
         async def evaluate(script, *args):
-            if args:
+            if "act('screen')" in script:
                 rpc = page.expose_binding.call_args.args[1]
                 await rpc({"frame": page.main_frame}, "screen")
 

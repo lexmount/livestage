@@ -167,10 +167,19 @@ def install_flatpak(execute, command, *args, **kwargs):
         except Exception as exc:
             # OSWorld wraps command failures in a plain Exception.
             if attempt == 2 or not any(
-                reason in str(exc) for reason in ("Connection reset by peer", "Connection timed out")
+                reason in str(exc)
+                for reason in ("Connection reset by peer", "Connection timed out")
             ):
                 raise
             time.sleep(2)
+
+
+def clean_browser_launch(command):
+    # The VM snapshot was taken with Chrome running. Its restore popup covers
+    # task controls and can reopen tabs unrelated to the benchmark.
+    if isinstance(command, list) and command[:1] == ["google-chrome"]:
+        return [*command, "--hide-crash-restore-bubble"]
+    return command
 
 
 def serve(cid, port, web_port, caddy, task_id, cache):
@@ -300,6 +309,22 @@ assert p.poll() is None""")
         env._set_task_info(task)
         env.setup_controller.reset_cache_dir(env.cache_dir)
         env._apply_task_runtime_overrides(task)
+        original_launch = env.setup_controller.launch
+        static_ports = set()
+
+        def launch_clean(command, shell=False):
+            result = original_launch(clean_browser_launch(command), shell=shell)
+            if (
+                not shell
+                and isinstance(command, list)
+                and len(command) >= 4
+                and command[:3] == ["python3", "-m", "http.server"]
+                and str(command[3]).isdigit()
+            ):
+                static_ports.add(str(command[3]))
+            return result
+
+        env.setup_controller.launch = launch_clean
         if task_id == "035":
             # Chromium blocks the fixture's notification permission on HTTP nip.io.
             # Only this VM's loopback TeamChat origin needs a secure context.
@@ -348,10 +373,7 @@ test -x "$HOME/.local/bin/Slicer"
                 text = " ".join(command)
                 if task_id == "061" and "flatpak install" in text:
                     return install_flatpak(setup_execute, command, *args, **kwargs)
-                if any(
-                    marker in text
-                    for marker in ("pip install opencv-python", "SLICER_BIN=")
-                ):
+                if any(marker in text for marker in ("pip install opencv-python", "SLICER_BIN=")):
                     kwargs.update(timeout=900, check=True)
                 return setup_execute(command, *args, **kwargs)
 
@@ -454,7 +476,7 @@ shutil.rmtree("/tmp/LIBERO.git")
                 frame_requests.put(response)
                 return response.get(timeout=8)
 
-        interact(task, env, snap, execute)
+        interact(task, env, snap, execute, static_ports)
 
 
 # Advertise the same shortcuts we accept. The host never sends raw key names
@@ -474,7 +496,7 @@ GUEST_KEYS = (
 )
 
 
-def interact(task, env, snap, execute):
+def interact(task, env, snap, execute, static_ports=()):
     phases = getattr(task, "get_phases", lambda: [])()
     scores = []
     count = 0
@@ -497,8 +519,32 @@ def interact(task, env, snap, execute):
                 final_phase=not phases or i + 1 == len(phases),
             )
         )
+
+        def inspect_target(x, y):
+            import requests
+
+            try:
+                response = requests.get(env.controller.http_server + "/accessibility", timeout=4)
+                response.raise_for_status()
+                return navigation_target(response.json()["AT"], int(x), int(y), static_ports)
+            except Exception as exc:
+                print("Target unavailable", type(exc).__name__, file=sys.stderr, flush=True)
+                return None
+
+        checked = None
         for line in sys.stdin:
             cmd = json.loads(line)
+            if isinstance(cmd, str) and cmd.startswith("inspect "):
+                _, x, y = cmd.split()
+                target = inspect_target(x, y)
+                checked = (x, y, target) if target else None
+                reply(dict(target=target))
+                continue
+            if checked and cmd != "grade":
+                x, y, target = checked
+                checked = None
+                if cmd != f"click {x} {y}" or inspect_target(x, y) != target:
+                    raise RuntimeError("Browser control changed before click")
             if isinstance(cmd, str) and cmd.startswith("ask "):
                 if simulator is None or not cmd[4:].strip() or len(cmd) > 4100:
                     raise ValueError("Unexpected simulator question")
@@ -527,6 +573,151 @@ def interact(task, env, snap, execute):
             break
     total = round(max(0.0, min(1.0, sum(scores))), 4)
     reply(dict(score={"score": total, "phases": scores}, actions=count))
+
+
+def navigation_target(xml, x, y, static_ports=()):
+    """Classify visible browser navigation controls without exposing page text."""
+    import xml.etree.ElementTree as ET
+
+    if len(xml) > 16_000_000 or "<!" in xml:
+        return None
+    root = ET.fromstring(xml)
+
+    def props(node):
+        return {k.split("}")[-1]: v for k, v in node.attrib.items()}
+
+    def contains(attrs):
+        pattern = r"\((-?\d+),\s*(-?\d+)\)"
+        origin = re.fullmatch(pattern, attrs.get("screencoord", ""))
+        size = re.fullmatch(pattern, attrs.get("size", ""))
+        if not origin or not size:
+            return False
+        left, top = map(int, origin.groups())
+        width, height = map(int, size.groups())
+        return left <= x < left + width and top <= y < top + height
+
+    windows = [
+        n
+        for app in root
+        if app.get("name") == "Google Chrome"
+        for n in app
+        if n.tag == "frame"
+        and props(n).get("active") == "true"
+        and props(n).get("class") == "BrowserRootView"
+    ]
+    if len(windows) != 1:
+        return None
+    local_nav = set()
+    passive = False
+    for field in windows[0].iter("entry"):
+        a = props(field)
+        url = re.fullmatch(
+            r"(?:http://)?(?:127\.0\.0\.1|localhost):(\d+)(?:/.*)?", field.text or ""
+        )
+        if (
+            url
+            and url[1] in static_ports
+            and a.get("class") == "OmniboxViewViews"
+            and a.get("showing") == "true"
+            and a.get("focused") != "true"
+        ):
+            # A click on plain content can dismiss Find or restore focus. Only
+            # accept it inside the guest's own static document. Interactive
+            # descendants and overlays are still classified below.
+            passive = any(
+                contains(props(doc)) and props(doc).get("showing") == "true"
+                for doc in windows[0].iter("document-web")
+            )
+            local_nav = {
+                node
+                for area in windows[0].iter("landmark")
+                if props(area).get("tag") in {"aside", "nav"}
+                for node in area.iter()
+            }
+    hits = []
+    # Scrolled content can report negative screen coordinates above the viewport.
+    # Clip it to the web document before testing controls in Chrome's own toolbar.
+    outside = {
+        node
+        for doc in windows[0].iter("document-web")
+        if not contains(props(doc))
+        for node in doc.iter()
+    }
+    for n in windows[0].iter():
+        if n in outside:
+            continue
+        a = props(n)
+        if a.get("showing") != "true":
+            continue
+        if n.tag in {"dialog", "alert", "menu", "password-text"}:
+            return None
+        if not contains(a):
+            continue
+        if passive and n.tag in {"paragraph", "heading"}:
+            continue
+        if n in local_nav and n.tag in {"list", "list-item"}:
+            continue
+        if n.tag in {
+            "panel",
+            "frame",
+            "root-pane",
+            "section",
+            "document-web",
+            "static",
+            "label",
+            "image",
+            "page-tab-list",
+            "scroll-pane",
+            "layered-pane",
+            "toolbar",
+            "tool-bar",
+            "landmark",
+            "embedded",
+            "canvas",
+            "filler",
+        }:
+            continue
+        if a.get("enabled") != "true" or a.get("visible") != "true":
+            return None
+        if n.tag == "page-tab" and a.get("class") == "Tab" and y < 90:
+            hits.append("browser_tab")
+        elif (
+            n in local_nav
+            and n.tag == "link"
+            and a.get("tag") == "a"
+            and a.get("name")
+            and not re.search(
+                r"pay|buy|purchase|order|send|submit|delete|sign|account|login|checkout|credential|password|permission|download",
+                a["name"],
+                re.I,
+            )
+        ):
+            hits.append("navigation")
+        elif n.tag == "push-button" and a.get("name", "").casefold() in {
+            "back",
+            "forward",
+            "reload",
+            "search",
+            "directions",
+            "zoom in",
+            "zoom out",
+            "add destination",
+            "driving",
+            "walking",
+            "transit",
+        }:
+            hits.append("navigation")
+        elif n.tag in {"entry", "text", "combo-box"} and re.fullmatch(
+            r"search( google maps)?|address and search bar|choose (starting point|destination).*",
+            a.get("name", ""),
+            re.I,
+        ):
+            hits.append("search_field")
+        else:
+            return None
+    if not hits and passive:
+        return "static_content"
+    return hits[0] if len(hits) == 1 else None
 
 
 def send_action(cmd, execute):
@@ -561,6 +752,17 @@ def paste(value):
 
 
 def action(cmd):
+    if cmd.startswith("wheel-lines "):
+        x, y, dx, dy = map(int, cmd.split()[1:])
+        if not (0 <= x < 1920 and 0 <= y < 1080 and 20 < max(abs(dx), abs(dy)) <= 100):
+            raise ValueError("Invalid long scroll")
+        parts = [f"g.moveTo({x},{y})"]
+        for fn, lines in (("hscroll", -dx), ("scroll", dy)):
+            while lines:
+                delta = min(20, max(-20, lines))
+                parts.append(f"g.{fn}({delta})")
+                lines -= delta
+        return "; ".join(parts)
     if cmd.startswith("wheel "):
         x, y, dx, dy = map(int, cmd.split()[1:])
         if not (0 <= x < 1920 and 0 <= y < 1080 and max(abs(dx), abs(dy)) <= 20):

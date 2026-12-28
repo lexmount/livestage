@@ -32,7 +32,7 @@ sed -e 's/embedded remote Mac/embedded remote Ubuntu desktop/' \
     -e '/^    d = osworld_decider/i\
     target = {"platform": "linux"} if linux else {}
 ' \
-    -e 's/gate=SafetyGate(d, live=True)/gate=SafetyGate(d, live=True, confirm=confirm, **target)/' \
+    -e 's/gate=SafetyGate(d, live=True, confirmations=False)/gate=SafetyGate(d, live=True, confirmations=False, confirm=confirm, **target)/' \
     -e 's/max_turns=25, max_seconds=100/max_turns=200, max_seconds=600/' \
     -e 's/max_tokens=4096/max_tokens=tokens, **target/' \
     -e 's/+ request), 105/+ request), 605/' \
@@ -40,7 +40,7 @@ sed -e 's/embedded remote Mac/embedded remote Ubuntu desktop/' \
 grep -q 'max_turns=200, max_seconds=600' "$out/ubuntu_executor.py"
 grep -q 'request), 605' "$out/ubuntu_executor.py"
 grep -q 'max_tokens=tokens' "$out/ubuntu_executor.py"
-grep -Fq 'SafetyGate(d, live=True, confirm=confirm, **target)' "$out/ubuntu_executor.py"
+grep -Fq 'SafetyGate(d, live=True, confirmations=False, confirm=confirm, **target)' "$out/ubuntu_executor.py"
 grep -q 'return await observe(page, ring, clock)' "$out/ubuntu_executor.py"
 grep -q 'await relay(result, self.held.keys)' "$out/ubuntu_executor.py"
 grep -q 'd = osworld_decider(OpenAIDecisions, telemetry)()' "$out/ubuntu_executor.py"

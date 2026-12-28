@@ -85,7 +85,14 @@ async def freefall(page, capture=None, *, route=None):
         decider = decisions()
     else:
         decider = LocalDecider()
-    gate = SafetyGate(decider, live=True)
+
+    def on_fixture():
+        return page.url == "about:blank" and page.context.pages == [page]
+
+    async def confirm(cmd, verdict):
+        return on_fixture() and cmd.verb in ("click", "wait") and verdict.action == "confirm"
+
+    gate = SafetyGate(decider, live=True, confirmations=False, confirm=confirm)
 
     class Local(Session):
         async def emit(self, *args, **kwargs):
@@ -115,9 +122,12 @@ async def freefall(page, capture=None, *, route=None):
 
         async def request(self, key, kind, timeout, **data):
             # Both delegated plans and direct actions reach the same isolated client.
+            if route and kind == "confirm.request":
+                # Input is still validated separately on every computer.commands delivery.
+                return on_fixture()
             if not route or kind != "computer.commands" or len(data["cmds"]) != 1:
                 return None
-            if page.url != "about:blank" or page.context.pages != [page]:
+            if not on_fixture():
                 raise RuntimeError("Fixture navigation")
             cmd = parse_line(data["cmds"][0]["line"], width=900, height=600)
             if cmd.verb == "click" and cmd.args["button"] == "left" and cmd.args["count"] == 1:
@@ -151,7 +161,11 @@ async def freefall(page, capture=None, *, route=None):
             for line in lines:
                 cmd = parse_line(line, width=900, height=600)
                 verdict = await gate.check(cmd, self.ring.newest(), context=self.live.user_text)
-                if verdict.action != "allow" or cmd.verb not in ("click", "wait"):
+                if (
+                    not on_fixture()
+                    or verdict.action != "allow"
+                    or cmd.verb not in ("click", "wait")
+                ):
                     return ["denied: local clicks and waits only"]
                 if cmd.verb == "click":
                     await page.mouse.click(cmd.args["x"], cmd.args["y"])
@@ -171,7 +185,7 @@ async def freefall(page, capture=None, *, route=None):
         s.stops = []
 
         async def grab():
-            if page.url != "about:blank" or page.context.pages != [page]:
+            if not on_fixture():
                 raise RuntimeError("Fixture navigation")
             return await page.screenshot(type="png")
 
@@ -296,6 +310,9 @@ async def trial(start, clip, offset, launcher, *, capture=None, route=None):
         if capture:
             await capture.observe(page)
         sampler = None
+        from livestage.skydive_review import Review
+
+        review = Review()
         agent = None
         try:
             if launcher:
@@ -314,6 +331,8 @@ async def trial(start, clip, offset, launcher, *, capture=None, route=None):
                     sampler = asyncio.create_task(agent.s.screens.pump())
                 else:
                     agent = await freefall(page, capture) if capture else await freefall(page)
+            if launcher and not glide:
+                await review.start(page, command)
             next_sample = time.monotonic()
 
             async def pause(seconds):
@@ -423,9 +442,12 @@ async def trial(start, clip, offset, launcher, *, capture=None, route=None):
                 **({"left_page_ms": departure} if departure is not None else {}),
             )
         finally:
-            if launcher and marker.exists():
-                command("stop")
-                marker.unlink()
+            try:
+                await review.finish()
+            finally:
+                if launcher and marker.exists():
+                    command("stop")
+                    marker.unlink()
             if agent:
                 try:
                     if sampler:

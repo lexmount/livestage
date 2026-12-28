@@ -42,6 +42,7 @@ def schedule(jobs, invoke, pipeline=None, *, attempts=2):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--skydive-only", action="store_true")
     parser.add_argument("--live", type=Path)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("output", type=Path)
@@ -52,18 +53,29 @@ def main():
     out = args.output.resolve()
     plan = json.loads((out / "plan.json").read_bytes())
     root = out / ("live-runs" if args.live else "runs")
+    if args.skydive_only:
+        root = out / "skydive-live"
+        if not args.live and args.ids != ["050"]:
+            parser.error("Skydive requires live display except for 050")
     grant = os.getenv("OSWORLD_CONFIRM_GUEST") == "1"
-    jobs = {
-        p: pending(plan, root, p, args.ids, confirm_guest=grant) for p in ("skydive", "freefall")
-    }
+    products = ("skydive",) if args.skydive_only else ("skydive", "freefall")
+    jobs = {p: pending(plan, root, p, args.ids, confirm_guest=grant) for p in products}
     # Stagger the starting task, then always prefer a missing counterpart.
-    if len(jobs["freefall"]) > 1 and jobs["skydive"][:1] == jobs["freefall"][:1]:
+    if (
+        not args.skydive_only
+        and len(jobs["freefall"]) > 1
+        and jobs["skydive"][:1] == jobs["freefall"][:1]
+    ):
         jobs["freefall"][:2] = reversed(jobs["freefall"][:2])
     logs = out / "logs"
     logs.mkdir(exist_ok=True)
     client = Path(__file__).with_name("osworld-client.py")
 
     def invoke_many(product, ids):
+        if args.skydive_only and "050" in ids and len(ids) > 1:
+            return invoke_many(product, [i for i in ids if i != "050"]) + invoke_many(
+                product, ["050"]
+            )
         ids = pending(plan, root, product, ids, confirm_guest=grant)
         if not ids:
             return []
@@ -84,7 +96,7 @@ def main():
             "--launcher",
             out / "build/launcher",
         ]
-        if args.live:
+        if args.live and ids != ["050"]:
             cmd.extend(["--live", args.live.resolve(strict=True)])
         if product == "freefall" and grant:
             cmd.append("--confirm-guest")

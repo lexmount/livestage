@@ -554,6 +554,14 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         ):
             await client["wait_host"]("test-host")
 
+        with (
+            patch("subprocess.run", return_value=CompletedProcess([], 255)) as failed,
+            patch("asyncio.sleep"),
+            self.assertRaises(ConnectionError),
+        ):
+            await client["wait_host"]("test-host")
+        self.assertEqual(failed.call_count, 5)
+
     async def test_confirmation_only_for_the_active_guest_and_never_for_a_deny(self):
         import runpy
         from types import SimpleNamespace
@@ -756,6 +764,47 @@ class ReviewTests(unittest.TestCase):
             self.assertNotIn("private", json.dumps(row))
             self.assertEqual(json.loads(file.read_bytes()), result)
 
+    def test_review_separates_missing_delivery_from_product_stops(self):
+        import json
+        import runpy
+
+        review = runpy.run_path(str(Path(__file__).parents[1] / "scripts/osworld-progress.py"))[
+            "review"
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            trace = path / "t"
+            trace.mkdir()
+            data = dict(
+                status="asked",
+                seconds=12,
+                score=0,
+                trace="t",
+                actions=1,
+                interface="direct-v1",
+                blank_turns=[{"retry": True}],
+            )
+            (path / "result.json").write_text(json.dumps(data))
+            (trace / "steps.json").write_text(
+                json.dumps([[1, "write secret", "a"], [2, "ask secret", "b"]])
+            )
+            (trace / "approval-reasons.jsonl").write_text('[0,"click",false,true]\n')
+            (trace / "executor.jsonl").write_text('[0,"press",true,0]\n')
+            (trace / "env.log").write_text("GUI press\n")
+            row = review(path)
+            self.assertNotIn("secret", json.dumps(row))
+            self.assertEqual(
+                set(row["flags"]),
+                {
+                    "forced_confirmation",
+                    "unsupported_input",
+                    "blank_planner_turn",
+                    "input_mismatch",
+                },
+            )
+            (trace / "env.log").write_text("GUI write\n")
+            self.assertNotIn("input_mismatch", review(path)["flags"])
+
     def test_missing_peer_is_the_only_pending_run_and_tampered_frame_is_rejected(self):
         import json
 
@@ -816,20 +865,34 @@ class ExportProtocolTests(unittest.TestCase):
     def test_guest_budget_stop_is_not_a_policy_refusal(self):
         from livestage.osworld_results import public_trial
 
-        result = dict(product="freefall", actions=200, seconds=410, score=0,
-                      status="stopped", model="gpt-6-luna", keyboard="guest-v1")
+        result = dict(
+            product="freefall",
+            actions=200,
+            seconds=410,
+            score=0,
+            status="stopped",
+            model="gpt-6-luna",
+            keyboard="guest-v1",
+        )
         steps = [[i, "click 10 20", "hash"] for i in range(1, 201)]
         self.assertEqual(public_trial(result, steps)["status"], "step_limit")
         self.assertEqual(public_trial(dict(result, actions=199), steps[:-1])["status"], "stopped")
-        self.assertEqual(public_trial(dict(result, status="policy_refusal"), steps)["status"], "policy_refusal")
-
+        self.assertEqual(
+            public_trial(dict(result, status="policy_refusal"), steps)["status"], "policy_refusal"
+        )
 
     def test_distinguish_original_video_pilot_from_repaired_input(self):
         from livestage.osworld_results import public_trial
 
         result = dict(
-            product="freefall", actions=0, seconds=10, score=0.0, status="done",
-            recordings=[{"file": "private.mp4"}], model="gpt-6-luna", max_tokens=16384,
+            product="freefall",
+            actions=0,
+            seconds=10,
+            score=0.0,
+            status="done",
+            recordings=[{"file": "private.mp4"}],
+            model="gpt-6-luna",
+            max_tokens=16384,
         )
         self.assertNotIn("input_mode", public_trial(result, []))
         result.update(keyboard="guest-v1", decider="openai:gpt-6-luna")
@@ -837,6 +900,11 @@ class ExportProtocolTests(unittest.TestCase):
         self.assertEqual(trial["input_mode"], "live-guest-v1")
         self.assertNotIn("private.mp4", str(trial))
         self.assertNotIn("decision_errors", trial)
+        for status in ("unverified", "stuck"):
+            sample = public_trial(dict(result, status=status, score=0.25), [])
+            self.assertEqual((sample["status"], sample["score"]), (status, 0.25))
+        with self.assertRaises(ValueError):
+            public_trial(dict(result, status="transport_error"), [])
         for counts, errors in [({"step_done": 3, "CancelledError": 2}, 0), ({"errors": 2}, 2)]:
             sample = public_trial(dict(result, decisions=counts), [])
             self.assertEqual(sample["decision_errors"], errors)

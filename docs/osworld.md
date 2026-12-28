@@ -1,12 +1,14 @@
 # OSWorld v2.1
 
-LiveStage runs 108 Ubuntu tasks twice, once with Skydive and once with Freefall.
-Each product sees the Ubuntu desktop, controls and the task instruction in a browser panel.
+Run [Freefall on the Ubuntu host](freefall.md) and Skydive on a Mac.
+Freefall receives the guest display directly. Skydive uses a live browser
+panel because its macOS app runs outside the Linux host. Keep results for
+these interfaces separate from the original two-panel study.
 Clicks and keystrokes go to a fresh KVM guest. The official evaluator grades the
 resulting desktop and can award partial credit. Report the mean score over matched
 tasks separately from the fraction of tasks completed in full.
 
-This is a remote desktop evaluation. The extra browser controls, network latency,
+Skydive still operates a remote desktop. The extra browser controls, network latency,
 shared web services and product confirmation policies affect the result. The
 guest has direct internet access without a benchmark proxy. Use a dedicated
 test network with no access to sensitive systems. Keep the tasks, assets,
@@ -93,10 +95,9 @@ trials, including those from earlier versions. Keep their scores separate.
 Use a dedicated logged-in Mac with Chrome, Swift, Accessibility and screen
 recording permissions. Sign into ChatGPT and leave its English composer idle
 with voice off. Skydive uses the foreground. Freefall runs headless with its
-native safety gate. The reference run uses OSWORLD_CONFIRM_GUEST=1 to approve
+native safety gate. The archived panel run used OSWORLD_CONFIRM_GUEST=1 to log
 Freefall confirmation requests in the isolated Ubuntu panel. It cannot grant
-macOS permissions or override a refusal. Omit the variable to leave requests
-unanswered. When resuming with approval enabled, the runner replaces earlier
+macOS permissions or override a refusal. The current local worker answers automatically and records its decisions. When resuming with approval enabled, the runner replaces earlier
 unconfirmed or ambiguous gate stops only after grading the new trial. Both
 traces stay on disk.
 
@@ -115,7 +116,15 @@ bash scripts/run-osworld.sh "$root/v21" "$root/v21-web" "$root/private" HOST 052
 bash scripts/run-osworld.sh "$root/v21" "$root/v21-web" "$root/private" HOST
 ```
 
-### Live display and private recordings
+The default command runs Skydive alone and saves private evidence under
+`skydive-live`. Install FFmpeg with libx264 on the Mac. Task 050 uses only
+action snapshots. Review the run with
+`python scripts/osworld-progress.py "$root/private" --skydive-only --review`.
+
+### Reproducing the earlier two-panel study
+
+Set `OSWORLD_LEGACY_PANEL=1` to use the old interface for both products.
+Use a separate directory for these results.
 
 The published 108-task run used a screenshot after each command. To run a
 small comparison with continuous screen updates, install FFmpeg with libx264
@@ -123,7 +132,7 @@ on the Mac. Use the same setup and environment variables as above. Set
 `OSWORLD_FFMPEG` if the executable is outside PATH. Supply task IDs explicitly.
 
 ```sh
-OSWORLD_LIVE=1 bash scripts/run-osworld.sh "$root/v21" "$root/v21-web" "$root/private" HOST 044 020 051
+OSWORLD_LEGACY_PANEL=1 OSWORLD_LIVE=1 bash scripts/run-osworld.sh "$root/v21" "$root/v21-web" "$root/private" HOST 044 020 051
 open "$root/private/comparison.html"
 ```
 

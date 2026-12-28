@@ -174,7 +174,7 @@ async def run_freefall(free, page, instruction, **options):
 
 async def wait_host(host):
     """Wait out transport outages before allocating a fresh task directory."""
-    while True:
+    for attempt in range(5):
         result = await asyncio.to_thread(
             subprocess.run,
             [
@@ -191,11 +191,14 @@ async def wait_host(host):
                 "cd acttempo/osworld-v21 && test -x v21/.venv/bin/python && test -f osworld-host.sh && DOCKER_CONTEXT=rootless docker inspect -f '{{.State.Running}}' acttempo21-caddy-1 | grep -qx true && DOCKER_CONTEXT=default docker info >/dev/null",
             ],
             env={"PATH": os.defpath, "HOME": str(Path.home())},
+            timeout=30,
         )
         if result.returncode == 0:
             return
         if result.returncode != 255:
             raise RuntimeError("Check OSWorld host services before resuming")
+        if attempt == 4:
+            raise ConnectionError("OSWorld host unavailable after five attempts")
         print("SSH unavailable, waiting before next trial", flush=True)
         await asyncio.sleep(30)
 
@@ -254,13 +257,11 @@ async def pipeline(ids, trial):
 
 
 async def run(a, uid, gate, prepare, released):
-    from playwright.async_api import async_playwright
+    if not a.official:
+        from playwright.async_api import async_playwright
 
-    sys.path.insert(0, str(a.launcher.resolve().parent))
-    import ubuntu_executor as remote
-
-    if a.official and getattr(remote, "BLANK_RETRY_LIMIT", None) != 1:
-        raise RuntimeError("Rebuild the OSWorld worker with scripts/osworld-build.sh")
+        sys.path.insert(0, str(a.launcher.resolve().parent))
+        import ubuntu_executor as remote
 
     plan = json.loads(a.plan.read_bytes())
     if not os.getenv("OPENAI_API_KEY"):
@@ -274,7 +275,20 @@ async def run(a, uid, gate, prepare, released):
     previous = index.read_bytes() if index.exists() else None
     if previous and not pending(plan, a.output, a.product, [uid], confirm_guest=a.confirm_guest):
         raise RuntimeError("Already evaluated")
-    await wait_host(a.host)
+    if a.live:
+        from livestage.osworld_live import video_sync
+
+        video_sync(a.live)
+    if a.host == "local":
+        check_checkout(a.checkout, REVISION)
+        if not a.official or not sys.platform.startswith("linux"):
+            raise ValueError("Local execution requires the Ubuntu Freefall worker")
+        host_root = a.checkout.resolve().parent
+        for script in ("osworld-host.sh", "osworld-guest.py"):
+            if (host_root / script).read_bytes() != (here / script).read_bytes():
+                raise ValueError(f"Install the matching {script} on the OSWorld host")
+    else:
+        await wait_host(a.host)
     work = Path(tempfile.mkdtemp(dir=out))
     sky = a.product == "skydive"
 
@@ -288,18 +302,33 @@ async def run(a, uid, gate, prepare, released):
         ).strip()
 
     standby = not gate.is_set()
+    env = {"PATH": os.defpath, "HOME": str(Path.home())}
+    flags = dict(
+        OSWORLD_STANDBY=str(int(standby)),
+        OSWORLD_LOCAL_JUDGE="1",
+        OSWORLD_LIVE=str(int(bool(a.live))),
+    )
+    if a.host == "local":
+        command = ["bash", "osworld-host.sh", uid]
+        env.update(flags)
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    else:
+        assignments = " ".join(f"{k}={v}" for k, v in flags.items())
+        command = [
+            "ssh",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ServerAliveInterval=15",
+            "--",
+            a.host,
+            f"cd acttempo/osworld-v21 && {assignments} bash osworld-host.sh {uid}",
+        ]
     proc = await asyncio.create_subprocess_exec(
-        "ssh",
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ServerAliveInterval=15",
-        "--",
-        a.host,
-        f"cd acttempo/osworld-v21 && OSWORLD_STANDBY={int(standby)} OSWORLD_LOCAL_JUDGE=1 OSWORLD_LIVE={int(bool(a.live))} bash osworld-host.sh "
-        + uid,
-        env={"PATH": os.defpath, "HOME": str(Path.home())},
+        *command,
+        env=env,
+        cwd=host_root if a.host == "local" else None,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=open(work / "env.log", "wb"),
@@ -337,7 +366,7 @@ async def run(a, uid, gate, prepare, released):
             await gate.wait()
             proc.stdin.write(b"begin\n")
             await proc.stdin.drain()
-        version = launch("version") if sky else remote.MODEL
+        version = launch("version") if sky else "gpt-6-luna" if a.official else remote.MODEL
         # Some fixtures allow a ten-minute install followed by a 90 s service warmup.
         first = await read({"047": 3800, "061": 4500}.get(uid, 1200))
         if sky:
@@ -359,6 +388,33 @@ async def run(a, uid, gate, prepare, released):
             (work / ("initial.jpg" if not phases else f"phase-{len(phases) + 1}.jpg")).write_bytes(
                 base64.b64decode(first["frame"])
             )
+            if a.official:
+                from livestage.osworld_direct import drive
+
+                capture = (
+                    feed.capture(None, work / f"desktop-{len(phases)}.mp4", a.live, recordings)
+                    if a.live
+                    else contextlib.nullcontext()
+                )
+                async with capture:
+                    start = time.monotonic()
+                    status = await drive(
+                        first,
+                        feed,
+                        rpc,
+                        work,
+                        steps,
+                        offset,
+                        total,
+                        observations,
+                        approvals,
+                        decisions,
+                        a.tokens,
+                        uid,
+                        bool(a.live),
+                        a.seconds,
+                    )
+                    return status, time.monotonic() - start
             failure = []
             async with async_playwright() as pw:
                 browser = await pw.chromium.launch(
@@ -438,6 +494,9 @@ async def run(a, uid, gate, prepare, released):
                     if launch("check") != "ready":
                         raise RuntimeError("Composer unavailable")
                     await page.bring_to_front()
+                from livestage.skydive_review import Review
+
+                review = Review()
                 capture = (
                     feed.capture(page, work / f"desktop-{len(phases)}.mp4", a.live, recordings)
                     if a.live
@@ -451,6 +510,7 @@ async def run(a, uid, gate, prepare, released):
                             if launch("remote") != "submitted":
                                 raise RuntimeError("Not submitted")
                             try:
+                                await review.start(page, launch)
                                 end = SessionEnd()
                                 stopped = False
                                 observed = None
@@ -467,6 +527,20 @@ async def run(a, uid, gate, prepare, released):
                                         except subprocess.SubprocessError:
                                             state = "unknown"
                                         if state != observed:
+                                            if state not in ("active", "idle", "unknown"):
+                                                raise RuntimeError("Invalid composer state")
+                                            with (work / "composer.jsonl").open("a") as f:
+                                                print(
+                                                    json.dumps(
+                                                        [
+                                                            len(phases),
+                                                            round(time.monotonic() - start, 3),
+                                                            state,
+                                                            len(steps) - offset,
+                                                        ]
+                                                    ),
+                                                    file=f,
+                                                )
                                             print(uid, "composer", state, flush=True)
                                             observed = state
                                         now = time.monotonic()
@@ -498,7 +572,9 @@ async def run(a, uid, gate, prepare, released):
                         else:
 
                             async def confirm(command, verdict):
-                                accepted = not getattr(verdict,"force",False) and await confirm_guest(page, verdict.action)
+                                accepted = not getattr(
+                                    verdict, "force", False
+                                ) and await confirm_guest(page, verdict.action)
                                 approvals.append([len(steps), command.verb, accepted])
                                 return accepted
 
@@ -531,7 +607,7 @@ async def run(a, uid, gate, prepare, released):
                                 return handled
 
                             observer = (
-                                ubuntu_display(observations) if a.official else freefall_display(observations)
+                                freefall_display(observations)
                                 if a.live
                                 else contextlib.nullcontext()
                             )
@@ -546,11 +622,10 @@ async def run(a, uid, gate, prepare, released):
                                         if first.get("interactive")
                                         else ""
                                     ),
-                                    confirm=confirm if a.confirm_guest else None,
+                                    confirm=confirm,
                                     observe=observe,
                                     relay=relay,
                                     telemetry=decisions,
-                                    **({"tokens":a.tokens,"linux":True} if a.official else {}),
                                 )
                         elapsed = time.monotonic() - start
                         await asyncio.wait_for(
@@ -561,8 +636,11 @@ async def run(a, uid, gate, prepare, released):
                         if page.url != "about:blank" or page.context.pages != [page]:
                             raise RuntimeError("Left page")
                 finally:
-                    if sky:
-                        stop_phase(work, launch)
+                    try:
+                        await review.finish()
+                    finally:
+                        if sky:
+                            stop_phase(work, launch)
                     await browser.close()
             return status, elapsed
 
@@ -579,6 +657,7 @@ async def run(a, uid, gate, prepare, released):
                 # locks through grading. Earlier phases can still need the desktop.
                 if first.get("final_phase") is True:
                     released.set()
+            print(uid, "grading", flush=True)
             score = await rpc("grade")
             total += elapsed
             phases.append(dict(status=status, seconds=round(elapsed, 3)))
@@ -606,6 +685,10 @@ async def run(a, uid, gate, prepare, released):
         if not sky:
             result["max_tokens"] = a.tokens if a.official else 16384
             if a.official:
+                result["decision_policy"] = "brain-deadline"
+                result["interface"] = "direct-v3"
+                result["phase_seconds"] = a.seconds
+                result["execution_host"] = "local" if a.host == "local" else "ssh"
                 result["blank_turns"] = decisions.blanks
                 result["freefall_revision"] = a.official
                 result["platform"] = "linux"
@@ -617,6 +700,9 @@ async def run(a, uid, gate, prepare, released):
             if a.confirm_guest:
                 result["guest_confirmations"] = sum(ok for _, _, ok in approvals)
                 (work / "confirmations.json").write_text(json.dumps(approvals))
+        delivered = sum(cmd != "screen" and not cmd.startswith("ask ") for _, cmd, _ in steps)
+        if score["actions"] != delivered:
+            raise RuntimeError("Guest action count differs from acknowledged inputs")
         print(result, flush=True)
         (work / "result.json").write_text(json.dumps(result, allow_nan=False))
         if previous is None:
@@ -651,8 +737,13 @@ async def close_guest(proc, *, graded):
 
 if __name__ == "__main__":
     os.umask(0o077)
+    endpoint = os.getenv("OPENAI_BASE_URL", "")
+    if endpoint and not re.fullmatch(
+        r"http://127[.]0[.]0[.]1:[0-9]{1,5}/v1|https://api[.]openai[.]com/v1", endpoint
+    ):
+        raise ValueError("Use the official endpoint or a local credential relay")
     for name in tuple(os.environ):
-        if name not in {"OPENAI_API_KEY", "LIVESTAGE_FOREGROUND", "HOME"}:
+        if name not in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "LIVESTAGE_FOREGROUND", "HOME"}:
             del os.environ[name]
     os.environ["PATH"] = os.defpath
     parser = argparse.ArgumentParser()
@@ -664,37 +755,56 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("ids", nargs="+")
     parser.add_argument("product", choices=("skydive", "freefall"))
-    parser.add_argument("--launcher", type=Path, required=True)
+    parser.add_argument("--launcher", type=Path)
+    parser.add_argument("--seconds", type=int, choices=(600, 1800), default=600)
     parser.add_argument("--checkout", type=Path, required=True)
     parser.add_argument("--judge-python", type=Path, required=True)
     parser.add_argument("--confirm-guest", action="store_true")
-    parser.add_argument("--official",action="store_true")
-    parser.add_argument("--tokens",type=int,choices=[600,16384])
+    parser.add_argument("--official", action="store_true")
+    parser.add_argument("--tokens", type=int, choices=[600, 16384])
     args = parser.parse_args()
+    if not args.official and (not args.launcher or args.seconds != 600):
+        parser.error("The panel requires a launcher and a 600-second budget")
     if args.tokens and not args.official:
         parser.error("--tokens requires --official")
     if args.official and not args.tokens:
-        args.tokens=600
+        args.tokens = 600
     if args.official:
-        from livestage.freefall_profile import REV, settings, ubuntu_display
+        from livestage.freefall_profile import desktop_revision, settings
 
-        if args.product != "freefall" or not args.confirm_guest or (
-            "050" in args.ids if args.live else args.ids != ["050"]
-        ):
-            parser.error("Use guest confirmation and --live except for task 050, run alone without recording")
-        settings()
-        args.official=REV
+        if args.product != "freefall" or ("050" in args.ids if args.live else args.ids != ["050"]):
+            parser.error("Use --live except for task 050, run alone without recording")
+        settings(desktop=True)
+        args.confirm_guest = True
+        args.official = desktop_revision()
     if args.product == "freefall":
         for uid in args.ids:
-            if not re.fullmatch("[0-9]{3}",uid):
+            if not re.fullmatch("[0-9]{3}", uid):
                 parser.error("Invalid task ID")
-            file=args.output / args.product / uid / "result.json"
+            file = args.output / args.product / uid / "result.json"
             if not file.exists():
                 continue
-            saved=json.loads(file.read_bytes())
+            saved = json.loads(file.read_bytes())
+            if args.official and (
+                saved.get("interface") != "direct-v3"
+                or saved.get("phase_seconds") != args.seconds
+                or saved.get("execution_host") != ("local" if args.host == "local" else "ssh")
+            ):
+                parser.error("Use a new output for direct guest execution or a changed budget")
+            if (
+                args.official
+                and saved.get("decision_policy") != "brain-deadline"
+                and saved.get("decisions", {}).get("TimeoutError")
+            ):
+                parser.error(
+                    "Earlier decision deadline triggered. Preserve the run and use a new output."
+                )
             if args.official and "blank_turns" not in saved:
                 parser.error("Use a new directory for blank-turn recovery")
-            if saved.get("freefall_revision",False)!=args.official or (args.official and (saved.get("max_tokens")!=args.tokens or saved.get("platform")!="linux")):
+            if saved.get("freefall_revision", False) != args.official or (
+                args.official
+                and (saved.get("max_tokens") != args.tokens or saved.get("platform") != "linux")
+            ):
                 parser.error("Use a separate output for each Freefall version")
     plan = json.loads(args.plan.read_bytes())
     with device_lock() if args.product == "skydive" else contextlib.nullcontext():

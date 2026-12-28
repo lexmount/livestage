@@ -137,7 +137,7 @@ def versions(product, suite="cekura", *, build=BUILD, route=None):
     if suite == "fdb":
         files += ["fdb_events.tsv"]
     if sky:
-        files += ["Launcher.swift", "browser_live.py"]
+        files += ["Launcher.swift", "skydive_review.py", "browser_live.py"]
     if glide:
         files += ["browser_live.py"]
     if route:
