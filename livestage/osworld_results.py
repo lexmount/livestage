@@ -5,8 +5,9 @@ import json
 import os
 from pathlib import Path
 
-from .osworld import RELEASE, numeric_score, pending
+from .osworld import DIRECT_INTERFACE, RELEASE, numeric_score, pending
 
+INPUT_MODES = {"live-guest-v1", "direct-v1", DIRECT_INTERFACE}
 PRODUCTS = ("skydive", "freefall")
 IDS = [f"{i:03}" for i in range(1, 109)]
 STOPS = {
@@ -32,7 +33,7 @@ def check_trial(record, product):
     if product == "freefall":
         keys.add("max_tokens")
         if isinstance(record, dict) and "input_mode" in record:
-            if record["input_mode"] not in {"live-guest-v1","direct-v1"}:
+            if record["input_mode"] not in INPUT_MODES:
                 raise ValueError("Unknown input mode")
             keys.add("input_mode")
             if "decision_errors" in record:
@@ -90,6 +91,8 @@ def public_trial(result, steps):
         model=result["model"],
     )
     if result["product"] == "freefall":
+        if "interface" in result and result["interface"] not in INPUT_MODES:
+            raise ValueError("Unknown input mode")
         # Early trials used the original 4,096-token executor before explicit logging.
         if (
             result.get("keyboard") == "guest-v1"

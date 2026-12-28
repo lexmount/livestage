@@ -155,7 +155,8 @@ def ubuntu(root, plan):
         path = folder / "freefall" / key
         d = read(path / "result.json")
         validate(
-            d.get("interface") == "direct-v3"
+            d.get("interface") == osworld.DIRECT_INTERFACE
+            and bool(d.get("recordings")) == (key != "050")
             and d.get("execution_host") == "local"
             and d.get("phase_seconds") == 600
             and d.get("max_tokens") == 16384

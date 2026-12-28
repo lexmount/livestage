@@ -82,7 +82,9 @@ def compare(study, section, *, revision=LEGACY_REV):
             osworld_results.check_trial(trial, "freefall")
             live = key != "050"
             validate(
-                trial["max_tokens"] == 16384 and ("input_mode" in trial) == live,
+                trial["max_tokens"] == 16384
+                and ("input_mode" in trial) == live
+                and (not live or revision != REV or trial["input_mode"] == osworld_results.DIRECT_INTERFACE),
                 "Different OSWorld input",
             )
             score = trial["score"]

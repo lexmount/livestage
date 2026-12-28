@@ -15,7 +15,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from livestage.osworld import REVISION, check_checkout, numeric_score, pending
+from livestage.osworld import DIRECT_INTERFACE, REVISION, check_checkout, numeric_score, pending
 from livestage.osworld_live import (
     PLANNER_POLICY,
     DesktopFeed,
@@ -693,7 +693,7 @@ async def run(a, uid, gate, prepare, released):
             result["max_tokens"] = a.tokens if a.official else 16384
             if a.official:
                 result["decision_policy"] = "brain-deadline"
-                result["interface"] = "direct-v3"
+                result["interface"] = DIRECT_INTERFACE
                 result["phase_seconds"] = a.seconds
                 result["execution_host"] = "local" if a.host == "local" else "ssh"
                 result["planner_policy"] = PLANNER_POLICY
@@ -794,7 +794,7 @@ if __name__ == "__main__":
                 continue
             saved = json.loads(file.read_bytes())
             if args.official and (
-                saved.get("interface") != "direct-v3"
+                saved.get("interface") != DIRECT_INTERFACE
                 or saved.get("phase_seconds") != args.seconds
                 or saved.get("execution_host") != ("local" if args.host == "local" else "ssh")
             ):
