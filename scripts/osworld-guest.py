@@ -770,10 +770,29 @@ def stream_desktop(controller, stop, frame_requests):
 def watch_controller():
     """Interrupt blocked setup when the SSH controller closes its input pipe."""
     done = threading.Event()
-    poll = select.poll()
-    poll.register(sys.stdin.fileno(), select.POLLHUP | getattr(select, "POLLRDHUP", 0))
+    fd = sys.stdin.fileno()
 
     def watch():
+        # Darwin poll can miss a closed writer with unread data. Observe
+        # EOF without consuming messages reserved for the controller.
+        if sys.platform == "darwin":
+            with contextlib.closing(select.kqueue()) as queue_fd:
+                changes = [
+                    select.kevent(
+                        fd,
+                        filter=select.KQ_FILTER_READ,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                    )
+                ]
+                while not done.is_set():
+                    events = queue_fd.control(changes, 1, 0.25)
+                    changes = []
+                    if any(e.flags & select.KQ_EV_EOF for e in events) and not done.is_set():
+                        os.kill(os.getpid(), signal.SIGINT)
+                        return
+            return
+        poll = select.poll()
+        poll.register(fd, select.POLLHUP | getattr(select, "POLLRDHUP", 0))
         while not done.is_set():
             if poll.poll(250) and not done.is_set():
                 os.kill(os.getpid(), signal.SIGINT)
