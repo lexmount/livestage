@@ -7582,3 +7582,46 @@ class MacArenaInventoryTests(unittest.TestCase):
         finally:
             llm_srv.shutdown()
             llm_srv.server_close()
+
+    def test_eval_bash_spec_parses_strict_boolean_final_line(self) -> None:
+        runner = _load_runner()
+        grader_key = Path("/tmp/fake_grader_key")
+        cases_zero = [
+            "false\n",
+            "False\n\n",
+            "diagnostic: checking true condition\nFalse\n",
+            "shortcut_named_true_backup\nfalse\n",
+        ]
+        for out in cases_zero:
+            with mock.patch.object(
+                runner,
+                "run_grader_bash",
+                return_value={"status": "success", "output": out, "returncode": 0},
+            ):
+                score, err = runner.eval_bash_spec("192.0.2.10", grader_key, [["cmd", 100]])
+                self.assertEqual((score, err), (0, None), msg=f"unexpected result for {out!r}")
+
+        cases_one = [
+            "true\n",
+            "True\n\n",
+            "Archive Projects\nTrue\n",
+            "diagnostic: false branch skipped\ntrue\n",
+        ]
+        for out in cases_one:
+            with mock.patch.object(
+                runner,
+                "run_grader_bash",
+                return_value={"status": "success", "output": out, "returncode": 0},
+            ):
+                score, err = runner.eval_bash_spec("192.0.2.10", grader_key, [["cmd", 100]])
+                self.assertEqual((score, err), (1, None), msg=f"unexpected result for {out!r}")
+
+        for malformed in ("not true\n", "trueish\n", "result: true\n", "", "   \n"):
+            with mock.patch.object(
+                runner,
+                "run_grader_bash",
+                return_value={"status": "success", "output": malformed, "returncode": 0},
+            ):
+                score, err = runner.eval_bash_spec("192.0.2.10", grader_key, [["cmd", 100]])
+                self.assertIsNone(score, msg=f"expected None for {malformed!r}")
+                self.assertIn("non-boolean output", err or "")

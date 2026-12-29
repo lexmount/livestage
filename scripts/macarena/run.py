@@ -3004,6 +3004,19 @@ def run_grader_bash(ip: str, grader_key: Path, script: str, timeout: float = 30)
     }
 
 
+def _parse_evaluator_bool(output: str) -> bool | None:
+    """Parse a strict boolean (`true`/`false`) from the final non-empty stdout line."""
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    if not lines:
+        return None
+    verdict = lines[-1].lower()
+    if verdict == "true":
+        return True
+    if verdict == "false":
+        return False
+    return None
+
+
 def eval_bash_spec(
     ip: str,
     grader_key: Path,
@@ -3041,7 +3054,14 @@ def eval_bash_spec(
                     f"Evaluator error ({status}, rc={rc}): {(error or output)[:240]}"
                 )
             continue
-        if "true" in output.strip().lower():
+        parsed = _parse_evaluator_bool(output)
+        if parsed is None:
+            if first_exec_error is None:
+                first_exec_error = (
+                    f"Evaluator produced non-boolean output: {(output or error).strip()[:240]}"
+                )
+            continue
+        if parsed:
             return 1, None
     if first_exec_error is not None:
         return None, first_exec_error
