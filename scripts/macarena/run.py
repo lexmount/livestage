@@ -21,6 +21,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -1004,6 +1005,13 @@ def _resolve_public_egress_ip(
     raise ValueError(f"No permitted public IPv4 address resolved for {host}")
 
 
+def _resolve_provider_ip(
+    hostname: str, blocked_nets: tuple[ipaddress.IPv4Network, ...]
+) -> str:
+    """Resolve the model provider hostname to a verified global IPv4 address at startup and dial time."""
+    return _resolve_public_egress_ip(hostname, blocked_nets)
+
+
 class _GuestEgressProxy:
     """Host-enforced domain & TLS-SNI allowlist proxy preventing guest-originated LLM inference."""
 
@@ -1030,12 +1038,13 @@ class _GuestEgressProxy:
         self._closed = False
         self._lock = threading.Lock()
         self._sockets: set[socket.socket] = set()
+        self._intake_sem = threading.BoundedSemaphore(128)
         self._sem = threading.BoundedSemaphore(16)
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listener.bind((bind_ip, 0))
-            listener.listen(16)
+            listener.listen(64)
         except BaseException:
             listener.close()
             raise
@@ -1116,8 +1125,9 @@ class _GuestEgressProxy:
 
     def _handle_client(self, client: socket.socket) -> None:
         upstream: socket.socket | None = None
+        tunnel_acquired = False
         try:
-            deadline = time.monotonic() + 5.0
+            deadline = time.monotonic() + 1.5
             raw = bytearray()
             while b"\r\n\r\n" not in raw:
                 rem = deadline - time.monotonic()
@@ -1144,7 +1154,7 @@ class _GuestEgressProxy:
 
             if method == "CONNECT":
                 host_part, sep, port_part = target.rpartition(":")
-                host_clean = host_part.strip().lower()
+                host_clean = host_part.strip().lower().rstrip(".")
                 if (
                     not sep
                     or port_part != "443"
@@ -1154,10 +1164,13 @@ class _GuestEgressProxy:
                     client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                     return
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                tls_deadline = time.monotonic() + 5.0
+                tls_deadline = time.monotonic() + 1.5
                 hello_records = self._read_tls_client_hello_records(client, tls_deadline)
                 if hello_records is None or _extract_tls_sni(hello_records) != host_clean:
                     return
+                if not self._sem.acquire(timeout=2.0):
+                    return
+                tunnel_acquired = True
                 upstream = self._dial_allowed_upstream(host_clean, 443)
                 upstream.sendall(hello_records)
                 client.settimeout(None)
@@ -1190,8 +1203,8 @@ class _GuestEgressProxy:
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                 return
             split = urllib.parse.urlsplit(target)
-            host_clean = (split.hostname or "").strip().lower()
-            host_hdr = hdrs.get("host", "").partition(":")[0].strip().lower()
+            host_clean = (split.hostname or "").strip().lower().rstrip(".")
+            host_hdr = hdrs.get("host", "").partition(":")[0].strip().lower().rstrip(".")
             if (
                 split.scheme.lower() != "http"
                 or split.port not in (None, 80)
@@ -1200,6 +1213,10 @@ class _GuestEgressProxy:
             ):
                 client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
                 return
+            if not self._sem.acquire(timeout=2.0):
+                client.sendall(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n")
+                return
+            tunnel_acquired = True
             rel_path = split.path or "/"
             if split.query:
                 rel_path = f"{rel_path}?{split.query}"
@@ -1225,7 +1242,9 @@ class _GuestEgressProxy:
             if upstream is not None:
                 self._untrack(upstream)
             self._untrack(client)
-            self._sem.release()
+            if tunnel_acquired:
+                self._sem.release()
+            self._intake_sem.release()
 
     def _accept_loop(self) -> None:
         while True:
@@ -1234,16 +1253,17 @@ class _GuestEgressProxy:
             except OSError:
                 break
             peer_ip = addr[0]
-            if peer_ip not in (self._expected_guest_ip, "127.0.0.1") or not self._sem.acquire(
-                blocking=False
-            ):
+            if peer_ip not in (
+                self._expected_guest_ip,
+                "127.0.0.1",
+            ) or not self._intake_sem.acquire(blocking=False):
                 with contextlib.suppress(OSError):
                     client.close()
                 continue
             try:
                 self._track(client)
             except OSError:
-                self._sem.release()
+                self._intake_sem.release()
                 break
             threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
 
@@ -4364,14 +4384,45 @@ class _TrialGateway:
 
     def _start_provider_proxy(self, provider_url: str, api_key: str) -> tuple[int, str]:
         parsed = urllib.parse.urlparse(provider_url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        if (
+            parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
             raise ValueError(f"Invalid model provider URL: {provider_url!r}")
-        host = parsed.hostname
+        host = parsed.hostname.strip().lower().rstrip(".")
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        blocked_nets = tuple(
+            ipaddress.IPv4Network(c.strip(), strict=False)
+            for c in (*DEFAULT_PRIVATE_IPV4_CIDRS, *discover_host_blocked_cidrs())
+        )
+        _ = _resolve_provider_ip(host, blocked_nets)
         base_path = parsed.path.rstrip("/") or ""
         self._provider_base_path = base_path
         use_tls = parsed.scheme == "https"
+        tls_context = ssl.create_default_context() if use_tls else None
         gateway = self
+
+        class _ValidatedHTTPConnection(http.client.HTTPConnection):
+            def connect(self) -> None:
+                verified_ip = _resolve_provider_ip(host, blocked_nets)
+                raw_sock = socket.create_connection((verified_ip, self.port), self.timeout)
+                self.sock = gateway._track(raw_sock)
+
+        class _ValidatedHTTPSConnection(http.client.HTTPSConnection):
+            def connect(self) -> None:
+                verified_ip = _resolve_provider_ip(host, blocked_nets)
+                raw_sock = socket.create_connection((verified_ip, self.port), self.timeout)
+                try:
+                    assert tls_context is not None
+                    wrapped = tls_context.wrap_socket(raw_sock, server_hostname=host)
+                except BaseException:
+                    raw_sock.close()
+                    raise
+                self.sock = gateway._track(wrapped)
 
         class ProxyHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -4530,7 +4581,9 @@ class _TrialGateway:
                 fwd_headers["Connection"] = "close"
                 if api_key:
                     fwd_headers["Authorization"] = f"Bearer {api_key}"
-                conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
+                conn_cls = (
+                    _ValidatedHTTPSConnection if use_tls else _ValidatedHTTPConnection
+                )
                 conn = conn_cls(host, port, timeout=gateway._timeout_s)
                 req_accepted = False
                 obs_status = 502
@@ -5930,9 +5983,9 @@ def resolve_profile(
     timeout_s: int | None,
 ) -> dict:
     profile_path = out_dir / "profile.json"
+    if profile_path.is_symlink():
+        raise ValueError("Invalid symlinked profile.json")
     if profile_path.is_file():
-        if profile_path.is_symlink():
-            raise ValueError("Invalid symlinked profile.json")
         saved = macarena.check_profile(json.loads(profile_path.read_bytes()))
         for key, given in (
             ("model", model),
@@ -5968,7 +6021,11 @@ def resolve_product(
     repository: str | None,
 ) -> dict:
     meta_path = out_dir / "products.json"
+    if meta_path.is_symlink():
+        raise ValueError("Invalid symlinked products.json")
     existing = json.loads(meta_path.read_bytes()) if meta_path.is_file() else {}
+    if not isinstance(existing, dict):
+        raise ValueError("Invalid products.json metadata")
     if product in existing:
         saved = existing[product]
         macarena.check_product_meta(product, saved)
@@ -6084,8 +6141,12 @@ def main(argv: list[str] | None = None):
                 args.product_repo,
             )
             plan_file = output / "plan.json"
+            if plan_file.is_symlink():
+                raise ValueError("Invalid symlinked plan.json")
             if plan_file.is_file():
                 saved_plan = json.loads(plan_file.read_bytes())
+                if not isinstance(saved_plan, dict):
+                    raise ValueError("Invalid plan.json metadata")
                 prods = list(saved_plan.get("products") or [])
                 if args.product not in prods:
                     prods.append(args.product)

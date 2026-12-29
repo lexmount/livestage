@@ -2374,6 +2374,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 mock.patch.object(runner, "PROXY_CLIENT_TIMEOUT_S", 0.35),
                 mock.patch.object(runner, "MAX_PROXY_CONCURRENT_REQS", 2),
                 mock.patch.object(runner, "MAX_GATEWAY_CONCURRENT_CONNS", 4),
+                mock.patch.object(runner, "_resolve_provider_ip", return_value="127.0.0.1"),
             ):
                 gw_profile = {
                     "model": "deepseek-v4.1-flash-1214",
@@ -2387,7 +2388,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 gw = runner._TrialGateway(
                     "127.0.0.1",
                     allow_cdp=False,
-                    provider_url=f"http://127.0.0.1:{up_port}/v1",
+                    provider_url=f"http://mock-provider.example:{up_port}/v1",
                     api_key="real-secret-token",
                     profile=gw_profile,
                     timeout_s=60,
@@ -5564,9 +5565,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                 by_id = {t["id"]: t for t in plan_data["trials"]}
                 with (
                     sandbox_patch,
+                    mock.patch.object(runner, "_resolve_provider_ip", return_value="127.0.0.1"),
                     mock.patch.dict(
                         os.environ,
-                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{prov_port}/v1"},
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://mock-provider.example:{prov_port}/v1"},
                     ),
                     mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
                     mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
@@ -5936,9 +5938,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                 by_id = {t["id"]: t for t in plan_data["trials"]}
                 with (
                     sandbox_patch,
+                    mock.patch.object(runner, "_resolve_provider_ip", return_value="127.0.0.1"),
                     mock.patch.dict(
                         os.environ,
-                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{up_port}/v1"},
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://mock-provider.example:{up_port}/v1"},
                     ),
                     mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
                     mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
@@ -6087,11 +6090,14 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                 # Oversized invalid model strings and repeated rejected requests MUST be bounded
                 # by MAX_PROVIDER_REQUESTS without unbounded memory or evidence growth.
-                with mock.patch.object(runner, "MAX_PROVIDER_REQUESTS", 3):
+                with (
+                    mock.patch.object(runner, "MAX_PROVIDER_REQUESTS", 3),
+                    mock.patch.object(runner, "_resolve_provider_ip", return_value="127.0.0.1"),
+                ):
                     cap_gw = runner._TrialGateway(
                         "127.0.0.1",
                         allow_cdp=False,
-                        provider_url=f"http://127.0.0.1:{up_port}/v1",
+                        provider_url=f"http://mock-provider.example:{up_port}/v1",
                         api_key="k",
                         profile=profile,
                         timeout_s=60,
@@ -6312,9 +6318,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                 by_id = {t["id"]: t for t in plan_data["trials"]}
                 with (
                     sandbox_patch,
+                    mock.patch.object(runner, "_resolve_provider_ip", return_value="127.0.0.1"),
                     mock.patch.dict(
                         os.environ,
-                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{prov_port}/v1"},
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://mock-provider.example:{prov_port}/v1"},
                     ),
                     mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
                     mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
@@ -6496,11 +6503,14 @@ class MacArenaInventoryTests(unittest.TestCase):
                 bomb_port = int(bomb_srv.server_address[1])
                 threading.Thread(target=bomb_srv.serve_forever, daemon=True).start()
                 try:
-                    with mock.patch.object(runner, "MAX_PROXY_RESPONSE_BYTES", 2048):
+                    with (
+                        mock.patch.object(runner, "MAX_PROXY_RESPONSE_BYTES", 2048),
+                        mock.patch.object(runner, "_resolve_provider_ip", return_value="127.0.0.1"),
+                    ):
                         bgw = runner._TrialGateway(
                             "127.0.0.1",
                             allow_cdp=False,
-                            provider_url=f"http://127.0.0.1:{bomb_port}/v1",
+                            provider_url=f"http://mock-provider.example:{bomb_port}/v1",
                             api_key="k",
                             profile=profile,
                             timeout_s=30,
@@ -7071,9 +7081,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                 by_id = {t["id"]: t for t in plan_data["trials"]}
                 with (
                     sandbox_patch,
+                    mock.patch.object(runner, "_resolve_provider_ip", return_value="127.0.0.1"),
                     mock.patch.dict(
                         os.environ,
-                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{flaky_port}/v1"},
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://mock-provider.example:{flaky_port}/v1"},
                     ),
                     mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
                     mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
@@ -7478,9 +7489,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                 by_id = {t["id"]: t for t in plan_data["trials"]}
                 with (
                     sandbox_patch,
+                    mock.patch.object(runner, "_resolve_provider_ip", return_value="127.0.0.1"),
                     mock.patch.dict(
                         os.environ,
-                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{llm_port}/v1"},
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://mock-provider.example:{llm_port}/v1"},
                     ),
                     mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
                     mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
@@ -8158,3 +8170,183 @@ class MacArenaInventoryTests(unittest.TestCase):
                 (bdir / "config.plist").write_bytes(plistlib.dumps(cfg))
                 with self.assertRaisesRegex(ValueError, pat):
                     runner.validate_utm_template(bdir)
+
+    def test_provider_public_ip_and_rebind_check_egress_connect_slots_and_metadata_symlinks(
+        self,
+    ) -> None:
+        import http.server
+        import socket
+        import threading
+        import urllib.error
+
+        runner = _load_runner()
+        prof = {
+            "model": "deepseek-v4.1-flash-1214",
+            "reasoning_effort": "high",
+            "max_turns": 60,
+            "timeout_s": 60,
+        }
+
+        # 1) Symlinked products.json and profile.json MUST fail closed with ValueError.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            out_dir = root / "out"
+            out_dir.mkdir()
+            ext_prods = root / "attacker_products.json"
+            ext_prods.write_text(
+                json.dumps(
+                    {
+                        "openjiuwen": {
+                            "name": "Hijacked",
+                            "revision": "41f28a14943074793dea3c267b9be704c22058ad",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (out_dir / "products.json").symlink_to(ext_prods)
+            with self.assertRaisesRegex(ValueError, "symlinked products.json"):
+                runner.resolve_product(out_dir, "openjiuwen", None, None, None)
+
+            ext_prof = root / "attacker_profile.json"
+            ext_prof.write_text(json.dumps(prof), encoding="utf-8")
+            (out_dir / "profile.json").symlink_to(ext_prof)
+            with self.assertRaisesRegex(ValueError, "symlinked profile.json"):
+                runner.resolve_profile(
+                    out_dir, model=None, reasoning_effort=None, max_turns=None, timeout_s=None
+                )
+
+        # 2) _TrialGateway rejects loopback, private, link-local, userinfo, and DNS-rebinding
+        #    provider URLs before any credentials are forwarded to an internal target.
+        canary_auth: list[str] = []
+
+        class InternalCanary(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                canary_auth.append(self.headers.get("Authorization") or "")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        canary_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), InternalCanary)
+        canary_port = int(canary_srv.server_address[1])
+        threading.Thread(target=canary_srv.serve_forever, daemon=True).start()
+        try:
+            for bad_url in (
+                f"http://127.0.0.1:{canary_port}/v1",
+                f"http://169.254.169.254:{canary_port}/v1",
+                f"http://192.168.64.1:{canary_port}/v1",
+                "https://user:pass@api.example.com/v1",
+                "https://api.example.com/v1?leak=1",
+            ):
+                with self.assertRaises(ValueError):
+                    runner._TrialGateway(
+                        "127.0.0.1",
+                        allow_cdp=False,
+                        provider_url=bad_url,
+                        api_key="SENSITIVE-MODEL-KEY",
+                        profile=prof,
+                    )
+
+            # Simulate DNS rebinding: resolves to public IP 93.184.216.34 at gateway init,
+            # then rebinds to 127.0.0.1 at connection time when forwarding a valid request!
+            rebind_ips = iter(["93.184.216.34", "127.0.0.1"])
+            real_gai = socket.getaddrinfo
+
+            def fake_gai(host, port, *args, **kwargs):
+                if host == "rebind.provider.example":
+                    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (next(rebind_ips), 0))]
+                return real_gai(host, port, *args, **kwargs)
+
+            with mock.patch.object(runner.socket, "getaddrinfo", side_effect=fake_gai):
+                rebind_gw = runner._TrialGateway(
+                    "127.0.0.1",
+                    allow_cdp=False,
+                    provider_url=f"http://rebind.provider.example:{canary_port}/v1",
+                    api_key="SENSITIVE-MODEL-KEY",
+                    profile=prof,
+                )
+                try:
+                    assert rebind_gw.api_port is not None
+                    req_b = json.dumps(
+                        {
+                            "model": prof["model"],
+                            "reasoning_effort": prof["reasoning_effort"],
+                            "messages": [],
+                        }
+                    ).encode("utf-8")
+                    req = runner.urllib.request.Request(
+                        f"http://127.0.0.1:{rebind_gw.api_port}/v1/chat/completions",
+                        data=req_b,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Authorization": f"Bearer {rebind_gw.proxy_auth_token}",
+                        },
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as he:
+                        runner._NO_PROXY.open(req, timeout=5)
+                    self.assertEqual(he.exception.code, 502)
+                finally:
+                    rebind_gw.close()
+            self.assertEqual(canary_auth, [])
+        finally:
+            canary_srv.shutdown()
+            canary_srv.server_close()
+
+        # 3) 20 concurrent stalled pre-SNI CONNECT connections MUST NOT exhaust the 16 active
+        #    upstream egress slots for legitimate guest requests!
+        class OkHTTP(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"allowlisted-ok")
+
+        ok_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), OkHTTP)
+        ok_port = int(ok_srv.server_address[1])
+        threading.Thread(target=ok_srv.serve_forever, daemon=True).start()
+        eg_proxy = runner._GuestEgressProxy(
+            bind_ip="127.0.0.1",
+            expected_guest_ip="127.0.0.1",
+            allowed_hosts=("example.com",),
+        )
+        stalled_socks: list[socket.socket] = []
+        try:
+            def fake_dial(hostname: str, port: int) -> socket.socket:
+                s = socket.create_connection(("127.0.0.1", ok_port), timeout=3.0)
+                return eg_proxy._track(s)
+
+            with mock.patch.object(eg_proxy, "_dial_allowed_upstream", side_effect=fake_dial):
+                for _ in range(20):
+                    st = socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=2.0)
+                    stalled_socks.append(st)
+                    st.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                    self.assertIn("200", st.recv(256).decode("latin-1", errors="replace"))
+                    # Hold socket open without sending TLS ClientHello!
+
+                # Legitimate allowlisted HTTP GET succeeds immediately despite 20 stalled CONNECTs!
+                with socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=2.0) as good:
+                    good.sendall(
+                        b"GET http://example.com/pkg HTTP/1.1\r\nHost: example.com\r\n\r\n"
+                    )
+                    good.settimeout(2.0)
+                    chunks = []
+                    while True:
+                        part = good.recv(1024)
+                        if not part:
+                            break
+                        chunks.append(part)
+                    resp_text = b"".join(chunks).decode("latin-1", errors="replace")
+                    self.assertIn("200", resp_text)
+                    self.assertIn("allowlisted-ok", resp_text)
+        finally:
+            for st in stalled_socks:
+                st.close()
+            eg_proxy.close()
+            ok_srv.shutdown()
+            ok_srv.server_close()
