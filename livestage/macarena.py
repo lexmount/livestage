@@ -329,6 +329,11 @@ def pending(
     seen_traces = set()
     for uid in selected:
         folder = runs_root / product / uid
+        attempt_file = folder / "attempt.json"
+        if attempt_file.exists() or attempt_file.is_symlink():
+            raise ValueError(
+                f"Unfinalized established attempt for {product} {uid}; refusing automatic retry"
+            )
         file = folder / "result.json"
         if not file.exists():
             todo.append(uid)
@@ -348,6 +353,10 @@ def pending(
         if saved.get("status") == "infra_failed":
             todo.append(uid)
             continue
+        if saved.get("status") == "post_action_failed":
+            raise ValueError(
+                f"Post-action capture or grading failed for {product} {uid}; refusing automatic retry"
+            )
         saved_profile = check_profile(saved.get("profile"))
         saved_meta = saved.get("product_meta")
         check_product_meta(product, saved_meta)

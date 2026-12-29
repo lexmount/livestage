@@ -65,6 +65,20 @@ _SYSTEM_METADATA_LITERALS = (
 
 class InfraBootstrapError(RuntimeError):
     """Raised for VM setup or pre-action provider failures that may be retried on resume."""
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp_path.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
 _FORBIDS_CDP = re.compile(
     r"\b(?:do not|don['’]t|never|must not|cannot|without)\b[^.;\n]{0,160}"
     r"\b(?:dev(?:eloper)?[ -]?tools?|devtools|cdp|chrome devtools protocol)\b",
@@ -330,26 +344,49 @@ def build_seatbelt_policy(
     ports = sorted({22, 443, 5000, 9222, *(p for p in extra_tcp_ports if 1 <= int(p) <= 65535)})
     tcp_rules = "\n  ".join(f'(remote tcp "*:{port}")' for port in ports)
 
-    # Deny setpgid (82) and setsid (147) so no child can detach from the trial process group,
-    # deny all writes outside sbox, deny all file reads except system and declared runtime roots,
-    # and restrict outbound network to DNS, local IPC, guest ports and HTTPS/API ports.
+    # True default-deny Seatbelt profile: blocks host AppleEvents/osascript, host app launch,
+    # unlisted Mach services, session detachment (setpgid=82, setsid=147), writes outside sbox,
+    # reads outside system/runtime roots, and outbound network outside guest/API ports.
     return (
         "(version 1)\n"
-        "(allow default)\n"
+        "(deny default)\n"
+        "(deny appleevent-send)\n"
+        "(allow process-fork)\n"
+        "(allow process-exec)\n"
+        "(deny process-exec\n"
+        '  (literal "/usr/bin/osascript")\n'
+        '  (literal "/usr/bin/open")\n'
+        '  (literal "/usr/bin/automator")\n'
+        '  (literal "/usr/bin/shortcuts")\n'
+        '  (subpath "/Applications/UTM.app"))\n'
         "(deny syscall-unix (syscall-number 82) (syscall-number 147))\n"
-        "(deny file-write*)\n"
+        "(allow signal (target same-sandbox))\n"
+        "(allow process-info* (target same-sandbox))\n"
+        "(allow sysctl-read)\n"
+        "(allow mach-lookup\n"
+        '  (global-name "com.apple.system.logger")\n'
+        '  (global-name "com.apple.system.notification_center")\n'
+        '  (global-name "com.apple.system.opendirectoryd.libinfo")\n'
+        '  (global-name "com.apple.trustd")\n'
+        '  (global-name "com.apple.trustd.agent")\n'
+        '  (global-name "com.apple.SecurityServer")\n'
+        '  (global-name "com.apple.dnssd.service"))\n'
+        "(allow file-ioctl\n"
+        '  (literal "/dev/null")\n'
+        '  (literal "/dev/zero")\n'
+        '  (literal "/dev/random")\n'
+        '  (literal "/dev/urandom")\n'
+        '  (literal "/dev/dtracehelper"))\n'
         "(allow file-write*\n"
         f"  (subpath {_sbpl_quote(sbox)})\n"
         '  (literal "/dev/null")\n'
         '  (literal "/dev/zero")\n'
         '  (literal "/dev/dtracehelper"))\n'
-        "(deny file-read*)\n"
         f"(allow file-read-metadata\n  {meta_rules})\n"
         '(allow file-read*\n  (literal "/")\n'
         f"  {sys_read_rules}\n"
         f"  {runtime_read_rules})\n"
         f"(deny file-read*\n  {deny_final_rules})\n"
-        "(deny network*)\n"
         '(allow network-bind (local ip "localhost:*"))\n'
         "(allow network-outbound\n"
         '  (remote unix-socket (path-literal "/private/var/run/mDNSResponder"))\n'
@@ -533,12 +570,13 @@ def invoke_adapter(
         if staged_out.is_file() and not staged_out.is_symlink():
             staged_bytes = staged_out.read_bytes()
 
-    salvaged: dict = {}
+    decoded_dict: dict | None = None
     if staged_bytes is not None:
         with contextlib.suppress(OSError, ValueError):
             loaded = json.loads(staged_bytes)
             if isinstance(loaded, dict):
-                salvaged = loaded
+                decoded_dict = loaded
+    salvaged: dict = decoded_dict or {}
 
     if timed_out:
         elapsed_ms = max(wall_ms, timeout_s * 1000 + 1)
@@ -560,25 +598,34 @@ def invoke_adapter(
 
     # Only an explicit pre-action bootstrap/provider failure (0 turns, 0 actions) is retryable.
     if (
-        salvaged.get("status") == "infra_failed"
-        and _nonneg_int(salvaged.get("turns")) == 0
-        and _nonneg_int(salvaged.get("actions")) == 0
+        decoded_dict is not None
+        and decoded_dict.get("status") == "infra_failed"
+        and _nonneg_int(decoded_dict.get("turns")) == 0
+        and _nonneg_int(decoded_dict.get("actions")) == 0
     ):
-        reason = str(salvaged.get("error") or _read_bounded_tail(log_file) or "bootstrap failure")
+        reason = str(
+            decoded_dict.get("error") or _read_bounded_tail(log_file) or "bootstrap failure"
+        )
         raise InfraBootstrapError(f"Pre-action adapter bootstrap failure: {reason[:240]}")
 
-    if staged_bytes is not None and _valid_structured_output(
-        salvaged, max_turns=max_turns, returncode=0 if returncode is None else returncode
+    if (
+        staged_bytes is not None
+        and decoded_dict is not None
+        and _valid_structured_output(
+            decoded_dict,
+            max_turns=max_turns,
+            returncode=0 if returncode is None else returncode,
+        )
     ):
         output_file.write_bytes(staged_bytes)
-        reported_ms = salvaged.get("elapsed_ms")
+        reported_ms = decoded_dict.get("elapsed_ms")
         actual_ms = max(wall_ms, reported_ms) if reported_ms is not None else wall_ms
         over_budget = (
             actual_ms > timeout_s * 1000
-            or salvaged.get("status") == "timeout"
-            or bool(salvaged.get("timed_out"))
+            or decoded_dict.get("status") == "timeout"
+            or bool(decoded_dict.get("timed_out"))
         )
-        return {**salvaged, "elapsed_ms": actual_ms, "timed_out": over_budget}
+        return {**decoded_dict, "elapsed_ms": actual_ms, "timed_out": over_budget}
 
     # Any other crash, nonzero exit, or missing/malformed result during an established trial
     # is preserved as a terminal failed (or timed-out) product attempt, never infra_failed.
@@ -642,11 +689,18 @@ def run_single_trial(
 
     folder = runs_root / product / uid
     folder.mkdir(parents=True, exist_ok=True)
+    attempt_file = folder / "attempt.json"
+    res_file = folder / "result.json"
+    if attempt_file.exists() or attempt_file.is_symlink():
+        raise RuntimeError(
+            f"Unfinalized established attempt exists for {product} {uid}; refusing automatic retry"
+        )
     stamp = f"attempt-{int(time.time() * 1000)}"
     trace_dir = folder / stamp
     trace_dir.mkdir(parents=True, exist_ok=True)
     clone_name = f"livestage-{uid[:8]}-{os.getpid()}"
     ip = ""
+    attempt_established = False
 
     try:
         with file_lock(work / "utm_clone.lock"):
@@ -713,20 +767,51 @@ def run_single_trial(
 
         (trace_dir / "start.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
         cdp_url = probe_guest_cdp(ip, trial_spec["prompt"])
-        agent_out = invoke_adapter(
-            adapter_cmd,
+
+        # Persist a durable marker before launching the product adapter so an interrupted or
+        # post-action-failed attempt can never appear unrun or silently receive a fresh retry.
+        attempt_doc = dict(
+            release=macarena.EDITION,
             product=product,
             product_meta=product_meta,
             profile=profile,
-            task_id=uid,
-            instruction=trial_spec["prompt"],
-            guest_ip=ip,
-            guest_key=guest_key,
-            guest_cdp=cdp_url,
-            trace_dir=trace_dir,
-            protected_roots=(upstream, work, runs_root.parent, runs_root),
-            adapter_roots=adapter_roots,
+            id=uid,
+            category=trial_spec["category"],
+            task_sha256=trial_spec["sha256"],
+            trace_dir=stamp,
+            state="established",
         )
+        _atomic_write_bytes(
+            attempt_file,
+            (json.dumps(attempt_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+        )
+        if res_file.is_file():
+            with contextlib.suppress(OSError, ValueError):
+                if json.loads(res_file.read_bytes()).get("status") == "infra_failed":
+                    res_file.unlink()
+        attempt_established = True
+
+        try:
+            agent_out = invoke_adapter(
+                adapter_cmd,
+                product=product,
+                product_meta=product_meta,
+                profile=profile,
+                task_id=uid,
+                instruction=trial_spec["prompt"],
+                guest_ip=ip,
+                guest_key=guest_key,
+                guest_cdp=cdp_url,
+                trace_dir=trace_dir,
+                protected_roots=(upstream, work, runs_root.parent, runs_root),
+                adapter_roots=adapter_roots,
+            )
+        except InfraBootstrapError:
+            attempt_established = False
+            with contextlib.suppress(OSError):
+                attempt_file.unlink()
+            raise
+
         (trace_dir / "final.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
 
         over_budget = bool(agent_out.get("timed_out"))
@@ -778,9 +863,29 @@ def run_single_trial(
             trial=trial,
         )
         encoded = (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        (trace_dir / "result.json").write_bytes(encoded)
-        (folder / "result.json").write_bytes(encoded)
+        _atomic_write_bytes(trace_dir / "result.json", encoded)
+        _atomic_write_bytes(res_file, encoded)
+        with contextlib.suppress(OSError):
+            attempt_file.unlink()
     except Exception as exc:  # noqa: BLE001
+        if attempt_established:
+            post_fail = dict(
+                release=macarena.EDITION,
+                product=product,
+                product_meta=product_meta,
+                profile=profile,
+                id=uid,
+                category=trial_spec["category"],
+                task_sha256=trial_spec["sha256"],
+                trace_dir=stamp,
+                status="post_action_failed",
+                error=str(exc)[:500],
+            )
+            _atomic_write_bytes(
+                res_file,
+                (json.dumps(post_fail, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            )
+            raise
         fail_rec = dict(
             release=macarena.EDITION,
             product=product,
@@ -790,15 +895,14 @@ def run_single_trial(
             status="infra_failed",
             error=str(exc)[:500],
         )
-        res_file = folder / "result.json"
         can_write_fail = not res_file.is_file()
         if not can_write_fail:
             with contextlib.suppress(OSError, ValueError):
                 can_write_fail = json.loads(res_file.read_bytes()).get("status") == "infra_failed"
         if can_write_fail:
-            res_file.write_text(
-                json.dumps(fail_rec, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
+            _atomic_write_bytes(
+                res_file,
+                (json.dumps(fail_rec, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
             )
         raise
     finally:

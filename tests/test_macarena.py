@@ -565,8 +565,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                 protected_roots=(upstream, work, output),
                 real_home=home,
             )
-            self.assertIn("(deny file-write*)", policy)
-            self.assertIn("(deny file-read*)", policy)
+            self.assertIn("(deny default)", policy)
+            self.assertIn("(deny appleevent-send)", policy)
             self.assertIn("(deny syscall-unix (syscall-number 82) (syscall-number 147))", policy)
             self.assertIn(f'(subpath "{home / ".ssh"}")', policy)
 
@@ -660,6 +660,26 @@ class MacArenaInventoryTests(unittest.TestCase):
                 "    pass\n"
                 "finally:\n"
                 "    sock.close()\n"
+                "import ctypes, ctypes.util, subprocess\n"
+                "for host_cmd in (['/usr/bin/osascript', '-e', 'tell application \"System Events\" to count processes'], ['/usr/bin/open', '-a', 'Finder']):\n"
+                "    try:\n"
+                "        r = subprocess.run(host_cmd, capture_output=True)\n"
+                "        assert r.returncode != 0, f'Sandbox permitted {host_cmd[0]}'\n"
+                "    except PermissionError:\n"
+                "        pass\n"
+                "objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library('objc'))\n"
+                "ctypes.cdll.LoadLibrary('/System/Library/Frameworks/Foundation.framework/Foundation')\n"
+                "objc.objc_getClass.restype = ctypes.c_void_p\n"
+                "objc.sel_registerName.restype = ctypes.c_void_p\n"
+                "msg_s = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(('objc_msgSend', objc))\n"
+                "msg_0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))\n"
+                "msg_1 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))\n"
+                "msg_e = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(('objc_msgSend', objc))\n"
+                "src = msg_s(objc.objc_getClass(b'NSString'), objc.sel_registerName(b'stringWithUTF8String:'), b'tell application \"System Events\" to count processes')\n"
+                "script = msg_1(msg_0(objc.objc_getClass(b'NSAppleScript'), objc.sel_registerName(b'alloc')), objc.sel_registerName(b'initWithSource:'), src)\n"
+                "ae_err = ctypes.c_void_p()\n"
+                "ae_res = msg_e(script, objc.sel_registerName(b'executeAndReturnError:'), ctypes.byref(ae_err))\n"
+                "assert not ae_res and bool(ae_err.value), 'Sandbox permitted in-process NSAppleScript AppleEvent'\n"
                 "assert os.environ['HOME'] != str(pathlib.Path(" + repr(str(real_home)) + "))\n"
                 "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
                 "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
@@ -690,7 +710,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 trace_dir=trace,
                 protected_roots=(upstream, work, output),
             )
-            self.assertEqual(res["status"], "completed")
+            self.assertEqual(res["status"], "completed", res.get("error"))
             self.assertTrue((trace / "agent_result.json").is_file())
             self.assertFalse((output / "tamper.json").exists())
 
@@ -699,7 +719,16 @@ class MacArenaInventoryTests(unittest.TestCase):
 
         runner = _load_runner()
         items = macarena.inventory()
-        t_detach, t_exit_fail, t_crash, t_bootstrap = items[0], items[1], items[2], items[3]
+        (
+            t_detach,
+            t_exit_fail,
+            t_crash,
+            t_bootstrap,
+            t_bad_json,
+            t_non_obj,
+            t_post_fail,
+            t_interrupted,
+        ) = items[:8]
         profile = dict(
             model="deepseek-v4.1-flash-1214",
             reasoning_effort="high",
@@ -732,7 +761,16 @@ class MacArenaInventoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             upstream = root / "upstream"
-            for target in (t_detach, t_exit_fail, t_crash, t_bootstrap):
+            for target in (
+                t_detach,
+                t_exit_fail,
+                t_crash,
+                t_bootstrap,
+                t_bad_json,
+                t_non_obj,
+                t_post_fail,
+                t_interrupted,
+            ):
                 tfile = upstream / target["path"]
                 tfile.parent.mkdir(parents=True, exist_ok=True)
                 tfile.write_text(
@@ -818,6 +856,26 @@ class MacArenaInventoryTests(unittest.TestCase):
             )
             boot_script.chmod(0o755)
 
+            # 5) Zero-exit adapter writing malformed JSON.
+            bad_json_script = bin_dir / "bad_json.py"
+            bad_json_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text('{malformed json')\n",
+                encoding="utf-8",
+            )
+            bad_json_script.chmod(0o755)
+
+            # 6) Zero-exit adapter writing non-object JSON ([] / null).
+            non_obj_script = bin_dir / "non_obj.py"
+            non_obj_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text('[1, 2, 3]')\n",
+                encoding="utf-8",
+            )
+            non_obj_script.chmod(0o755)
+
             if not Path("/usr/bin/sandbox-exec").is_file():
                 stub_sb = bin_dir / "stub-sandbox.sh"
                 stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
@@ -834,10 +892,13 @@ class MacArenaInventoryTests(unittest.TestCase):
                 return real_run(cmd, *args, **kwargs)
 
             checked_worker_before_eval = False
+            fail_final_screenshot = False
 
             def fake_http(ip, endpoint, payload=None, timeout=30.0):
                 nonlocal checked_worker_before_eval
                 if endpoint == "/screenshot":
+                    if fail_final_screenshot:
+                        raise OSError("guest screenshot failed after adapter actions")
                     return b"png"
                 if endpoint == "/run_bash_script":
                     detach_folder = runs_root / "openjiuwen" / t_detach["id"]
@@ -865,6 +926,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                     (t_detach["id"], detach_script),
                     (t_exit_fail["id"], exit_fail_script),
                     (t_crash["id"], crash_script),
+                    (t_bad_json["id"], bad_json_script),
+                    (t_non_obj["id"], non_obj_script),
                 ):
                     runner.run_single_trial(
                         upstream=upstream,
@@ -892,6 +955,36 @@ class MacArenaInventoryTests(unittest.TestCase):
                         adapter_cmd=str(boot_script),
                     )
 
+                # Post-action screenshot failure after an established attempt must NOT write
+                # infra_failed or permit an automatic retry on resume.
+                shot_calls = 0
+
+                def fail_second_shot(ip, endpoint, payload=None, timeout=30.0):
+                    nonlocal shot_calls
+                    if endpoint == "/screenshot":
+                        shot_calls += 1
+                        if shot_calls >= 2:
+                            raise OSError("post-action screenshot disconnect")
+                        return b"png"
+                    return json.dumps({"status": "success", "output": "false", "returncode": 0}).encode()
+
+                with (
+                    mock.patch.object(runner, "guest_http", side_effect=fail_second_shot),
+                    self.assertRaisesRegex(OSError, "post-action screenshot"),
+                ):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[t_post_fail["id"]],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(exit_fail_script),
+                    )
+
             self.assertTrue(checked_worker_before_eval)
             r_exit = json.loads(
                 (runs_root / "openjiuwen" / t_exit_fail["id"] / "result.json").read_bytes()
@@ -907,18 +1000,59 @@ class MacArenaInventoryTests(unittest.TestCase):
             self.assertEqual(r_crash["trial"]["turns"], 2)
             self.assertEqual(r_crash["trial"]["actions"], 5)
 
+            for bad_uid in (t_bad_json["id"], t_non_obj["id"]):
+                r_bad = json.loads(
+                    (runs_root / "openjiuwen" / bad_uid / "result.json").read_bytes()
+                )
+                self.assertEqual(r_bad["trial"]["status"], "failed")
+                self.assertEqual(r_bad["trial"]["score"], 0)
+
+            r_post = json.loads(
+                (runs_root / "openjiuwen" / t_post_fail["id"] / "result.json").read_bytes()
+            )
+            self.assertEqual(r_post["status"], "post_action_failed")
+            self.assertTrue((runs_root / "openjiuwen" / t_post_fail["id"] / "attempt.json").is_file())
+
+            # Simulate process interruption right after adapter launch (durable attempt.json only).
+            interrupted_dir = runs_root / "openjiuwen" / t_interrupted["id"]
+            interrupted_dir.mkdir(parents=True, exist_ok=True)
+            (interrupted_dir / "attempt.json").write_text('{"state":"established"}\n', encoding="utf-8")
+
             r_boot = json.loads(
                 (runs_root / "openjiuwen" / t_bootstrap["id"] / "result.json").read_bytes()
             )
             self.assertEqual(r_boot["status"], "infra_failed")
+            self.assertFalse(
+                (runs_root / "openjiuwen" / t_bootstrap["id"] / "attempt.json").exists()
+            )
 
-            # Resume preserves both failed/crashed product trials and retries ONLY bootstrap failure.
+            # Resume preserves completed/failed/crashed/malformed-output product trials and
+            # retries ONLY the pre-action bootstrap failure.
             todo = macarena.pending(
                 plan_data,
                 runs_root,
                 "openjiuwen",
-                [t_detach["id"], t_exit_fail["id"], t_crash["id"], t_bootstrap["id"]],
+                [
+                    t_detach["id"],
+                    t_exit_fail["id"],
+                    t_crash["id"],
+                    t_bad_json["id"],
+                    t_non_obj["id"],
+                    t_bootstrap["id"],
+                ],
                 profile=profile,
                 product_meta=product_meta,
             )
             self.assertEqual(todo, [t_bootstrap["id"]])
+
+            # Both post-action failures and interrupted established attempts refuse automatic retry.
+            for blocked_uid in (t_post_fail["id"], t_interrupted["id"]):
+                with self.assertRaisesRegex(ValueError, "refusing automatic retry"):
+                    macarena.pending(
+                        plan_data,
+                        runs_root,
+                        "openjiuwen",
+                        [blocked_uid],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
