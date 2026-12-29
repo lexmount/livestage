@@ -1,61 +1,65 @@
-# Which settings produced a score?
+# Freefall evaluation settings
 
-The [published comparison](https://yours.lexmount.cn/artifact-site/s/yIKQMdPi634m)
-uses Freefall 0.3.1. Its [source defaults](https://github.com/walidboulanouar/freefall/blob/88520b21c6afdb85ad616d3486ca6cf988a40eeb/src/freefall/config.py)
-select Haiku 5.5 for planning and Luna for structured decisions. LiveStage used
-Luna for both. The account ran out of Gemini Live 1 quota before the voice
-tests finished. All three published voice scores use Gemini 4 Live.
+LiveStage lists Freefall once per benchmark. A change to the model, budget or
+adapter creates a new result version under the same method ID, `freefall`.
+Choose the configuration before scoring and keep the entire run, including
+failures. Never combine the best trials from different configurations.
 
-Run `livestage reproduce PATH_TO_SITE EMPTY_OUTPUT_PATH` with the installed
-controller. Each entry in `summary.json` contains the settings for that
-benchmark. The report and dashboard use the same data. The comparison file's
-SHA-256 binds this description to the reviewed results. An older result or a
-new revision cannot inherit it by sharing the same product name.
+## Next comparison
 
-## Which results carry over?
+[Proposed settings](next-run.json) start from [Freefall 0.4.0](https://github.com/walidboulanouar/freefall/blob/e2644207c196d70f737a4a4260e30a34baefe470/src/freefall/config.py).
+Apply the Freefall overrides first and then the benchmark budget.
 
-| Evidence | Use |
-| --- | --- |
-| Published Skydive and Freefall scores | Keep the original reports. Reuse Skydive on unchanged protocols with the original build label. |
-| OSWorld v2.1 | Retain the 108 tasks and grading inputs. A local Ubuntu controller, new time budget or new display path requires a separate result. Skydive saw action snapshots in the published run. |
-| macOSWorld | Archive the 217 results. MacArena has different tasks and grading. |
-| Game Bench | The publisher's Chinese run cannot stand in for an English run. Match edition, language, seed and controls. |
-| Lex-Freefall 0.3.2 | The 84 Cekura and 498 action trials used GPT-Realtime 2.1. The 400 audio trials used Gemini 4 Live. Keep the latter separate from any Realtime comparison. |
-| New Freefall builds | Reuse task lists, clips and verified assets. Score each changed profile separately. A failed task alone never warrants a retry. |
+| Setting | Upstream default | Selected for LiveStage |
+| --- | --- | --- |
+| Planner | GPT-6.1 Terra via OpenRouter | GPT-6.1 Terra via Token VA Responses |
+| Structured decisions | GPT-6 Luna | GPT-6 Luna via OpenAI Decisions |
+| Voice interaction | Gemini Live 1 | GPT-Realtime 2.1 on all three voice tests |
+| Spoken web instructions | GPT-4o mini Transcribe | Same |
+| Capture | 4 FPS, one frame per turn | Same, subject to task restrictions |
+| Output per planning call | 600 tokens | 600 for MiniWoB++, 4,096 for OSWorld, MacArena and Game Bench |
+| Execution | Dry run and confirmations on | Actions enabled in disposable guests, confirmations off, risk checks on |
 
-## Proposed comparison
+These are proposed benchmark settings. The pinned 0.3.x launchers do not
+implement the 0.4.0 profile. Check the resolved model and endpoint for every
+role on a non-scored fixture. Use separate credentials for the planner and
+Decisions. Verify actual audio output, guest input and grading before scoring.
+Stop on a missing route, quota error or unexpected model. Keep the installed
+personal app unchanged.
 
-[Machine-readable settings](next-run.json) describe a proposed experiment.
-The existing 0.3.1 and 0.3.2 commands still run their pinned workers. The
-[0.4.0 defaults](https://github.com/walidboulanouar/freefall/blob/e2644207c196d70f737a4a4260e30a34baefe470/src/freefall/config.py)
-apply before the shared overrides, the method overrides and finally the
-benchmark budgets. Only Lex-Freefall gets the per-task planning token changes.
-The 4,096 ceiling gives desktop plans more room while keeping the short web
-task budget fixed. It is a candidate to test on independent calibration tasks.
-A voice session uses one live model throughout. Transcription is for spoken
-web instructions. Decisions answer structured questions about risk and progress.
+## OSWorld v2.1
 
-The benchmark runs actions in disposable guests. Both variants keep fast
-risk checks and disable interactive confirmation there. These are LiveStage
-settings. The vendor ships with dry run and confirmations enabled. Do not
-apply these overrides to a personal desktop.
+Compare mean partial credit and full credit separately on all 108 tasks.
+The [CUA report](https://github.com/lexmount/lexmount-CUA/blob/605fff0d197c0a747cd721871f56b1f5f0d7d8c6/docs/eval_reports/2e4f752-eval-report.md)
+reports 75.16% mean credit and 37.96% full credit with upstream graders.
+Its 76.58% mean includes changes to three graders. Use the upstream score as
+the reference. Disclose judge and simulator models, network access, allowed
+tools and the unit behind each step count.
 
-Before scoring, pin the Skydive build, integrate the 0.4.0 worker, and verify
-each route separately using a non-scored fixture. A successful Responses
-request cannot validate Decisions, transcription or Realtime. Keep credentials
-separate. Check the resolved model, nonempty output, audio playback, guest
-input and grading. Stop the affected lane on a failed probe. For MacArena,
-use the reviewed runner and verify all three adapters against one pristine
-guest. Count elapsed task time across phases. Record the actual build and
-effective overrides alongside each result and start a separate output directory
-whenever these change.
+Before a full run, verify the task and asset hashes, guest image, instruction
+delivery, application dependencies, simulator, network policy (82 offline and
+26 online) and grader revisions. Check both successful and failed fixtures.
+Verify the one-hour deadline across phases. Count planner turns and delivered
+actions separately. A turn can contain several actions. Freefall should run
+on the Ubuntu host with direct guest input. Check live display delivery on
+both products, except task 050. Record the Skydive build. A pass on a fixture
+establishes that the adapter works, without predicting a product score.
 
-## Capture
+## Evidence and reuse
 
-Live OSWorld phases keep initial, action and terminal frames, timing and hashes.
-On errors the runner saves the last available frame. Task 050 stays on its
-restricted path. Select examples with `OSWORLD_RECORD_VIDEO=1` and explicit
-task IDs in a separate output directory. The Game Bench CLI accepts
-`--record-video` for a session. Skydive saves each terminal game banner.
-Freefall saves the session end screen. The speech stop test still requires
-audio evidence. Keep raw recordings and screenshots private.
+Run `livestage reproduce PATH_TO_SITE NEW_OUTPUT_PATH` for the reviewed 0.3.1
+comparison. The bilingual report and site read the same per-result settings.
+The comparison digest ties these settings to the measured release.
+
+Retain Skydive results with unchanged protocols and the recorded build.
+Archive macOSWorld separately from MacArena. Keep Game Bench language, edition
+and seed consistent. The 0.3.2 action trials used GPT-Realtime 2.1, while the
+400 stop trials used Gemini 4 Live. Those sessions belong to their original
+configurations. Reuse verified tasks, clips and assets across releases.
+Resume missing cases only within the same configuration.
+
+Live OSWorld phases retain grading images, terminal frames, timing and hashes.
+On error the runner saves the last available frame. To record selected examples
+set `OSWORLD_RECORD_VIDEO=1` and pass explicit IDs in a separate directory.
+Game Bench accepts `--record-video` for a session. Keep audio for speech stop
+measurement and keep private evidence off the public site.

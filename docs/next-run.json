@@ -22,11 +22,6 @@
       "dry_run": true
     }
   },
-  "shared_freefall_overrides": {
-    "provider": "openai:gpt-6.1-terra",
-    "dry_run": false,
-    "confirmations": false
-  },
   "routes": {
     "planner": {"api": "responses", "provider": "token_va", "model": "lex-openai/gpt-6.1-terra"},
     "decider": {"api": "decisions", "provider": "openai", "model": "gpt-6-luna"},
@@ -35,14 +30,20 @@
   },
   "methods": {
     "skydive": {"build": null, "models": "internal"},
-    "freefall": {"overrides": {}},
-    "lex-freefall": {"overrides": {"live_provider": "openai-realtime:gpt-realtime-2.1"}}
+    "freefall": {
+      "overrides": {
+        "provider": "openai:gpt-6.1-terra",
+        "live_provider": "openai-realtime:gpt-realtime-2.1",
+        "dry_run": false,
+        "confirmations": false
+      }
+    }
   },
   "benchmarks": {
-    "osworld-v21": {"tasks": 108, "seconds_per_task": 3600, "no_live_capture": ["050"], "freefall_turns": 500, "lex_max_tokens": 4096},
-    "macarena": {"tasks": 49, "seconds_per_task": 1800, "lex_max_tokens": 4096},
-    "miniwob": {"trials": 260, "seconds_per_task": 60, "freefall_turns": 16, "lex_max_tokens": 600},
-    "game-bench": {"tasks": 50, "seed": 1, "language": "en", "deadline": "game", "lex_max_tokens": 4096},
+    "osworld-v21": {"tasks": 108, "seconds_per_task": 3600, "no_live_capture": ["050"], "freefall_turns": 500, "freefall_max_tokens": 4096},
+    "macarena": {"tasks": 49, "seconds_per_task": 1800, "freefall_max_tokens": 4096},
+    "miniwob": {"trials": 260, "seconds_per_task": 60, "freefall_turns": 16, "freefall_max_tokens": 600},
+    "game-bench": {"tasks": 50, "seed": 1, "language": "en", "deadline": "game", "freefall_max_tokens": 4096},
     "cekura": {"trials": 84, "route": "live_provider"},
     "fdb-action": {"trials": 498, "route": "live_provider"},
     "fdb-acoustic": {"trials": 400, "route": "live_provider"}
