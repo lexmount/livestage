@@ -226,6 +226,34 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_only_retry_a_port_collision_before_the_worker_starts(self):
+        import sys
+        from unittest.mock import MagicMock
+
+        selection = runpy.run_path(str(ROOT / "scripts/lex-selection.py"))
+
+        def process(message):
+            child = MagicMock()
+            child.stdout = io.StringIO(message)
+            child.returncode = 1
+            return child
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(sys, "argv", ["pilot", "--host", "fixture", "--output", tmp]),
+            patch(
+                "subprocess.Popen",
+                side_effect=[
+                    process("Error: remote port forwarding failed for listen port 1234\n"),
+                    process("Worker rejected task\n"),
+                ],
+            ) as launch,
+        ):
+            with self.assertRaises(SystemExit):
+                selection["main"]()
+            self.assertEqual(launch.call_count, 2)
+            self.assertEqual(launch.call_args_list[0], launch.call_args_list[1])
+
     def test_cancelled_plans_are_attempts_but_completed_turns_must_fit_budget(self):
         import hashlib
 

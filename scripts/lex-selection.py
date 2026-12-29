@@ -147,26 +147,36 @@ def main():
             log = args.output / f"{candidate}-{uid}.log"
             with log.open("a") as stream:
                 print("Starting", candidate, uid, flush=True)
-                run = subprocess.Popen(
-                    [
-                        sys.executable,
-                        "-I",
-                        str(ROOT / "scripts/lex-pilot.py"),
-                        candidate,
-                        uid,
-                        "--host",
-                        args.host,
-                    ],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
-                location = None
-                with run, run.stdout:
-                    for line in run.stdout:
-                        print(line, file=stream, end="", flush=True)
-                        if line.startswith(("Saved ", "Reused ")):
-                            location = line.split()[1]
+                # ExitOnForwardFailure aborts before the remote worker starts.
+                # A new controller chooses a fresh loopback port.
+                for _ in range(3):
+                    run = subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-I",
+                            str(ROOT / "scripts/lex-pilot.py"),
+                            candidate,
+                            uid,
+                            "--host",
+                            args.host,
+                        ],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    )
+                    location = None
+                    port_busy = False
+                    with run, run.stdout:
+                        for line in run.stdout:
+                            print(line, file=stream, end="", flush=True)
+                            if line.startswith(
+                                "Error: remote port forwarding failed for listen port "
+                            ):
+                                port_busy = True
+                            if line.startswith(("Saved ", "Reused ")):
+                                location = line.split()[1]
+                    if not port_busy or location or not run.returncode:
+                        break
             if run.returncode or not location:
                 raise SystemExit(f"Trial interrupted. See {log}")
             row = read_trial(args.host, location, candidate, uid)
