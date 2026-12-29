@@ -390,6 +390,50 @@ def reconcile_agent_evidence(
         raise ValueError("Turn-capped trial below max_turns cannot claim task credit")
 
 
+INFERENCE_ENDPOINTS = ("/chat/completions", "/responses", "/messages")
+
+
+def classify_inference_endpoint(path, *, base_path=None):
+    """Return canonical endpoint suffix if `path` is an allowed inference route, else None."""
+    if (
+        not isinstance(path, str)
+        or not path.startswith("/")
+        or path.startswith("//")
+        or "//" in path
+        or "?" in path
+        or "#" in path
+        or "\\" in path
+        or "\x00" in path
+        or any(ch.isspace() for ch in path)
+    ):
+        return None
+    segments = path.split("/")
+    if "." in segments or ".." in segments:
+        return None
+    if base_path is not None:
+        if not isinstance(base_path, str):
+            return None
+        clean_base = base_path.rstrip("/")
+        if clean_base and not clean_base.startswith("/"):
+            return None
+        for ep in INFERENCE_ENDPOINTS:
+            if clean_base.endswith(ep):
+                return ep if path == clean_base else None
+        if clean_base:
+            allowed = {f"{clean_base}{ep}": ep for ep in INFERENCE_ENDPOINTS}
+        else:
+            allowed = {ep: ep for ep in INFERENCE_ENDPOINTS} | {
+                f"/v1{ep}": ep for ep in INFERENCE_ENDPOINTS
+            }
+        return allowed.get(path)
+    for ep in INFERENCE_ENDPOINTS:
+        if path == ep or path.endswith(ep):
+            prefix = path[: -len(ep)]
+            if prefix == "" or (prefix.startswith("/") and not prefix.endswith("/")):
+                return ep
+    return None
+
+
 def reconcile_provider_evidence(
     provider_data,
     agent_data,
@@ -434,6 +478,11 @@ def reconcile_provider_evidence(
         raise ValueError(
             f"Controlled-study export requires gateway-verified provider proxy for {product} {task_id}"
         )
+    prov_base_path = provider_data.get("base_path")
+    if proxy_cfg and not isinstance(prov_base_path, str):
+        raise ValueError("Missing or invalid base_path in provider request evidence")
+    if not proxy_cfg and prov_base_path is not None:
+        raise ValueError("Unproxied provider request evidence cannot set base_path")
     acc_count = provider_data.get("accepted_count")
     rej_count = provider_data.get("rejected_count")
     trunc_rej = provider_data.get("truncated_rejected_count", 0)
@@ -475,8 +524,25 @@ def reconcile_provider_evidence(
                 raise ValueError(
                     f"Provider request {idx} model or reasoning_effort violates profile"
                 )
+            if classify_inference_endpoint(entry["path"], base_path=prov_base_path) is None:
+                raise ValueError(
+                    f"Provider request {idx} path {entry['path']!r} is not an allowed inference endpoint"
+                )
+            if (
+                entry["status_code"] != 200
+                or entry.get("response_valid") is not True
+                or not isinstance(entry.get("response_sha256"), str)
+                or not _HEX64.fullmatch(entry["response_sha256"])
+            ):
+                raise ValueError(
+                    f"Provider request {idx} lacks a verified HTTP 200 inference response"
+                )
         else:
             actual_rej += 1
+            if entry.get("response_valid") is True:
+                raise ValueError(
+                    f"Rejected provider request {idx} cannot mark response_valid=True"
+                )
     if actual_acc != acc_count or actual_rej + trunc_rej != rej_count:
         raise ValueError("Provider request tally mismatch")
     if not proxy_cfg and (acc_count > 0 or len(reqs) > 0):

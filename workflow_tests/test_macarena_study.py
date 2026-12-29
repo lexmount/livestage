@@ -299,6 +299,7 @@ class MacArenaStudyTests(unittest.TestCase):
                         "task_id": item["id"],
                         "trial_token": tok,
                         "proxy_configured": True,
+                        "base_path": "/v1",
                         "expected_model": profile["model"],
                         "expected_reasoning_effort": profile["reasoning_effort"],
                         "accepted_count": 1,
@@ -313,6 +314,8 @@ class MacArenaStudyTests(unittest.TestCase):
                                 "reasoning_effort": profile["reasoning_effort"],
                                 "body_sha256": "c" * 64,
                                 "status_code": 200,
+                                "response_valid": True,
+                                "response_sha256": "d" * 64,
                             }
                         ],
                     }

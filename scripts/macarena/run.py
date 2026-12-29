@@ -29,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -48,6 +49,7 @@ MAX_STAGE_FILES = 1024
 MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024
 MAX_GRADER_OUTPUT_BYTES = 256 * 1024
 MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024
+MAX_PROXY_RESPONSE_BYTES = 16 * 1024 * 1024
 PROXY_CLIENT_TIMEOUT_S = 30.0
 MAX_GATEWAY_CONCURRENT_CONNS = 32
 MAX_PROXY_CONCURRENT_REQS = 8
@@ -3170,6 +3172,7 @@ def validate_provider_inference_payload(
     *,
     expected_model: str,
     expected_reasoning_effort: str,
+    endpoint_kind: str | None = None,
 ) -> tuple[bool, str, str | None, str | None]:
     """Validate that an inference JSON payload explicitly matches the profile model and effort."""
     req_model = payload.get("model")
@@ -3251,7 +3254,211 @@ def validate_provider_inference_payload(
                 efforts[0],
             )
 
+    if "stream" in payload and payload["stream"] is not None and not isinstance(
+        payload["stream"], bool
+    ):
+        return (False, "Invalid stream field", obs_model, efforts[0])
+
+    if endpoint_kind in ("/chat/completions", "/messages") and not isinstance(
+        payload.get("messages"), list
+    ):
+        return (
+            False,
+            f"Endpoint {endpoint_kind} requires a messages list",
+            obs_model,
+            efforts[0],
+        )
+    if endpoint_kind == "/responses" and payload.get("input") is None:
+        return (
+            False,
+            "Endpoint /responses requires an input payload",
+            obs_model,
+            efforts[0],
+        )
+
     return (True, "", obs_model, expected_reasoning_effort)
+
+
+def _decompress_bounded_response(
+    raw_bytes: bytes, content_encoding: str, max_bytes: int = MAX_PROXY_RESPONSE_BYTES
+) -> tuple[bytes | None, str]:
+    enc = content_encoding.strip().lower()
+    if enc in ("", "identity"):
+        return raw_bytes, ""
+    if enc in ("gzip", "x-gzip"):
+        wbits = 16 + zlib.MAX_WBITS
+    elif enc == "deflate":
+        wbits = -zlib.MAX_WBITS
+    else:
+        return None, f"Unsupported upstream Content-Encoding {content_encoding!r}"
+    try:
+        if enc == "deflate":
+            try:
+                decomp = zlib.decompressobj(zlib.MAX_WBITS)
+                out = decomp.decompress(raw_bytes, max_bytes + 1)
+                if not decomp.unconsumed_tail:
+                    out += decomp.flush(max_bytes + 1 - len(out))
+            except zlib.error:
+                decomp = zlib.decompressobj(wbits)
+                out = decomp.decompress(raw_bytes, max_bytes + 1)
+                if not decomp.unconsumed_tail:
+                    out += decomp.flush(max_bytes + 1 - len(out))
+        else:
+            decomp = zlib.decompressobj(wbits)
+            out = decomp.decompress(raw_bytes, max_bytes + 1)
+            if not decomp.unconsumed_tail:
+                out += decomp.flush(max_bytes + 1 - len(out))
+        if decomp.unconsumed_tail or len(out) > max_bytes or not decomp.eof:
+            return None, "Decompressed provider response exceeded limit or was truncated"
+        return out, ""
+    except zlib.error:
+        return None, "Corrupt compressed provider response"
+
+
+def validate_provider_inference_response(
+    raw_bytes: bytes,
+    *,
+    content_type: str,
+    endpoint_kind: str,
+) -> tuple[bool, str]:
+    """Validate that an HTTP 200 provider response body is a complete inference output."""
+    if not raw_bytes:
+        return False, "Empty provider response body"
+    media_type = content_type.split(";", 1)[0].strip().lower()
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return False, "Provider response body is not valid UTF-8"
+
+    if media_type == "application/json":
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            return False, "Provider JSON response is malformed"
+        if not isinstance(doc, dict):
+            return False, "Provider JSON response must be an object"
+        if doc.get("error") or doc.get("type") == "error":
+            return False, "Provider response reported an error payload"
+        if doc.get("status") in ("failed", "cancelled"):
+            return False, f"Provider response status is {doc.get('status')!r}"
+        if "model" in doc and doc["model"] is not None and (
+            not isinstance(doc["model"], str) or not doc["model"].strip()
+        ):
+            return False, "Provider response contains invalid model field"
+        if endpoint_kind == "/chat/completions":
+            choices = doc.get("choices")
+            if (
+                not isinstance(choices, list)
+                or not choices
+                or not all(
+                    isinstance(c, dict) and isinstance(c.get("message"), dict)
+                    for c in choices
+                )
+            ):
+                return False, "Chat completion response missing valid choices[].message"
+            return True, ""
+        if endpoint_kind == "/responses":
+            output = doc.get("output")
+            if (
+                not isinstance(output, list)
+                or not output
+                or not all(isinstance(item, dict) for item in output)
+            ):
+                return False, "Responses endpoint output missing non-empty output[] items"
+            return True, ""
+        if endpoint_kind == "/messages":
+            content = doc.get("content")
+            if (
+                doc.get("type") != "message"
+                or not isinstance(content, list)
+                or not content
+                or not all(isinstance(block, dict) for block in content)
+            ):
+                return False, "Messages endpoint output missing valid content[] blocks"
+            return True, ""
+        return False, f"Unsupported inference endpoint {endpoint_kind!r}"
+
+    if media_type == "text/event-stream":
+        saw_valid_chunk = False
+        saw_terminal = False
+        event_data_lines: list[str] = []
+
+        def _process_event(data_str: str) -> tuple[bool, str]:
+            nonlocal saw_valid_chunk, saw_terminal
+            stripped = data_str.strip()
+            if not stripped:
+                return True, ""
+            if stripped == "[DONE]":
+                saw_terminal = True
+                return True, ""
+            try:
+                ev = json.loads(stripped)
+            except ValueError:
+                return False, "Malformed JSON in provider SSE stream"
+            if not isinstance(ev, dict):
+                return False, "Non-object event in provider SSE stream"
+            ev_type = ev.get("type")
+            if ev.get("error") or ev_type in ("error", "response.failed", "response.cancelled"):
+                return False, "Provider SSE stream reported an error event"
+            resp_obj = ev.get("response")
+            if isinstance(resp_obj, dict) and (
+                resp_obj.get("error") or resp_obj.get("status") in ("failed", "cancelled")
+            ):
+                return False, "Provider SSE response failed"
+            if endpoint_kind == "/chat/completions":
+                choices = ev.get("choices")
+                if isinstance(choices, list) and any(
+                    isinstance(c, dict)
+                    and (isinstance(c.get("delta"), dict) or isinstance(c.get("message"), dict))
+                    for c in choices
+                ):
+                    saw_valid_chunk = True
+                if isinstance(choices, list) and any(
+                    isinstance(c, dict) and bool(c.get("finish_reason")) for c in choices
+                ):
+                    saw_terminal = True
+            elif endpoint_kind == "/responses":
+                if (
+                    ev_type in ("response.completed", "response.incomplete")
+                    and isinstance(resp_obj, dict)
+                    and isinstance(resp_obj.get("output"), list)
+                    and len(resp_obj["output"]) > 0
+                ):
+                    saw_valid_chunk = True
+                    saw_terminal = True
+                elif isinstance(ev_type, str) and ev_type.startswith("response."):
+                    saw_valid_chunk = True
+            elif endpoint_kind == "/messages":
+                if ev_type == "message_start" and isinstance(ev.get("message"), dict):
+                    saw_valid_chunk = True
+                elif ev_type == "message_stop":
+                    saw_terminal = True
+            return True, ""
+
+        for raw_line in text.splitlines():
+            if raw_line == "":
+                if event_data_lines:
+                    ok, reason = _process_event("\n".join(event_data_lines))
+                    if not ok:
+                        return False, reason
+                    event_data_lines.clear()
+                continue
+            if raw_line.startswith(":"):
+                continue
+            if raw_line.startswith("data:"):
+                val = raw_line[5:]
+                if val.startswith(" "):
+                    val = val[1:]
+                event_data_lines.append(val)
+        if event_data_lines:
+            ok, reason = _process_event("\n".join(event_data_lines))
+            if not ok:
+                return False, reason
+        if not (saw_valid_chunk and saw_terminal):
+            return False, "Incomplete or empty provider SSE stream"
+        return True, ""
+
+    return False, f"Unexpected provider Content-Type {content_type!r}"
 
 
 class _TrialGateway:
@@ -3272,16 +3479,19 @@ class _TrialGateway:
         self._closed = False
         self._guest_contacted = False
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._conn_sem = threading.BoundedSemaphore(MAX_GATEWAY_CONCURRENT_CONNS)
         self._proxy_sem = threading.BoundedSemaphore(MAX_PROXY_CONCURRENT_REQS)
         self._sockets: set[socket.socket] = set()
         self._servers: list[http.server.ThreadingHTTPServer] = []
         self._proxy_configured = bool(provider_url)
+        self._provider_base_path = ""
         self._expected_model = ""
         self._expected_effort = ""
         self._accepted_count = 0
         self._rejected_count = 0
         self._overflow_rejected_count = 0
+        self._in_flight_requests = 0
         self._provider_requests: list[dict] = []
         self.ssh_port = 0
         self.http_port = 0
@@ -3332,6 +3542,40 @@ class _TrialGateway:
         with contextlib.suppress(OSError):
             sock.close()
 
+    def _build_provider_entry(
+        self,
+        *,
+        seq: int,
+        method: str,
+        path: str,
+        accepted: bool,
+        model: str | None,
+        reasoning_effort: str | None,
+        body: bytes,
+        status_code: int,
+        response_sha256: str | None = None,
+        error: str = "",
+    ) -> dict:
+        digest = hashlib.sha256(body).hexdigest()
+        bounded_model = model[:128] if isinstance(model, str) else None
+        bounded_effort = reasoning_effort[:64] if isinstance(reasoning_effort, str) else None
+        entry: dict = {
+            "seq": seq,
+            "method": method[:16],
+            "path": path[:256],
+            "accepted": bool(accepted),
+            "model": bounded_model,
+            "reasoning_effort": bounded_effort,
+            "body_sha256": digest,
+            "status_code": int(status_code),
+            "response_valid": bool(accepted),
+        }
+        if accepted and response_sha256 is not None:
+            entry["response_sha256"] = response_sha256
+        if not accepted and error:
+            entry["error"] = error[:240]
+        return entry
+
     def _record_provider_request(
         self,
         *,
@@ -3342,13 +3586,11 @@ class _TrialGateway:
         reasoning_effort: str | None,
         body: bytes,
         status_code: int,
+        response_sha256: str | None = None,
         error: str = "",
     ) -> dict | None:
-        digest = hashlib.sha256(body).hexdigest()
-        bounded_model = model[:128] if isinstance(model, str) else None
-        bounded_effort = reasoning_effort[:64] if isinstance(reasoning_effort, str) else None
         with self._lock:
-            if len(self._provider_requests) >= MAX_PROVIDER_REQUESTS:
+            if len(self._provider_requests) + self._in_flight_requests >= MAX_PROVIDER_REQUESTS:
                 self._rejected_count += 1
                 self._overflow_rejected_count += 1
                 return None
@@ -3356,19 +3598,67 @@ class _TrialGateway:
                 self._accepted_count += 1
             else:
                 self._rejected_count += 1
-            entry: dict = {
-                "seq": len(self._provider_requests) + 1,
-                "method": method[:16],
-                "path": path[:256],
-                "accepted": bool(accepted),
-                "model": bounded_model,
-                "reasoning_effort": bounded_effort,
-                "body_sha256": digest,
-                "status_code": int(status_code),
-            }
-            if not accepted and error:
-                entry["error"] = error[:240]
+            entry = self._build_provider_entry(
+                seq=len(self._provider_requests) + 1,
+                method=method,
+                path=path,
+                accepted=accepted,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                body=body,
+                status_code=status_code,
+                response_sha256=response_sha256,
+                error=error,
+            )
             self._provider_requests.append(entry)
+            return entry
+
+    def _reserve_provider_slot(self) -> bool:
+        with self._lock:
+            if (
+                self._closed
+                or len(self._provider_requests) + self._in_flight_requests >= MAX_PROVIDER_REQUESTS
+            ):
+                self._rejected_count += 1
+                self._overflow_rejected_count += 1
+                return False
+            self._in_flight_requests += 1
+            return True
+
+    def _complete_in_flight_request(
+        self,
+        *,
+        method: str,
+        path: str,
+        accepted: bool,
+        model: str | None,
+        reasoning_effort: str | None,
+        body: bytes,
+        status_code: int,
+        response_sha256: str | None = None,
+        error: str = "",
+    ) -> dict:
+        with self._cond:
+            self._in_flight_requests = max(0, self._in_flight_requests - 1)
+            if accepted:
+                self._accepted_count += 1
+            else:
+                self._rejected_count += 1
+            entry = self._build_provider_entry(
+                seq=len(self._provider_requests) + 1,
+                method=method,
+                path=path,
+                accepted=accepted,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                body=body,
+                status_code=status_code,
+                response_sha256=response_sha256,
+                error=error,
+            )
+            self._provider_requests.append(entry)
+            if self._in_flight_requests == 0:
+                self._cond.notify_all()
             return entry
 
     def export_provider_evidence(
@@ -3385,7 +3675,8 @@ class _TrialGateway:
             acc = self._accepted_count
             rej = self._rejected_count
             overflow = self._overflow_rejected_count
-        return dict(
+            bpath = self._provider_base_path
+        doc = dict(
             product=product,
             task_id=task_id,
             trial_token=trial_token,
@@ -3397,6 +3688,9 @@ class _TrialGateway:
             truncated_rejected_count=overflow,
             requests=reqs,
         )
+        if self._proxy_configured:
+            doc["base_path"] = bpath
+        return doc
 
     def _start_tcp_tunnel(
         self, target_host: str, target_port: int, *, is_guest: bool = True
@@ -3471,6 +3765,7 @@ class _TrialGateway:
         host = parsed.hostname
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         base_path = parsed.path.rstrip("/") or ""
+        self._provider_base_path = base_path
         use_tls = parsed.scheme == "https"
         gateway = self
 
@@ -3481,26 +3776,37 @@ class _TrialGateway:
             def log_message(self, fmt, *args):
                 return
 
+            def _reject_early(self, status_code: int, message: str) -> tuple[bytes | None, bool]:
+                gateway._record_provider_request(
+                    method=self.command,
+                    path=self.path,
+                    accepted=False,
+                    model=None,
+                    reasoning_effort=None,
+                    body=b"",
+                    status_code=status_code,
+                    error=message,
+                )
+                with contextlib.suppress(OSError):
+                    self.send_error(status_code, message)
+                return None, False
+
             def _read_bounded_body(self) -> tuple[bytes | None, bool]:
                 if self.headers.get("Transfer-Encoding") is not None:
-                    self.send_error(411, "Chunked request bodies are not supported")
-                    return None, False
+                    return self._reject_early(411, "Chunked request bodies are not supported")
                 raw_lengths = self.headers.get_all("Content-Length") or []
                 if len(raw_lengths) > 1:
-                    self.send_error(400, "Duplicate Content-Length header")
-                    return None, False
+                    return self._reject_early(400, "Duplicate Content-Length header")
                 if not raw_lengths:
                     return None, True
                 raw_val = raw_lengths[0].strip()
                 if not re.fullmatch(r"[0-9]+", raw_val):
-                    self.send_error(400, "Invalid Content-Length header")
-                    return None, False
+                    return self._reject_early(400, "Invalid Content-Length header")
                 length = int(raw_val)
                 if length > MAX_PROXY_REQUEST_BYTES:
-                    self.send_error(
+                    return self._reject_early(
                         413, f"Request body exceeds {MAX_PROXY_REQUEST_BYTES} bytes"
                     )
-                    return None, False
                 if length == 0:
                     return b"", True
                 chunks: list[bytes] = []
@@ -3509,20 +3815,14 @@ class _TrialGateway:
                 while remaining > 0:
                     rem_time = read_deadline - time.monotonic()
                     if rem_time <= 0:
-                        with contextlib.suppress(OSError):
-                            self.send_error(408, "Client request body read timed out")
-                        return None, False
+                        return self._reject_early(408, "Client request body read timed out")
                     self.connection.settimeout(min(PROXY_CLIENT_TIMEOUT_S, rem_time))
                     try:
                         piece = self.rfile.read(min(65536, remaining))
                     except (TimeoutError, OSError):
-                        with contextlib.suppress(OSError):
-                            self.send_error(408, "Client request body read timed out")
-                        return None, False
+                        return self._reject_early(408, "Client request body read timed out")
                     if not piece:
-                        with contextlib.suppress(OSError):
-                            self.send_error(400, "Incomplete request body")
-                        return None, False
+                        return self._reject_early(400, "Incomplete request body")
                     chunks.append(piece)
                     remaining -= len(piece)
                 return b"".join(chunks), True
@@ -3530,23 +3830,6 @@ class _TrialGateway:
             def _forward(self) -> None:
                 self.close_connection = True
                 req_path = self.path
-                if base_path and not (
-                    req_path == base_path
-                    or req_path.startswith(base_path + "/")
-                    or req_path.startswith(base_path + "?")
-                ):
-                    gateway._record_provider_request(
-                        method=self.command,
-                        path=req_path,
-                        accepted=False,
-                        model=None,
-                        reasoning_effort=None,
-                        body=b"",
-                        status_code=403,
-                        error="Path outside configured provider base",
-                    )
-                    self.send_error(403, "Path outside configured provider base")
-                    return
                 body, ok = self._read_bounded_body()
                 if not ok:
                     return
@@ -3563,6 +3846,22 @@ class _TrialGateway:
                         error="Only POST inference requests are permitted",
                     )
                     self.send_error(405, "Only POST inference requests are permitted")
+                    return
+                endpoint_kind = macarena.classify_inference_endpoint(
+                    req_path, base_path=base_path
+                )
+                if endpoint_kind is None:
+                    gateway._record_provider_request(
+                        method=self.command,
+                        path=req_path,
+                        accepted=False,
+                        model=None,
+                        reasoning_effort=None,
+                        body=raw_body,
+                        status_code=403,
+                        error="Disallowed provider inference endpoint",
+                    )
+                    self.send_error(403, "Disallowed provider inference endpoint")
                     return
                 try:
                     decoded_req = json.loads(raw_body.decode("utf-8"))
@@ -3585,6 +3884,7 @@ class _TrialGateway:
                     decoded_req,
                     expected_model=gateway._expected_model,
                     expected_reasoning_effort=gateway._expected_effort,
+                    endpoint_kind=endpoint_kind,
                 )
                 if not valid_prof:
                     gateway._record_provider_request(
@@ -3599,37 +3899,41 @@ class _TrialGateway:
                     )
                     self.send_error(422, "Inference request violates execution profile")
                     return
-                entry = gateway._record_provider_request(
-                    method=self.command,
-                    path=req_path,
-                    accepted=True,
-                    model=obs_model,
-                    reasoning_effort=obs_effort,
-                    body=raw_body,
-                    status_code=502,
-                )
-                if entry is None:
+                if not gateway._reserve_provider_slot():
                     self.send_error(429, "Too many provider requests")
                     return
                 fwd_headers = {
                     k: v
                     for k, v in self.headers.items()
                     if k.lower()
-                    not in ("host", "authorization", "connection", "transfer-encoding")
+                    not in (
+                        "host",
+                        "authorization",
+                        "connection",
+                        "transfer-encoding",
+                        "accept-encoding",
+                    )
                 }
                 fwd_headers["Host"] = host if parsed.port is None else f"{host}:{port}"
+                fwd_headers["Accept-Encoding"] = "identity"
                 fwd_headers["Connection"] = "close"
                 if api_key:
                     fwd_headers["Authorization"] = f"Bearer {api_key}"
                 conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
                 conn = conn_cls(host, port, timeout=gateway._timeout_s)
+                req_accepted = False
+                obs_status = 502
+                err_reason = "Upstream provider connection failed"
+                resp_sha256: str | None = None
+                headers_sent = False
                 try:
                     conn.request(self.command, req_path, body=body, headers=fwd_headers)
                     if conn.sock is not None:
                         gateway._track(conn.sock)
                     resp = conn.getresponse()
-                    with gateway._lock:
-                        entry["status_code"] = int(resp.status)
+                    obs_status = int(resp.status)
+                    resp_ctype = resp.getheader("Content-Type") or ""
+                    resp_cenc = resp.getheader("Content-Encoding") or ""
                     self.send_response_only(resp.status, resp.reason)
                     for hk, hv in resp.getheaders():
                         if hk.lower() in ("transfer-encoding", "connection"):
@@ -3638,15 +3942,76 @@ class _TrialGateway:
                     self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.flush()
-                    while True:
-                        chunk = resp.read(4096)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        self.wfile.flush()
-                except OSError:
-                    pass
+                    headers_sent = True
+
+                    resp_buf = bytearray()
+                    oversized_resp = False
+                    incomplete_read = False
+                    client_disconnected = False
+                    try:
+                        while True:
+                            chunk = resp.read(8192)
+                            if not chunk:
+                                break
+                            if len(resp_buf) + len(chunk) > MAX_PROXY_RESPONSE_BYTES:
+                                oversized_resp = True
+                                break
+                            resp_buf.extend(chunk)
+                            try:
+                                self.wfile.write(chunk)
+                                self.wfile.flush()
+                            except OSError:
+                                client_disconnected = True
+                                break
+                    except (http.client.HTTPException, OSError, TimeoutError):
+                        incomplete_read = True
+
+                    if oversized_resp:
+                        err_reason = (
+                            f"Upstream provider response exceeded {MAX_PROXY_RESPONSE_BYTES} bytes"
+                        )
+                    elif incomplete_read or getattr(resp, "length", None) not in (None, 0):
+                        err_reason = "Incomplete upstream provider response"
+                    elif client_disconnected:
+                        err_reason = "Adapter disconnected before reading provider response"
+                    elif obs_status != 200:
+                        err_reason = f"Upstream provider returned HTTP {obs_status}"
+                    else:
+                        raw_resp = bytes(resp_buf)
+                        decomp_bytes, decomp_err = _decompress_bounded_response(
+                            raw_resp, resp_cenc
+                        )
+                        if decomp_bytes is None:
+                            err_reason = decomp_err
+                        else:
+                            resp_ok, resp_err = validate_provider_inference_response(
+                                decomp_bytes,
+                                content_type=resp_ctype,
+                                endpoint_kind=endpoint_kind,
+                            )
+                            if resp_ok:
+                                req_accepted = True
+                                err_reason = ""
+                                resp_sha256 = hashlib.sha256(decomp_bytes).hexdigest()
+                            else:
+                                err_reason = resp_err
+                except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                    err_reason = f"Upstream provider error: {type(exc).__name__}"
+                    if not headers_sent:
+                        with contextlib.suppress(OSError):
+                            self.send_error(502, "Upstream provider error")
                 finally:
+                    gateway._complete_in_flight_request(
+                        method=self.command,
+                        path=req_path,
+                        accepted=req_accepted,
+                        model=obs_model,
+                        reasoning_effort=obs_effort,
+                        body=raw_body,
+                        status_code=obs_status,
+                        response_sha256=resp_sha256,
+                        error=err_reason,
+                    )
                     if conn.sock is not None:
                         gateway._untrack(conn.sock)
                     conn.close()
@@ -3714,6 +4079,8 @@ class _TrialGateway:
                 sock.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
                 sock.close()
+        with self._cond:
+            self._cond.wait_for(lambda: self._in_flight_requests == 0, timeout=2.0)
 
 
 def build_seatbelt_policy(
@@ -4069,6 +4436,11 @@ def invoke_adapter(
             accepted_count=0,
             rejected_count=0,
             requests=[],
+            **(
+                {"base_path": urllib.parse.urlparse(provider_url).path.rstrip("/") or ""}
+                if provider_url
+                else {}
+            ),
         )
     )
     provider_bytes = (

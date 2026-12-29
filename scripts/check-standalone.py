@@ -306,6 +306,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 "task_id": item["id"],
                 "trial_token": tok,
                 "proxy_configured": True,
+                "base_path": "/v1",
                 "expected_model": profile["model"],
                 "expected_reasoning_effort": profile["reasoning_effort"],
                 "accepted_count": 1,
@@ -320,6 +321,8 @@ with tempfile.TemporaryDirectory() as tmp:
                         "reasoning_effort": profile["reasoning_effort"],
                         "body_sha256": "a" * 64,
                         "status_code": 200,
+                        "response_valid": True,
+                        "response_sha256": "b" * 64,
                     }
                 ],
             }

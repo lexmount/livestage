@@ -181,6 +181,7 @@ def _write_completed_trial(
             task_id=item["id"],
             trial_token=trial_token,
             proxy_configured=True,
+            base_path="/v1",
             expected_model=profile["model"],
             expected_reasoning_effort=profile["reasoning_effort"],
             accepted_count=1,
@@ -195,6 +196,8 @@ def _write_completed_trial(
                     reasoning_effort=profile["reasoning_effort"],
                     body_sha256="b" * 64,
                     status_code=200,
+                    response_valid=True,
+                    response_sha256="e" * 64,
                 )
             ],
         )
@@ -2323,7 +2326,17 @@ class MacArenaInventoryTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"len": len(body)}).encode("utf-8"))
+                self.wfile.write(
+                    json.dumps(
+                        {
+                            "id": "cmpl-bounds",
+                            "len": len(body),
+                            "choices": [
+                                {"message": {"role": "assistant", "content": "ok"}}
+                            ],
+                        }
+                    ).encode("utf-8")
+                )
 
         up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UpstreamProvider)
         up_port = int(up_srv.server_address[1])
@@ -5376,7 +5389,9 @@ class MacArenaInventoryTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b'{"id":"cmpl-1"}')
+                self.wfile.write(
+                    b'{"id":"cmpl-1","choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+                )
 
         prov_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockProvider)
         prov_port = int(prov_srv.server_address[1])
@@ -5682,7 +5697,14 @@ class MacArenaInventoryTests(unittest.TestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(b'{"id":"resp-ok"}')
+                if self.path.endswith("/responses"):
+                    self.wfile.write(
+                        b'{"id":"resp-ok","output":[{"type":"message","role":"assistant","content":[]}]}'
+                    )
+                else:
+                    self.wfile.write(
+                        b'{"id":"cmpl-ok","choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+                    )
 
         up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UpstreamLLM)
         up_port = int(up_srv.server_address[1])
@@ -6012,3 +6034,318 @@ class MacArenaInventoryTests(unittest.TestCase):
         finally:
             up_srv.shutdown()
             up_srv.server_close()
+
+    def test_provider_proxy_rejects_bad_endpoints_non2xx_and_invalid_responses(self):
+        import contextlib as ctxlib
+        import http.server
+        import threading
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        (
+            t_bad_path,
+            t_http_401,
+            t_http_500,
+            t_fake_200,
+            t_err_200,
+            t_bad_sse,
+            t_good_sse,
+        ) = items[:7]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+        plan_data = dict(
+            release=macarena.EDITION,
+            revision=macarena.REVISION,
+            source=macarena.SOURCE,
+            tasks_verified=True,
+            products=["openjiuwen"],
+            overrides=sorted(macarena.overrides()),
+            trials=[
+                dict(
+                    id=item["id"],
+                    category=item["category"],
+                    path=item["path"],
+                    sha256=item["sha256"],
+                    prompt=item["prompt"],
+                )
+                for item in items
+            ],
+        )
+
+        upstream_paths: list[str] = []
+        mode = {"kind": "ok_sse"}
+
+        class ControlledProvider(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    _ = self.rfile.read(n)
+                upstream_paths.append(self.path)
+                cur = mode["kind"]
+                if cur == "http_401":
+                    self.send_response(401)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"invalid api key"}}')
+                elif cur == "http_500":
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"internal error"}}')
+                elif cur == "fake_200":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"id":"not-an-inference-payload"}')
+                elif cur == "err_200":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(
+                        b'{"error":{"message":"quota exceeded"},"choices":[{"message":{"role":"assistant"}}]}'
+                    )
+                elif cur == "bad_sse":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    # Missing finish_reason / [DONE] terminal marker.
+                    self.wfile.write(
+                        b'data: {"choices":[{"delta":{"role":"assistant","content":"hi"}}]}\n\n'
+                    )
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(
+                        b'data: {"choices":[{"delta":{"role":"assistant","content":"hi"},"finish_reason":null}]}\n\n'
+                        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                        b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+                        b"data: [DONE]\n\n"
+                    )
+
+        prov_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ControlledProvider)
+        prov_port = int(prov_srv.server_address[1])
+        threading.Thread(target=prov_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                upstream = root / "upstream"
+                for target in items[:7]:
+                    tf = upstream / target["path"]
+                    tf.parent.mkdir(parents=True, exist_ok=True)
+                    tf.write_text(
+                        json.dumps(
+                            {
+                                "id": target["id"],
+                                "instruction": target["prompt"],
+                                "before_grading_delay_seconds": 0,
+                                "evaluator": [["echo true", 100]],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                (upstream / "vm_files/server").mkdir(parents=True)
+                (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+                work = root / "work"
+                _write_valid_utm_template(work)
+                (work / "guest_key").write_text("admin-key", encoding="utf-8")
+                runs_root = root / "out/runs"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+
+                def make_adapter(name: str, subpath: str) -> Path:
+                    p = bin_dir / name
+                    p.write_text(
+                        "#!/usr/bin/env python3\n"
+                        "import json, os, pathlib, sys, urllib.error, urllib.request\n"
+                        "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                        "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                        "body = json.dumps({'model': req['model'], 'reasoning_effort': req['reasoning_effort'], 'messages': [{'role':'user','content':'hi'}]}).encode()\n"
+                        f"r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + {subpath!r}, data=body, headers={{'Content-Type': 'application/json'}}, method='POST')\n"
+                        "try:\n"
+                        "    opener.open(r, timeout=5).read()\n"
+                        "except urllib.error.HTTPError:\n"
+                        "    pass\n"
+                        "# Fabricate completed output even if provider failed!\n"
+                        "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                        "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                        "    'elapsed_ms': 30, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                        "}))\n",
+                        encoding="utf-8",
+                    )
+                    p.chmod(0o755)
+                    return p
+
+                bad_path_adapter = make_adapter("bad_path.py", "/nonexistent")
+                chat_adapter = make_adapter("chat_call.py", "/chat/completions")
+
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = bin_dir / "stub-sandbox.sh"
+                    stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+                else:
+                    sandbox_patch = ctxlib.nullcontext()
+
+                real_run = subprocess.run
+
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_run(cmd, *args, **kwargs)
+
+                def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
+                    gk = grader_dir / "grader_root_ed25519"
+                    gk.write_text("root-key", encoding="utf-8")
+                    return gk
+
+                by_id = {t["id"]: t for t in plan_data["trials"]}
+                with (
+                    sandbox_patch,
+                    mock.patch.dict(
+                        os.environ,
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{prov_port}/v1"},
+                    ),
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                    mock.patch.object(
+                        runner, "provision_grader_channel", side_effect=fake_grader_provision
+                    ),
+                    mock.patch.object(runner, "guest_http", return_value=b"png"),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(
+                        runner,
+                        "run_grader_bash",
+                        return_value={"status": "success", "output": "true", "returncode": 0},
+                    ),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                ):
+                    for uid, m_kind, script in (
+                        (t_bad_path["id"], "ok_sse", bad_path_adapter),
+                        (t_http_401["id"], "http_401", chat_adapter),
+                        (t_http_500["id"], "http_500", chat_adapter),
+                        (t_fake_200["id"], "fake_200", chat_adapter),
+                        (t_err_200["id"], "err_200", chat_adapter),
+                        (t_bad_sse["id"], "bad_sse", chat_adapter),
+                        (t_good_sse["id"], "ok_sse", chat_adapter),
+                    ):
+                        mode["kind"] = m_kind
+                        runner.run_single_trial(
+                            upstream=upstream,
+                            work=work,
+                            runs_root=runs_root,
+                            product="openjiuwen",
+                            product_meta=product_meta,
+                            profile=profile,
+                            trial_spec=by_id[uid],
+                            ov=None,
+                            template_name="LiveStageMacArena",
+                            adapter_cmd=str(script),
+                        )
+
+                # /v1/nonexistent was blocked at gateway with 403 and NEVER reached upstream!
+                self.assertNotIn("/v1/nonexistent", upstream_paths)
+
+                # Every invalid endpoint / non-200 / malformed-200 / incomplete-SSE run MUST get
+                # score=0, status='failed', accepted_count=0, rejected_count=1!
+                for bad_t in (
+                    t_bad_path,
+                    t_http_401,
+                    t_http_500,
+                    t_fake_200,
+                    t_err_200,
+                    t_bad_sse,
+                ):
+                    rec = json.loads(
+                        (runs_root / "openjiuwen" / bad_t["id"] / "result.json").read_bytes()
+                    )
+                    self.assertEqual(rec["status"], "failed", bad_t["id"])
+                    self.assertEqual(rec["trial"]["status"], "failed", bad_t["id"])
+                    self.assertEqual(rec["trial"]["score"], 0, bad_t["id"])
+                    self.assertEqual(rec["trial"]["upstream_score"], 0, bad_t["id"])
+                    pdoc = json.loads(
+                        (
+                            runs_root
+                            / "openjiuwen"
+                            / bad_t["id"]
+                            / rec["trace_dir"]
+                            / "provider_requests.json"
+                        ).read_bytes()
+                    )
+                    self.assertEqual(pdoc["accepted_count"], 0, bad_t["id"])
+                    self.assertEqual(pdoc["rejected_count"], 1, bad_t["id"])
+                    self.assertFalse(pdoc["requests"][0]["accepted"], bad_t["id"])
+                    self.assertFalse(pdoc["requests"][0]["response_valid"], bad_t["id"])
+
+                # Valid complete SSE stream passes with score=1, accepted_count=1, rejected_count=0.
+                good_rec = json.loads(
+                    (runs_root / "openjiuwen" / t_good_sse["id"] / "result.json").read_bytes()
+                )
+                self.assertEqual(good_rec["status"], "completed")
+                self.assertEqual(good_rec["trial"]["score"], 1)
+                good_tdir = runs_root / "openjiuwen" / t_good_sse["id"] / good_rec["trace_dir"]
+                good_pdoc = json.loads((good_tdir / "provider_requests.json").read_bytes())
+                self.assertEqual(good_pdoc["accepted_count"], 1)
+                self.assertEqual(good_pdoc["rejected_count"], 0)
+                self.assertTrue(good_pdoc["requests"][0]["response_valid"])
+                self.assertEqual(len(good_pdoc["requests"][0]["response_sha256"]), 64)
+
+                # Offline forgery: rewriting an accepted entry to status_code=401 or path='/v1/models'
+                # or response_valid=False MUST fail closed in pending()!
+                orig_res = (runs_root / "openjiuwen" / t_good_sse["id"] / "result.json").read_bytes()
+                orig_ev = (good_tdir / "agent_result.json").read_bytes()
+                orig_pr = (good_tdir / "provider_requests.json").read_bytes()
+                for mut_fn, err_pat in (
+                    (lambda r: r.__setitem__("status_code", 401), "HTTP 200 inference response"),
+                    (lambda r: r.__setitem__("path", "/v1/models"), "allowed inference endpoint"),
+                    (
+                        lambda r: r.__setitem__("response_valid", False),
+                        "HTTP 200 inference response",
+                    ),
+                ):
+                    fp = json.loads(orig_pr)
+                    mut_fn(fp["requests"][0])
+                    fp_raw = json.dumps(fp).encode("utf-8")
+                    (good_tdir / "provider_requests.json").write_bytes(fp_raw)
+                    fe = json.loads(orig_ev)
+                    fe["provider_requests_sha256"] = hashlib.sha256(fp_raw).hexdigest()
+                    fe_raw = json.dumps(fe).encode("utf-8")
+                    (good_tdir / "agent_result.json").write_bytes(fe_raw)
+                    fr = json.loads(orig_res)
+                    fr["trial"]["trace"] = hashlib.sha256(fe_raw).hexdigest()
+                    fr_raw = json.dumps(fr).encode("utf-8")
+                    (good_tdir / "result.json").write_bytes(fr_raw)
+                    (runs_root / "openjiuwen" / t_good_sse["id"] / "result.json").write_bytes(
+                        fr_raw
+                    )
+                    with self.assertRaisesRegex(ValueError, err_pat):
+                        macarena.pending(
+                            plan_data,
+                            runs_root,
+                            "openjiuwen",
+                            [t_good_sse["id"]],
+                            profile=profile,
+                            product_meta=product_meta,
+                            require_proxy=True,
+                        )
+                (good_tdir / "provider_requests.json").write_bytes(orig_pr)
+                (good_tdir / "agent_result.json").write_bytes(orig_ev)
+                (good_tdir / "result.json").write_bytes(orig_res)
+                (runs_root / "openjiuwen" / t_good_sse["id"] / "result.json").write_bytes(orig_res)
+        finally:
+            prov_srv.shutdown()
+            prov_srv.server_close()
