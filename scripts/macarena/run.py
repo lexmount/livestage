@@ -299,8 +299,17 @@ def _paths_overlap(left: Path, right: Path) -> bool:
 class _TrialGateway:
     """Loopback-only TCP/HTTP forwarder binding a trial solely to its guest VM and provider."""
 
-    def __init__(self, guest_ip: str, *, allow_cdp: bool, provider_url: str, api_key: str):
+    def __init__(
+        self,
+        guest_ip: str,
+        *,
+        allow_cdp: bool,
+        provider_url: str,
+        api_key: str,
+        timeout_s: int = 1800,
+    ):
         self._guest_ip = guest_ip
+        self._timeout_s = max(60, int(timeout_s))
         self._closed = False
         self._lock = threading.Lock()
         self._sockets: set[socket.socket] = set()
@@ -359,9 +368,10 @@ class _TrialGateway:
         def handle_client(client: socket.socket) -> None:
             upstream = None
             try:
-                upstream = self._track(
-                    socket.create_connection((target_host, target_port), timeout=15.0)
-                )
+                raw_up = socket.create_connection((target_host, target_port), timeout=15.0)
+                raw_up.settimeout(None)
+                client.settimeout(None)
+                upstream = self._track(raw_up)
                 t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
                 t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
                 t1.start()
@@ -425,7 +435,7 @@ class _TrialGateway:
                 if api_key:
                     fwd_headers["Authorization"] = f"Bearer {api_key}"
                 conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
-                conn = conn_cls(host, port, timeout=300)
+                conn = conn_cls(host, port, timeout=gateway._timeout_s)
                 try:
                     conn.request(self.command, req_path, body=body, headers=fwd_headers)
                     if conn.sock is not None:
@@ -654,6 +664,7 @@ def invoke_adapter(
         allow_cdp=bool(guest_cdp),
         provider_url=provider_url,
         api_key=raw_api_key,
+        timeout_s=timeout_s,
     )
     try:
         with (

@@ -599,6 +599,42 @@ class MacArenaInventoryTests(unittest.TestCase):
                     protected_roots=(upstream, work, output),
                 )
 
+            # Verify _TrialGateway resets connected upstream sockets to blocking mode (None)
+            # so idle SSH/CDP tunnels never drop prematurely on the 15s connect timeout.
+            import socket
+            import threading
+
+            accepted_timeouts: list[float | None] = []
+            echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            echo_srv.bind(("127.0.0.1", 0))
+            echo_srv.listen(2)
+            echo_port = int(echo_srv.getsockname()[1])
+
+            def serve_echo():
+                conn, _ = echo_srv.accept()
+                data = conn.recv(16)
+                conn.sendall(data)
+                conn.close()
+
+            threading.Thread(target=serve_echo, daemon=True).start()
+            gw = runner._TrialGateway("127.0.0.1", allow_cdp=False, provider_url="", api_key="")
+            try:
+                orig_track = gw._track
+
+                def spy_track(sock):
+                    accepted_timeouts.append(sock.gettimeout())
+                    return orig_track(sock)
+
+                gw._track = spy_track
+                fwd_port = gw._start_tcp_tunnel("127.0.0.1", echo_port)
+                with socket.create_connection(("127.0.0.1", fwd_port), timeout=3.0) as cli:
+                    cli.sendall(b"ping")
+                    self.assertEqual(cli.recv(16), b"ping")
+                self.assertTrue(all(t is None for t in accepted_timeouts))
+            finally:
+                gw.close()
+                echo_srv.close()
+
     @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "macOS sandbox-exec required")
     def test_macos_seatbelt_blocks_host_secrets_graders_and_other_trials(self):
         import socket
