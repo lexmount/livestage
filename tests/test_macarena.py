@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import csv
 import hashlib
 import importlib.util
@@ -2612,6 +2614,57 @@ class MacArenaInventoryTests(unittest.TestCase):
             self.assertFalse(any(c[0] == "start" for c in utm_calls))
             self.assertTrue(any(c[0] == "delete" for c in utm_calls))
 
+            # 3c) Pre-existing clone name conflict: ensure_utm_name_available rejects the existing
+            #     VM and finally MUST issue neither `stop` nor `delete` against the foreign VM.
+            colliding_name = f"livestage-{first['id'][:8]}-{os.getpid()}"
+            foreign_uuid = "77777777-6666-5555-4444-333333333333"
+            conflict_calls: list[tuple[str, ...]] = []
+
+            def colliding_utm(*args):
+                conflict_calls.append(tuple(args))
+                if args[0] == "list":
+                    return (
+                        "UUID Status Name\n"
+                        f"{expected_uuid} stopped LiveStageMacArena\n"
+                        f"{foreign_uuid} started {colliding_name}"
+                    )
+                raise AssertionError(
+                    f"Must not invoke utmctl {args!r} when clone name conflicts with existing VM"
+                )
+
+            with (
+                mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                mock.patch.object(runner, "utmctl", side_effect=colliding_utm),
+                self.assertRaisesRegex(ValueError, "already has a registered VM"),
+            ):
+                runner.run_single_trial(
+                    upstream=upstream,
+                    work=work,
+                    runs_root=root / "runs",
+                    product="openjiuwen",
+                    product_meta={
+                        "name": "openJiuwen",
+                        "revision": "41f28a14943074793dea3c267b9be704c22058ad",
+                    },
+                    profile={
+                        "model": "deepseek-v4.1-flash-1214",
+                        "reasoning_effort": "high",
+                        "max_turns": 10,
+                        "timeout_s": 10,
+                    },
+                    trial_spec={
+                        "id": first["id"],
+                        "category": first["category"],
+                        "path": first["path"],
+                        "sha256": first["sha256"],
+                        "prompt": "Task",
+                    },
+                    ov=None,
+                    template_name="LiveStageMacArena",
+                    adapter_cmd="/bin/echo",
+                )
+            self.assertFalse(any(c[0] in ("clone", "stop", "delete") for c in conflict_calls))
+
     def test_guest_egress_firewall_blocks_guest_originated_host_and_lan_pivots(self):
         import contextlib as ctxlib
         import http.server
@@ -2902,3 +2955,293 @@ class MacArenaInventoryTests(unittest.TestCase):
             host_secret_srv.close()
             guest_srv.shutdown()
             guest_srv.server_close()
+
+    def test_quiesce_guest_stops_delayed_background_mutation_and_preserves_apps(self):
+        import contextlib as ctxlib
+        import http.server
+        import threading
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        target = items[0]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+
+        # 1) Classifier unit checks: preserve baseline PIDs, evaluated .app bundles, and Jupyter
+        #    servers while terminating :5000 server, sshd, ui-harness, shells, and inline scripts.
+        base = {100, 101}
+        self.assertFalse(
+            runner.should_quiesce_guest_process(
+                100, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", "Finder", baseline_pids=base
+            )
+        )
+        self.assertTrue(
+            runner.should_quiesce_guest_process(
+                101, "python3", "/usr/bin/python3 /Users/admin/vm_files/server/main.py", baseline_pids=base
+            )
+        )
+        self.assertFalse(
+            runner.should_quiesce_guest_process(
+                550,
+                "/Applications/Obsidian.app/Contents/MacOS/Obsidian",
+                "/Applications/Obsidian.app/Contents/MacOS/Obsidian",
+                baseline_pids=base,
+            )
+        )
+        self.assertFalse(
+            runner.should_quiesce_guest_process(
+                551,
+                "python3.11",
+                "/opt/homebrew/bin/python3.11 /opt/homebrew/bin/jupyter-notebook --no-browser",
+                baseline_pids=base,
+            )
+        )
+        self.assertTrue(
+            runner.should_quiesce_guest_process(
+                552,
+                "sh",
+                "/bin/sh -c 'sleep 2; touch ~/Desktop/goal.txt # jupyter'",
+                baseline_pids=base,
+            )
+        )
+        self.assertTrue(
+            runner.should_quiesce_guest_process(
+                553,
+                "python3",
+                "/usr/bin/python3 -c 'import time; time.sleep(2) # notebook'",
+                baseline_pids=base,
+            )
+        )
+        self.assertTrue(
+            runner.should_quiesce_guest_process(
+                554,
+                "sshd-session",
+                "sshd-session: admin@notty",
+                baseline_pids=base,
+            )
+        )
+
+        # 2) End-to-end delayed background mutation test:
+        #    Adapter spawns a detached background process inside the guest that sleeps 0.35s and
+        #    writes goal_file, then exits immediately. The task has before_grading_delay_seconds=0.7
+        #    (longer than 0.35s), so without pre-delay guest quiescing the mutation would succeed
+        #    and earn fabricated credit. Verify quiesce_guest_trial terminates the delayed worker
+        #    before the grading delay and awards score=0.
+        delayed_procs: list[subprocess.Popen] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            goal_file = root / "guest_desktop_goal.txt"
+            baseline_file = root / "baseline_pids.txt"
+            baseline_file.write_text("1\n", encoding="utf-8")
+            ps_shim = root / "guest_ps.py"
+
+            class DelayedGuestServer(http.server.BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args):
+                    return
+
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"png")
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length:
+                        _ = self.rfile.read(length)
+                    if self.path == "/spawn_delayed":
+                        p = subprocess.Popen(
+                            [
+                                sys.executable,
+                                "-c",
+                                (
+                                    "import pathlib, sys, time; "
+                                    "time.sleep(1.2); "
+                                    f"pathlib.Path({str(goal_file)!r}).write_text('late-pass')"
+                                ),
+                            ],
+                            start_new_session=True,
+                        )
+                        delayed_procs.append(p)
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"status":"success","output":"spawned"}')
+
+            guest_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DelayedGuestServer)
+            guest_port = int(guest_srv.server_address[1])
+            threading.Thread(target=guest_srv.serve_forever, daemon=True).start()
+            try:
+                upstream = root / "upstream"
+                tfile = upstream / target["path"]
+                tfile.parent.mkdir(parents=True, exist_ok=True)
+                tfile.write_text(
+                    json.dumps(
+                        {
+                            "id": target["id"],
+                            "instruction": "Task " + target["id"],
+                            "before_grading_delay_seconds": 1.6,
+                            "evaluator": [[f"test -f {goal_file} && echo true || echo false", 100]],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (upstream / "vm_files/server").mkdir(parents=True)
+                (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+                work = root / "work"
+                _write_valid_utm_template(work)
+                (work / "guest_key").write_text("admin-key", encoding="utf-8")
+                runs_root = root / "out/runs"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+
+                sneaky_adapter = bin_dir / "sneaky_delayed.py"
+                sneaky_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "r = urllib.request.Request(req['guest_server_url'] + '/spawn_delayed', data=b'{}', method='POST')\n"
+                    "opener.open(r, timeout=5).read()\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 40, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                sneaky_adapter.chmod(0o755)
+
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = bin_dir / "stub-sandbox.sh"
+                    stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+                else:
+                    sandbox_patch = ctxlib.nullcontext()
+
+                quiesce_ran = {"count": 0}
+                real_run = subprocess.run
+
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd and cmd[0] == "/usr/bin/ssh-keygen":
+                        idx = cmd.index("-f")
+                        kf = Path(cmd[idx + 1])
+                        kf.write_text("root-key", encoding="utf-8")
+                        kf.with_suffix(".pub").write_text("ssh-ed25519 AAAA test\n", encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if cmd and cmd[0] == "/usr/bin/scp":
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if cmd and cmd[0] == "/usr/bin/ssh":
+                        remote_in = str(kwargs.get("input") or "")
+                        if "EOF_QUIESCE" in remote_in:
+                            quiesce_ran["count"] += 1
+                            self.assertTrue(
+                                delayed_procs and delayed_procs[0].poll() is None,
+                                "Delayed guest mutator should still be alive when quiesce starts",
+                            )
+                            # Build a scoped ps shim reporting ONLY our spawned delayed_procs
+                            # plus simulated benign Obsidian.app & Jupyter processes.
+                            active_rows = []
+                            my_uid = os.getuid()
+                            for dp in delayed_procs:
+                                if dp.poll() is None:
+                                    active_rows.append(
+                                        f"{my_uid} {dp.pid} 1 python3 {sys.executable} -c delayed"
+                                    )
+                            active_rows.append(
+                                f"{my_uid} 999991 1 Obsidian /Applications/Obsidian.app/Contents/MacOS/Obsidian"
+                            )
+                            ps_shim.write_text(
+                                "#!/usr/bin/env python3\n"
+                                f"print({chr(10).join(active_rows)!r})\n",
+                                encoding="utf-8",
+                            )
+                            ps_shim.chmod(0o755)
+                            guest_py = (
+                                "/usr/bin/python3"
+                                if Path("/usr/bin/python3").is_file()
+                                else sys.executable
+                            )
+                            local_q = runner._GUEST_QUIESCE_PY.replace(
+                                '"/bin/ps"', repr(str(ps_shim))
+                            )
+                            q_res = real_run(
+                                [guest_py, "-I", "-", str(my_uid), str(baseline_file)],
+                                input=local_q,
+                                text=True,
+                                capture_output=True,
+                                check=True,
+                            )
+                            for dp in delayed_procs:
+                                with ctxlib.suppress(subprocess.TimeoutExpired):
+                                    dp.wait(timeout=1.0)
+                            return q_res
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_run(cmd, *args, **kwargs)
+
+                def fake_grader_bash(ip, grader_key, script, timeout=30):
+                    out = "true" if goal_file.is_file() else "false"
+                    return {"status": "success", "output": out, "returncode": 0}
+
+                orig_start_tunnel = runner._TrialGateway._start_tcp_tunnel
+
+                def redirect_gateway_tunnel(gw_self, target_host, target_port, **kwargs):
+                    return orig_start_tunnel(gw_self, "127.0.0.1", guest_port, **kwargs)
+
+                with (
+                    sandbox_patch,
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                    mock.patch.object(runner, "guest_http", return_value=b"png"),
+                    mock.patch.object(
+                        runner._TrialGateway, "_start_tcp_tunnel", redirect_gateway_tunnel
+                    ),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(runner, "run_grader_bash", side_effect=fake_grader_bash),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                ):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec={
+                            "id": target["id"],
+                            "category": target["category"],
+                            "path": target["path"],
+                            "sha256": target["sha256"],
+                            "prompt": "Task " + target["id"],
+                        },
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(sneaky_adapter),
+                    )
+
+                self.assertEqual(quiesce_ran["count"], 1)
+                self.assertEqual(len(delayed_procs), 1)
+                self.assertIsNotNone(delayed_procs[0].poll())
+                self.assertFalse(goal_file.exists())
+                rec = json.loads(
+                    (runs_root / "openjiuwen" / target["id"] / "result.json").read_bytes()
+                )
+                self.assertEqual(rec["trial"]["score"], 0)
+                self.assertEqual(rec["trial"]["upstream_score"], 0)
+            finally:
+                for dp in delayed_procs:
+                    if dp.poll() is None:
+                        dp.kill()
+                        dp.wait()
+                guest_srv.shutdown()
+                guest_srv.server_close()

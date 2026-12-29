@@ -1,5 +1,7 @@
 """Run or verify the 49-task MacArena suite on disposable UTM macOS clones."""
 
+from __future__ import annotations
+
 import argparse
 import contextlib
 import fcntl
@@ -12,6 +14,7 @@ import os
 import plistlib
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -872,6 +875,8 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
         "/sbin/pfctl -s rules 2>/dev/null | grep -q 'livestage_private'\n"
         "chown -R root:wheel /opt/homebrew /usr/local 2>/dev/null || true\n"
         "chmod -R go-w /opt/homebrew /usr/local 2>/dev/null || true\n"
+        "chown root:wheel /Applications 2>/dev/null || true\n"
+        "chmod 0755 /Applications 2>/dev/null || true\n"
         f"mkdir -p {GRADER_WORK_DIR} {GRADER_BIN_DIR}\n"
         f"rm -rf {GRADER_WORK_DIR}/* {GRADER_WORK_DIR}/.[!.]* {GRADER_WORK_DIR}/..?* 2>/dev/null || true\n"
         f"cat > {GRADER_BIN_DIR}/python3 <<'EOF_PY'\n"
@@ -897,6 +902,9 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
         "dseditgroup -o edit -d admin -t user wheel 2>/dev/null || true\n"
         'RAND_PW=$(head -c 32 /dev/urandom | base64 | tr -d "\\n")\n'
         'dscl . -passwd /Users/admin "$RAND_PW" 2>/dev/null || true\n'
+        "/bin/ps -axo pid= > /var/root/.livestage-baseline-pids\n"
+        "/usr/bin/touch /var/root/.livestage-trial-start\n"
+        "chmod 600 /var/root/.livestage-baseline-pids /var/root/.livestage-trial-start\n"
     )
     subprocess.run(
         [
@@ -935,6 +943,172 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
             f"Unable to verify independent root grading channel: {verify.stderr.strip()[:200]}"
         )
     return grader_key
+
+
+_PRESERVED_APP_PREFIXES = (
+    "/Applications/",
+    "/System/Applications/",
+    "/System/Library/",
+    "/Library/Apple/",
+    "/usr/libexec/",
+)
+_JUPYTER_MODULES = frozenset({"notebook", "jupyterlab", "jupyter_server", "ipykernel_launcher"})
+
+
+def should_quiesce_guest_process(
+    pid: int,
+    comm: str,
+    args: str,
+    *,
+    baseline_pids: set[int],
+) -> bool:
+    """Return True if an admin-owned guest process must be terminated before grading."""
+    if (
+        "vm_files/server/main.py" in args
+        or "ui-harness" in args
+        or "UI Harness Mac Tools.app" in args
+        or os.path.basename(comm.strip()) in ("sshd", "sshd-session")
+    ):
+        return True
+    if pid in baseline_pids:
+        return False
+    try:
+        tokens = shlex.split(args)
+    except ValueError:
+        tokens = args.split()
+    exe = tokens[0] if tokens else comm.strip()
+    if exe.startswith(_PRESERVED_APP_PREFIXES) and "UI Harness Mac Tools.app" not in exe:
+        return False
+    base = os.path.basename(exe).lower()
+    if base.startswith("jupyter"):
+        return True if "-c" in tokens else False
+    if base.startswith("python") and "-c" not in tokens:
+        for tok in tokens[1:5]:
+            if tok in _JUPYTER_MODULES or os.path.basename(tok).lower().startswith("jupyter"):
+                return False
+    return True
+
+
+_GUEST_QUIESCE_PY = """
+import os, shlex, signal, subprocess, sys, time
+
+target_uid = int(sys.argv[1])
+baseline_path = sys.argv[2] if len(sys.argv) > 2 else "/var/root/.livestage-baseline-pids"
+baseline = set()
+if os.path.isfile(baseline_path):
+    with open(baseline_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if s.isdigit():
+                baseline.add(int(s))
+
+APP_PREFIXES = (
+    "/Applications/",
+    "/System/Applications/",
+    "/System/Library/",
+    "/Library/Apple/",
+    "/usr/libexec/",
+)
+JUPYTER_MODS = ("notebook", "jupyterlab", "jupyter_server", "ipykernel_launcher")
+
+def should_kill(pid, ppid, comm, args, killed_parents):
+    if ppid in killed_parents:
+        return True
+    if (
+        "vm_files/server/main.py" in args
+        or "ui-harness" in args
+        or "UI Harness Mac Tools.app" in args
+        or os.path.basename(comm) in ("sshd", "sshd-session")
+    ):
+        return True
+    if pid in baseline:
+        return False
+    try:
+        tokens = shlex.split(args)
+    except ValueError:
+        tokens = args.split()
+    exe = tokens[0] if tokens else comm
+    if exe.startswith(APP_PREFIXES) and "UI Harness Mac Tools.app" not in exe:
+        return False
+    base = os.path.basename(exe).lower()
+    if base.startswith("jupyter") and "-c" not in tokens:
+        return False
+    if base.startswith("python") and "-c" not in tokens:
+        for tok in tokens[1:5]:
+            if tok in JUPYTER_MODS or os.path.basename(tok).lower().startswith("jupyter"):
+                return False
+    return True
+
+me = os.getpid()
+killed = set()
+for sig in (signal.SIGTERM, signal.SIGKILL, signal.SIGKILL):
+    out = subprocess.check_output(
+        ["/bin/ps", "-axo", "uid=,pid=,ppid=,comm=,args="],
+        text=True,
+    )
+    victims = []
+    for raw in out.splitlines():
+        parts = raw.strip().split(None, 4)
+        if len(parts) < 4:
+            continue
+        try:
+            uid = int(parts[0])
+            pid = int(parts[1])
+            ppid = int(parts[2])
+        except ValueError:
+            continue
+        if uid != target_uid or pid == me or pid <= 1:
+            continue
+        comm = parts[3]
+        args = parts[4] if len(parts) > 4 else comm
+        if should_kill(pid, ppid, comm, args, killed):
+            victims.append(pid)
+            killed.add(pid)
+    for pid in victims:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+    if not victims and sig == signal.SIGKILL:
+        break
+    time.sleep(0.1)
+""".strip()
+
+
+def quiesce_guest_trial(ip: str, grader_key: Path, timeout: float = 30.0) -> None:
+    """Stop active admin SSH/server sessions and detached trial commands before grading."""
+    quiesce_script = (
+        "set -eu\n"
+        "rm -f /Users/admin/.ssh/authorized_keys\n"
+        "/usr/bin/crontab -u admin -r 2>/dev/null || true\n"
+        "ADMIN_UID=$(/usr/bin/id -u admin)\n"
+        "if [ -f /var/root/.livestage-trial-start ] && [ -d /Users/admin/Library/LaunchAgents ]; then\n"
+        "  for plist in /Users/admin/Library/LaunchAgents/*.plist; do\n"
+        '    [ -e "$plist" ] || continue\n'
+        '    if [ "$plist" -nt /var/root/.livestage-trial-start ]; then\n'
+        '      /bin/launchctl bootout "gui/$ADMIN_UID" "$plist" 2>/dev/null || true\n'
+        '      rm -f "$plist"\n'
+        "    fi\n"
+        "  done\n"
+        "fi\n"
+        '/usr/bin/python3 -I - "$ADMIN_UID" /var/root/.livestage-baseline-pids <<\'EOF_QUIESCE\'\n'
+        f"{_GUEST_QUIESCE_PY}\n"
+        "EOF_QUIESCE\n"
+    )
+    subprocess.run(
+        [
+            "/usr/bin/ssh",
+            "-T",
+            *_ssh_base_opts(grader_key),
+            f"root@{ip}",
+            "/bin/sh -eu",
+        ],
+        input=quiesce_script,
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=timeout,
+    )
 
 
 def capture_grader_screenshot(ip: str, grader_key: Path, timeout: float = 30.0) -> bytes:
@@ -2028,6 +2202,7 @@ def run_single_trial(
     trace_dir = folder / stamp
     trace_dir.mkdir(parents=True, exist_ok=True)
     clone_name = f"livestage-{uid[:8]}-{os.getpid()}"
+    clone_created = False
     clone_uuid = ""
     clone_bundle: Path | None = None
     ip = ""
@@ -2039,6 +2214,12 @@ def run_single_trial(
             with file_lock(work / "utm_clone.lock"):
                 ensure_utm_name_available(clone_name)
                 utmctl("clone", tpl_uuid, "--name", clone_name)
+                clone_created = True
+                post_clone = [
+                    e for e in parse_utmctl_list(utmctl("list")) if e["name"] == clone_name
+                ]
+                if len(post_clone) == 1 and post_clone[0]["uuid"] != tpl_uuid:
+                    clone_uuid = post_clone[0]["uuid"]
                 clone_uuid, clone_bundle = locate_and_validate_clone(
                     template_bundle, clone_name, tpl_uuid
                 )
@@ -2141,8 +2322,10 @@ def run_single_trial(
                     attempt_file.unlink()
                 raise
 
-            # Capture final screenshot and grade strictly via the independent root SSH channel
-            # (never via the admin-controlled :5000 server).
+            # Enforce an end-of-trial guest boundary (terminating detached trial commands,
+            # active admin SSH sessions, and the :5000 server while preserving evaluated apps),
+            # then capture final screenshot and grade strictly via the root SSH channel.
+            quiesce_guest_trial(ip, grader_key, timeout=30.0)
             (trace_dir / "final.png").write_bytes(
                 capture_grader_screenshot(ip, grader_key, timeout=30.0)
             )
@@ -2252,14 +2435,15 @@ def run_single_trial(
             )
         raise
     finally:
-        target_vm = clone_uuid or clone_name
-        with contextlib.suppress(Exception), file_lock(work / "utm_clone.lock"):
-            utmctl("stop", target_vm)
-        with contextlib.suppress(Exception), file_lock(work / "utm_clone.lock"):
-            utmctl("delete", target_vm)
-        if clone_bundle is not None and clone_bundle.exists():
-            with contextlib.suppress(OSError):
-                shutil.rmtree(clone_bundle)
+        if clone_created:
+            target_vm = clone_uuid or clone_name
+            with contextlib.suppress(Exception), file_lock(work / "utm_clone.lock"):
+                utmctl("stop", target_vm)
+            with contextlib.suppress(Exception), file_lock(work / "utm_clone.lock"):
+                utmctl("delete", target_vm)
+            if clone_bundle is not None and clone_bundle.exists():
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(clone_bundle)
 
 
 def resolve_profile(
