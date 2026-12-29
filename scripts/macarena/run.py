@@ -98,6 +98,10 @@ class InfraBootstrapError(RuntimeError):
     """Raised for VM setup or pre-action provider failures that may be retried on resume."""
 
 
+class GraderCleanupError(RuntimeError):
+    """Raised when a timed-out or disconnected guest evaluator cannot be verified terminated."""
+
+
 _HOST_SHARE_KEYS = frozenset(
     {
         "ShareURL",
@@ -980,13 +984,11 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
         'dscl . -passwd /Users/admin "$RAND_PW" 2>/dev/null || true\n'
         "ADMIN_UID=$(/usr/bin/id -u admin)\n"
         "/bin/ps -axo pid= > /var/root/.livestage-baseline-pids\n"
-        "{\n"
-        '  /bin/launchctl asuser "$ADMIN_UID" /bin/launchctl list 2>/dev/null | awk \'NR>1 && NF>=3 {print $3}\'\n'
-        '  /bin/launchctl print "gui/$ADMIN_UID" 2>/dev/null | awk \'/^[[:space:]]+(-|[0-9]+)[[:space:]]+-?[0-9]+[[:space:]]+/ {print $3}\'\n'
-        '  /bin/launchctl print "user/$ADMIN_UID" 2>/dev/null | awk \'/^[[:space:]]+(-|[0-9]+)[[:space:]]+-?[0-9]+[[:space:]]+/ {print $3}\'\n'
-        "} | sort -u > /var/root/.livestage-baseline-launchd || true\n"
+        '/usr/bin/python3 -I - "$ADMIN_UID" /var/root/.livestage-baseline-launchd.json <<\'EOF_LAUNCHD_SNAP\'\n'
+        f"{_GUEST_LAUNCHD_SNAPSHOT_PY}\n"
+        "EOF_LAUNCHD_SNAP\n"
         "/usr/bin/touch /var/root/.livestage-trial-start\n"
-        "chmod 600 /var/root/.livestage-baseline-pids /var/root/.livestage-baseline-launchd /var/root/.livestage-trial-start\n"
+        "chmod 600 /var/root/.livestage-baseline-pids /var/root/.livestage-baseline-launchd.json /var/root/.livestage-trial-start\n"
     )
     subprocess.run(
         [
@@ -1230,96 +1232,264 @@ def should_quiesce_guest_process(
     )
 
 
+_TRUSTED_BASELINE_PLIST_PREFIXES = (
+    "/System/",
+    "/Library/LaunchAgents/",
+    "/Library/LaunchDaemons/",
+)
+_LAUNCHD_PROVENANCE_KEYS = (
+    "type",
+    "path",
+    "managed_by",
+    "bundle_id",
+    "program",
+    "program_identifier",
+    "parent_bundle_identifier",
+    "btm_uuid",
+    "working_directory",
+    "run_interval",
+    "properties",
+    "arguments",
+    "environment",
+)
+_LAUNCHD_DOMAIN_HEADER = re.compile(r"^(gui|user)/[0-9]+/\S+\s*=\s*\{\s*$")
+
+
+def _read_verified_plist_provenance(
+    plist_path: str,
+    *,
+    plist_map: dict[str, str] | None = None,
+) -> tuple[int | None, str | None, bool]:
+    """Read uid and SHA-256 of a launchd plist without following symlinks in any path component."""
+    target = plist_path
+    if plist_map and plist_path in plist_map:
+        target = plist_map[plist_path]
+    p = Path(target)
+    if not p.is_absolute() or ".." in p.parts:
+        return None, None, True
+    cur = Path(p.anchor)
+    try:
+        st = os.lstat(cur)
+        for part in p.parts[1:]:
+            cur = cur / part
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                return None, None, True
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1024 * 1024:
+            return None, None, True
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(cur, flags)
+        try:
+            fst = os.fstat(fd)
+            if (
+                not stat.S_ISREG(fst.st_mode)
+                or fst.st_dev != st.st_dev
+                or fst.st_ino != st.st_ino
+                or fst.st_size > 1024 * 1024
+            ):
+                return None, None, True
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                piece = os.read(fd, 65536)
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+                if total > 1024 * 1024:
+                    return None, None, True
+            digest = hashlib.sha256(b"".join(chunks)).hexdigest()
+            return int(fst.st_uid), digest, False
+        finally:
+            os.close(fd)
+    except OSError:
+        return None, None, True
+
+
+def extract_launchd_job_provenance(
+    print_output: str,
+    *,
+    resolve_plist: bool = False,
+    plist_map: dict[str, str] | None = None,
+) -> dict:
+    """Extract immutable definition and provenance fields from `launchctl print` output."""
+    fields: dict[str, str] = {}
+    arguments: list[str] = []
+    env_entries: list[str] = []
+    block_stack: list[str] = []
+    detected_domain = ""
+
+    for raw_line in print_output.splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        m_hdr = _LAUNCHD_DOMAIN_HEADER.match(s)
+        if m_hdr and not block_stack:
+            detected_domain = m_hdr.group(1)
+            block_stack.append("__root__")
+            continue
+        if s == "}":
+            if block_stack:
+                block_stack.pop()
+            continue
+        if s.endswith("= {"):
+            key_name = s[:-3].strip()
+            block_stack.append(key_name)
+            continue
+        at_top = not block_stack or block_stack == ["__root__"]
+        in_args = block_stack in (["arguments"], ["__root__", "arguments"])
+        in_env = block_stack in (["environment"], ["__root__", "environment"])
+        if in_args:
+            arguments.append(s)
+        elif in_env:
+            env_entries.append(s)
+        elif at_top and " = " in s:
+            k, v = s.split(" = ", 1)
+            k_clean = k.strip()
+            if k_clean not in fields:
+                fields[k_clean] = v.strip()
+
+    raw_prog = fields.get("program", "")
+    norm_prog = _normalize_verified_exe_path(raw_prog) if raw_prog else ""
+    raw_path = fields.get("path", "")
+    prov: dict = {
+        "type": fields.get("type", ""),
+        "path": raw_path,
+        "managed_by": fields.get("managed_by", ""),
+        "bundle_id": fields.get("bundle id", ""),
+        "program": norm_prog,
+        "program_identifier": fields.get("program identifier", ""),
+        "parent_bundle_identifier": fields.get("parent bundle identifier", ""),
+        "btm_uuid": fields.get("BTM uuid", ""),
+        "working_directory": fields.get("working directory", ""),
+        "run_interval": fields.get("run interval", ""),
+        "properties": fields.get("properties", ""),
+        "arguments": arguments,
+        "environment": sorted(env_entries),
+    }
+    if detected_domain:
+        prov["domain"] = detected_domain
+    if resolve_plist and raw_path.startswith("/"):
+        p_uid, p_sha, p_inv = _read_verified_plist_provenance(raw_path, plist_map=plist_map)
+        prov["plist_uid"] = p_uid
+        prov["plist_sha256"] = p_sha
+        prov["plist_invalid"] = p_inv
+    return prov
+
+
+def _is_disallowed_baseline_program(exe_path: str) -> bool:
+    if not exe_path:
+        return False
+    norm = _normalize_verified_exe_path(exe_path)
+    base = os.path.basename(norm)
+    return (
+        base in _KILL_BASENAMES
+        or base.lower().startswith(_INTERPRETER_PREFIXES)
+        or any(marker in norm for marker in _EXECUTION_HOST_MARKERS)
+    )
+
+
+def _matches_verified_baseline_provenance(
+    cur_prov: dict,
+    base_prov: dict | None,
+    *,
+    trusted_plist_uid: int = 0,
+) -> bool:
+    if not isinstance(base_prov, dict) or not base_prov:
+        return False
+    if not (
+        cur_prov.get("type")
+        or cur_prov.get("path")
+        or cur_prov.get("program")
+        or cur_prov.get("arguments")
+    ):
+        return False
+    for key in _LAUNCHD_PROVENANCE_KEYS:
+        if cur_prov.get(key) != base_prov.get(key):
+            return False
+    raw_path = str(cur_prov.get("path") or "")
+    if not raw_path:
+        return False
+    if raw_path.startswith("/"):
+        if not raw_path.startswith(_TRUSTED_BASELINE_PLIST_PREFIXES):
+            return False
+        if cur_prov.get("plist_invalid") or base_prov.get("plist_invalid"):
+            return False
+        if "plist_sha256" in base_prov or "plist_sha256" in cur_prov:
+            if (
+                base_prov.get("plist_uid") != trusted_plist_uid
+                or cur_prov.get("plist_uid") != trusted_plist_uid
+                or not base_prov.get("plist_sha256")
+                or cur_prov.get("plist_sha256") != base_prov.get("plist_sha256")
+            ):
+                return False
+    elif raw_path.startswith("(submitted by launchctl"):
+        return False
+
+    eff_prog = str(cur_prov.get("program") or "")
+    if not eff_prog:
+        args = cur_prov.get("arguments") or []
+        if args:
+            eff_prog = _normalize_verified_exe_path(str(args[0]))
+    return not _is_disallowed_baseline_program(eff_prog)
+
+
 def should_unload_guest_launchd_job(
     label: str,
     print_output: str,
     *,
-    baseline_labels: set[str],
+    baseline_jobs: dict[str, dict],
+    domain: str | None = None,
+    resolve_plist: bool = False,
+    trusted_plist_uid: int = 0,
+    plist_map: dict[str, str] | None = None,
 ) -> bool:
-    """Return True if a user launchd job was registered by the trial and must be unloaded."""
+    """Return True if a user launchd job was added or replaced by the trial and must be unloaded."""
     lbl = label.strip()
     if not lbl:
         return False
     low_lbl = lbl.lower()
     if "vm_files" in low_lbl or "ui-harness" in low_lbl or "vm_files" in print_output:
         return True
-    if lbl in baseline_labels:
+    cur_prov = extract_launchd_job_provenance(
+        print_output,
+        resolve_plist=resolve_plist,
+        plist_map=plist_map,
+    )
+    dom_key = domain or str(cur_prov.get("domain") or "")
+    saved_for_label = baseline_jobs.get(lbl)
+    base_prov: dict | None = None
+    if isinstance(saved_for_label, dict):
+        if dom_key and isinstance(saved_for_label.get(dom_key), dict):
+            base_prov = saved_for_label[dom_key]
+        elif not dom_key and ("path" in saved_for_label or "type" in saved_for_label):
+            base_prov = saved_for_label
+        elif not dom_key and len(saved_for_label) == 1:
+            only_val = next(iter(saved_for_label.values()))
+            if isinstance(only_val, dict):
+                base_prov = only_val
+    if _matches_verified_baseline_provenance(
+        cur_prov,
+        base_prov,
+        trusted_plist_uid=trusted_plist_uid,
+    ):
         return False
     # Only genuine GUI apps launched via macOS LaunchServices/runningboardd (no user plist, no
     # KeepAlive/StartInterval respawn policy, and non-script-host .app program) may remain loaded.
+    prog = str(cur_prov.get("program") or "")
     if (
         lbl.startswith("application.")
-        and "managed_by = com.apple.runningboard" in print_output
-        and "path = (submitted by runningboardd." in print_output
+        and cur_prov.get("managed_by") == "com.apple.runningboard"
+        and str(cur_prov.get("path") or "").startswith("(submitted by runningboardd.")
+        and prog.startswith(("/Applications/", "/System/Applications/", *_VERIFIED_APPLE_KEEP_APPS))
+        and not any(marker in prog for marker in _EXECUTION_HOST_MARKERS)
     ):
-        prog = ""
-        for raw_line in print_output.splitlines():
-            s = raw_line.strip()
-            if s.startswith("program = "):
-                prog = _normalize_verified_exe_path(s[len("program = ") :])
-                break
-        if (
-            prog.startswith(("/Applications/", "/System/Applications/", *_VERIFIED_APPLE_KEEP_APPS))
-            and not any(marker in prog for marker in _EXECUTION_HOST_MARKERS)
-        ):
-            return False
+        return False
     return True
 
 
-_GUEST_QUIESCE_PY = """
-import ctypes, glob, json, os, re, shlex, signal, subprocess, sys, time
-
-target_uid = int(sys.argv[1])
-baseline_path = sys.argv[2] if len(sys.argv) > 2 else "/var/root/.livestage-baseline-pids"
-launchd_base_path = sys.argv[3] if len(sys.argv) > 3 else "/var/root/.livestage-baseline-launchd"
-exe_map_path = sys.argv[4] if len(sys.argv) > 4 else ""
-baseline = set()
-if os.path.isfile(baseline_path):
-    with open(baseline_path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            s = line.strip()
-            if s.isdigit():
-                baseline.add(int(s))
-baseline_launchd = set()
-if os.path.isfile(launchd_base_path):
-    with open(launchd_base_path, "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            s = line.strip()
-            if s:
-                baseline_launchd.add(s)
-exe_overrides = {}
-if exe_map_path and os.path.isfile(exe_map_path):
-    with open(exe_map_path, "r", encoding="utf-8") as fh:
-        exe_overrides = {int(k): str(v) for k, v in json.load(fh).items()}
-
-_libproc = None
-if sys.platform == "darwin":
-    try:
-        _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
-    except OSError:
-        _libproc = None
-
-def normalize_exe(p):
-    exe = p.strip()
-    if exe.endswith(" (deleted)"):
-        exe = exe[:-10]
-    for pref in ("/System/Volumes/Preboot/Cryptexes/App", "/System/Volumes/Data"):
-        if exe.startswith(pref + "/"):
-            exe = exe[len(pref):]
-    return exe
-
-def resolve_exe(pid):
-    if pid in exe_overrides:
-        return normalize_exe(exe_overrides[pid])
-    if _libproc is not None:
-        buf = ctypes.create_string_buffer(4096)
-        n = _libproc.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(4096))
-        if n > 0:
-            return normalize_exe(buf.value.decode("utf-8", "replace"))
-    try:
-        return normalize_exe(os.readlink("/proc/%d/exe" % pid))
-    except OSError:
-        return ""
+_GUEST_LAUNCHD_COMMON_PY = """
+import ctypes, hashlib, json, os, pathlib, re, shlex, signal, stat, subprocess, sys, time
 
 VERIFIED_APPLE_KEEP_APPS = (
     "/System/Applications/Notes.app/",
@@ -1373,14 +1543,250 @@ INTERP_PREFIXES = ("python", "ruby", "perl", "php", "lua", "node", "deno", "bun"
 ROOT_JUPYTER_BINS = ("jupyter", "jupyter-notebook", "jupyter-lab", "jupyter-server")
 ROOT_BIN_PREFIXES = ("/opt/homebrew/", "/usr/local/")
 ROOT_INTERP_PREFIXES = ("/opt/homebrew/", "/usr/local/", "/Library/")
-SYSTEM_PLIST_PREFIXES = (
+TRUSTED_PLIST_PREFIXES = (
     "/System/",
     "/Library/LaunchAgents/",
     "/Library/LaunchDaemons/",
-    "/usr/",
-    "/bin/",
-    "/sbin/",
 )
+PROVENANCE_KEYS = (
+    "type",
+    "path",
+    "managed_by",
+    "bundle_id",
+    "program",
+    "program_identifier",
+    "parent_bundle_identifier",
+    "btm_uuid",
+    "working_directory",
+    "run_interval",
+    "properties",
+    "arguments",
+    "environment",
+)
+DOMAIN_HDR_RE = re.compile(r"^(gui|user)/[0-9]+/\\S+\\s*=\\s*\\{\\s*$")
+
+def normalize_exe(p):
+    exe = p.strip()
+    if exe.endswith(" (deleted)"):
+        exe = exe[:-10]
+    for pref in ("/System/Volumes/Preboot/Cryptexes/App", "/System/Volumes/Data"):
+        if exe.startswith(pref + "/"):
+            exe = exe[len(pref):]
+    return exe
+
+def read_verified_plist(plist_path, plist_overrides):
+    target = plist_overrides.get(plist_path, plist_path)
+    p = pathlib.Path(target)
+    if not p.is_absolute() or ".." in p.parts:
+        return None, None, True
+    cur = pathlib.Path(p.anchor)
+    try:
+        st = os.lstat(cur)
+        for part in p.parts[1:]:
+            cur = cur / part
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                return None, None, True
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1048576:
+            return None, None, True
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(str(cur), flags)
+        try:
+            fst = os.fstat(fd)
+            if (
+                not stat.S_ISREG(fst.st_mode)
+                or fst.st_dev != st.st_dev
+                or fst.st_ino != st.st_ino
+                or fst.st_size > 1048576
+            ):
+                return None, None, True
+            chunks = []
+            total = 0
+            while True:
+                piece = os.read(fd, 65536)
+                if not piece:
+                    break
+                chunks.append(piece)
+                total += len(piece)
+                if total > 1048576:
+                    return None, None, True
+            return int(fst.st_uid), hashlib.sha256(b"".join(chunks)).hexdigest(), False
+        finally:
+            os.close(fd)
+    except OSError:
+        return None, None, True
+
+def extract_provenance(print_output, plist_overrides):
+    fields = {}
+    arguments = []
+    env_entries = []
+    stack = []
+    for raw_line in print_output.splitlines():
+        s = raw_line.strip()
+        if not s:
+            continue
+        if DOMAIN_HDR_RE.match(s) and not stack:
+            stack.append("__root__")
+            continue
+        if s == "}":
+            if stack:
+                stack.pop()
+            continue
+        if s.endswith("= {"):
+            stack.append(s[:-3].strip())
+            continue
+        at_top = (not stack) or stack == ["__root__"]
+        if stack in (["arguments"], ["__root__", "arguments"]):
+            arguments.append(s)
+        elif stack in (["environment"], ["__root__", "environment"]):
+            env_entries.append(s)
+        elif at_top and " = " in s:
+            k, v = s.split(" = ", 1)
+            kc = k.strip()
+            if kc not in fields:
+                fields[kc] = v.strip()
+    raw_prog = fields.get("program", "")
+    raw_path = fields.get("path", "")
+    prov = {
+        "type": fields.get("type", ""),
+        "path": raw_path,
+        "managed_by": fields.get("managed_by", ""),
+        "bundle_id": fields.get("bundle id", ""),
+        "program": normalize_exe(raw_prog) if raw_prog else "",
+        "program_identifier": fields.get("program identifier", ""),
+        "parent_bundle_identifier": fields.get("parent bundle identifier", ""),
+        "btm_uuid": fields.get("BTM uuid", ""),
+        "working_directory": fields.get("working directory", ""),
+        "run_interval": fields.get("run interval", ""),
+        "properties": fields.get("properties", ""),
+        "arguments": arguments,
+        "environment": sorted(env_entries),
+    }
+    if raw_path.startswith("/"):
+        p_uid, p_sha, p_inv = read_verified_plist(raw_path, plist_overrides)
+        prov["plist_uid"] = p_uid
+        prov["plist_sha256"] = p_sha
+        prov["plist_invalid"] = p_inv
+    return prov
+
+def list_user_launchd_labels(uid):
+    labels = set()
+    r_list = subprocess.run(
+        ["/bin/launchctl", "asuser", str(uid), "/bin/launchctl", "list"],
+        capture_output=True,
+        text=True,
+    )
+    if r_list.returncode == 0:
+        for line in r_list.stdout.splitlines()[1:]:
+            cols = line.split("\\t", 2)
+            if len(cols) == 3 and cols[2].strip():
+                labels.add(cols[2].strip())
+            else:
+                sp = line.split(None, 2)
+                if len(sp) == 3 and sp[2].strip():
+                    labels.add(sp[2].strip())
+    svc_row = re.compile(r"^\\s*(?:-|[0-9]+)\\s+-?[0-9]+\\s+(\\S+)\\s*$")
+    for dom in ("gui/%d" % uid, "user/%d" % uid):
+        r_dom = subprocess.run(["/bin/launchctl", "print", dom], capture_output=True, text=True)
+        if r_dom.returncode == 0:
+            for line in r_dom.stdout.splitlines():
+                m = svc_row.match(line)
+                if m:
+                    labels.add(m.group(1))
+    return labels
+
+def inspect_launchd_domains(uid, label):
+    doms = {}
+    for dk in ("gui", "user"):
+        r = subprocess.run(
+            ["/bin/launchctl", "print", "%s/%d/%s" % (dk, uid, label)],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            doms[dk] = r.stdout
+    return doms
+""".strip()
+
+_GUEST_LAUNCHD_SNAPSHOT_PY = (
+    _GUEST_LAUNCHD_COMMON_PY
+    + """
+
+snap_uid = int(sys.argv[1])
+snap_out = sys.argv[2]
+plist_map_arg = sys.argv[3] if len(sys.argv) > 3 else ""
+snap_plist_overrides = {}
+if plist_map_arg and os.path.isfile(plist_map_arg):
+    with open(plist_map_arg, "r", encoding="utf-8") as fh:
+        snap_plist_overrides = {str(k): str(v) for k, v in json.load(fh).items()}
+
+snapshot = {}
+for lbl in sorted(list_user_launchd_labels(snap_uid)):
+    dom_outs = inspect_launchd_domains(snap_uid, lbl)
+    if not dom_outs:
+        continue
+    snapshot[lbl] = {
+        dk: extract_provenance(out_txt, snap_plist_overrides)
+        for dk, out_txt in dom_outs.items()
+    }
+with open(snap_out, "w", encoding="utf-8") as fh:
+    json.dump(snapshot, fh, indent=2, sort_keys=True)
+    fh.write("\\n")
+"""
+)
+
+_GUEST_QUIESCE_PY = (
+    _GUEST_LAUNCHD_COMMON_PY
+    + """
+
+target_uid = int(sys.argv[1])
+baseline_path = sys.argv[2] if len(sys.argv) > 2 else "/var/root/.livestage-baseline-pids"
+launchd_base_path = sys.argv[3] if len(sys.argv) > 3 else "/var/root/.livestage-baseline-launchd.json"
+exe_map_path = sys.argv[4] if len(sys.argv) > 4 else ""
+plist_map_path = sys.argv[5] if len(sys.argv) > 5 else ""
+trusted_plist_uid = int(sys.argv[6]) if len(sys.argv) > 6 else 0
+
+baseline = set()
+if os.path.isfile(baseline_path):
+    with open(baseline_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if s.isdigit():
+                baseline.add(int(s))
+baseline_launchd = {}
+if os.path.isfile(launchd_base_path):
+    with open(launchd_base_path, "r", encoding="utf-8") as fh:
+        loaded_ld = json.load(fh)
+        if isinstance(loaded_ld, dict):
+            baseline_launchd = loaded_ld
+exe_overrides = {}
+if exe_map_path and os.path.isfile(exe_map_path):
+    with open(exe_map_path, "r", encoding="utf-8") as fh:
+        exe_overrides = {int(k): str(v) for k, v in json.load(fh).items()}
+plist_overrides = {}
+if plist_map_path and os.path.isfile(plist_map_path):
+    with open(plist_map_path, "r", encoding="utf-8") as fh:
+        plist_overrides = {str(k): str(v) for k, v in json.load(fh).items()}
+
+_libproc = None
+if sys.platform == "darwin":
+    try:
+        _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    except OSError:
+        _libproc = None
+
+def resolve_exe(pid):
+    if pid in exe_overrides:
+        return normalize_exe(exe_overrides[pid])
+    if _libproc is not None:
+        buf = ctypes.create_string_buffer(4096)
+        n = _libproc.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(4096))
+        if n > 0:
+            return normalize_exe(buf.value.decode("utf-8", "replace"))
+    try:
+        return normalize_exe(os.readlink("/proc/%d/exe" % pid))
+    except OSError:
+        return ""
 
 def classify(pid, ppid, exe_path, args, killed_parents):
     if ppid in killed_parents:
@@ -1438,105 +1844,119 @@ def classify(pid, ppid, exe_path, args, killed_parents):
         return "keep"
     return "kill"
 
-def list_user_launchd_labels():
-    labels = set()
-    r_list = subprocess.run(
-        ["/bin/launchctl", "asuser", str(target_uid), "/bin/launchctl", "list"],
-        capture_output=True,
-        text=True,
+def is_disallowed_prog(exe_path):
+    if not exe_path:
+        return False
+    norm = normalize_exe(exe_path)
+    base = os.path.basename(norm)
+    return (
+        base in KILL_BASENAMES
+        or base.lower().startswith(INTERP_PREFIXES)
+        or any(m in norm for m in EXEC_HOSTS)
     )
-    if r_list.returncode == 0:
-        for line in r_list.stdout.splitlines()[1:]:
-            cols = line.split("\\t", 2)
-            if len(cols) == 3 and cols[2].strip():
-                labels.add(cols[2].strip())
-            else:
-                sp = line.split(None, 2)
-                if len(sp) == 3 and sp[2].strip():
-                    labels.add(sp[2].strip())
-    svc_row = re.compile(r"^\\s*(?:-|[0-9]+)\\s+-?[0-9]+\\s+(\\S+)\\s*$")
-    for dom in ("gui/%d" % target_uid, "user/%d" % target_uid):
-        r_dom = subprocess.run(["/bin/launchctl", "print", dom], capture_output=True, text=True)
-        if r_dom.returncode == 0:
-            for line in r_dom.stdout.splitlines():
-                m = svc_row.match(line)
-                if m:
-                    labels.add(m.group(1))
-    return labels
 
-def inspect_launchd_label(label):
-    chunks = []
-    for dom in ("gui/%d/%s" % (target_uid, label), "user/%d/%s" % (target_uid, label)):
-        r = subprocess.run(["/bin/launchctl", "print", dom], capture_output=True, text=True)
-        if r.returncode == 0 and r.stdout:
-            chunks.append(r.stdout)
-    return "\\n".join(chunks)
+def matches_baseline_provenance(cur_prov, base_prov):
+    if not isinstance(base_prov, dict) or not base_prov:
+        return False
+    if not (
+        cur_prov.get("type")
+        or cur_prov.get("path")
+        or cur_prov.get("program")
+        or cur_prov.get("arguments")
+    ):
+        return False
+    for key in PROVENANCE_KEYS:
+        if cur_prov.get(key) != base_prov.get(key):
+            return False
+    raw_path = str(cur_prov.get("path") or "")
+    if not raw_path:
+        return False
+    if raw_path.startswith("/"):
+        if not raw_path.startswith(TRUSTED_PLIST_PREFIXES):
+            return False
+        if cur_prov.get("plist_invalid") or base_prov.get("plist_invalid"):
+            return False
+        if (
+            base_prov.get("plist_uid") != trusted_plist_uid
+            or cur_prov.get("plist_uid") != trusted_plist_uid
+            or not base_prov.get("plist_sha256")
+            or cur_prov.get("plist_sha256") != base_prov.get("plist_sha256")
+        ):
+            return False
+    elif raw_path.startswith("(submitted by launchctl"):
+        return False
+    eff_prog = str(cur_prov.get("program") or "")
+    if not eff_prog:
+        args = cur_prov.get("arguments") or []
+        if args:
+            eff_prog = normalize_exe(str(args[0]))
+    return not is_disallowed_prog(eff_prog)
 
-def should_unload_job(label, info):
+def should_unload_domain_job(label, dom_kind, info):
     lbl = label.strip()
     if not lbl:
         return False
     low = lbl.lower()
     if "vm_files" in low or "ui-harness" in low or "vm_files" in info:
         return True
-    if lbl in baseline_launchd:
+    cur_prov = extract_provenance(info, plist_overrides)
+    saved_doms = baseline_launchd.get(lbl)
+    base_prov = saved_doms.get(dom_kind) if isinstance(saved_doms, dict) else None
+    if matches_baseline_provenance(cur_prov, base_prov):
         return False
+    prog = str(cur_prov.get("program") or "")
     if (
         lbl.startswith("application.")
-        and "managed_by = com.apple.runningboard" in info
-        and "path = (submitted by runningboardd." in info
+        and cur_prov.get("managed_by") == "com.apple.runningboard"
+        and str(cur_prov.get("path") or "").startswith("(submitted by runningboardd.")
+        and (
+            prog.startswith("/Applications/")
+            or prog.startswith("/System/Applications/")
+            or prog.startswith(VERIFIED_APPLE_KEEP_APPS)
+        )
+        and not any(m in prog for m in EXEC_HOSTS)
     ):
-        prog = ""
-        for raw_line in info.splitlines():
-            s = raw_line.strip()
-            if s.startswith("program = "):
-                prog = normalize_exe(s[len("program = "):])
-                break
-        if (
-            (
-                prog.startswith("/Applications/")
-                or prog.startswith("/System/Applications/")
-                or prog.startswith(VERIFIED_APPLE_KEEP_APPS)
-            )
-            and not any(m in prog for m in EXEC_HOSTS)
-        ):
-            return False
+        return False
     return True
 
 def find_trial_launchd_jobs():
     found = []
-    for lbl in sorted(list_user_launchd_labels()):
-        info = inspect_launchd_label(lbl)
-        if should_unload_job(lbl, info):
-            found.append((lbl, info))
+    for lbl in sorted(list_user_launchd_labels(target_uid)):
+        dom_outs = inspect_launchd_domains(target_uid, lbl)
+        if not dom_outs:
+            found.append(("list", lbl, ""))
+            continue
+        for dk, info in sorted(dom_outs.items()):
+            if should_unload_domain_job(lbl, dk, info):
+                found.append((dk, lbl, info))
     return found
 
 def unload_and_verify_launchd():
-    for p in glob.glob("/Users/admin/Library/LaunchAgents/*.plist"):
-        try:
-            os.unlink(p)
-        except OSError:
-            pass
-    for lbl, info in find_trial_launchd_jobs():
-        plist_paths = []
-        for raw_line in info.splitlines():
-            s = raw_line.strip()
-            if s.startswith("path = /"):
-                cand = s[len("path = "):].strip()
-                if not cand.startswith(SYSTEM_PLIST_PREFIXES):
-                    plist_paths.append(cand)
-        for dom in ("gui/%d/%s" % (target_uid, lbl), "user/%d/%s" % (target_uid, lbl)):
-            subprocess.run(["/bin/launchctl", "bootout", dom], capture_output=True)
-        subprocess.run(
-            ["/bin/launchctl", "asuser", str(target_uid), "/bin/launchctl", "remove", lbl],
-            capture_output=True,
-        )
-        for cand in plist_paths:
-            try:
-                os.unlink(cand)
-            except OSError:
-                pass
-    remaining = [lbl for lbl, _ in find_trial_launchd_jobs()]
+    # Boot out trial-added and baseline-replaced user launchd registrations without
+    # unlinking user-controlled paths as root (immune to symlinked parent directories).
+    flagged = find_trial_launchd_jobs()
+    by_label = {}
+    for dk, lbl, _info in flagged:
+        by_label.setdefault(lbl, set()).add(dk)
+    for lbl in sorted(by_label):
+        dom_kinds = by_label[lbl]
+        if "gui" in dom_kinds or "list" in dom_kinds:
+            subprocess.run(
+                ["/bin/launchctl", "bootout", "gui/%d/%s" % (target_uid, lbl)],
+                capture_output=True,
+            )
+        if "user" in dom_kinds or "list" in dom_kinds:
+            subprocess.run(
+                ["/bin/launchctl", "bootout", "user/%d/%s" % (target_uid, lbl)],
+                capture_output=True,
+            )
+        remaining_doms = inspect_launchd_domains(target_uid, lbl)
+        if not any(dk not in dom_kinds for dk in remaining_doms):
+            subprocess.run(
+                ["/bin/launchctl", "asuser", str(target_uid), "/bin/launchctl", "remove", lbl],
+                capture_output=True,
+            )
+    remaining = ["%s/%s" % (dk, lbl) for dk, lbl, _ in find_trial_launchd_jobs()]
     if remaining:
         sys.stderr.write("Retained trial launchd job(s) refused to unload: %s\\n" % ", ".join(remaining))
         sys.exit(1)
@@ -1593,8 +2013,7 @@ def sweep_processes(kill_now):
 
 # 1) Freeze all active processes first so none can register new launchd jobs during unload.
 sweep_processes(kill_now=False)
-# 2) Unload all trial-registered launchd jobs (regardless of plist path/mtime) and fail closed
-#    if any non-exempt registration remains loaded.
+# 2) Unload all trial-registered or baseline-replaced launchd jobs and fail closed if any remain.
 unload_and_verify_launchd()
 # 3) SIGSTOP + SIGKILL all trial workers/kernels/shells across sweeps, then re-verify launchd.
 for _ in range(3):
@@ -1602,7 +2021,8 @@ for _ in range(3):
         break
     time.sleep(0.1)
 unload_and_verify_launchd()
-""".strip()
+"""
+)
 
 
 def quiesce_guest_trial(ip: str, grader_key: Path, timeout: float = 30.0) -> None:
@@ -1612,7 +2032,7 @@ def quiesce_guest_trial(ip: str, grader_key: Path, timeout: float = 30.0) -> Non
         "rm -f /Users/admin/.ssh/authorized_keys\n"
         "/usr/bin/crontab -u admin -r 2>/dev/null || true\n"
         "ADMIN_UID=$(/usr/bin/id -u admin)\n"
-        '/usr/bin/python3 -I - "$ADMIN_UID" /var/root/.livestage-baseline-pids /var/root/.livestage-baseline-launchd <<\'EOF_QUIESCE\'\n'
+        '/usr/bin/python3 -I - "$ADMIN_UID" /var/root/.livestage-baseline-pids /var/root/.livestage-baseline-launchd.json <<\'EOF_QUIESCE\'\n'
         f"{_GUEST_QUIESCE_PY}\n"
         "EOF_QUIESCE\n"
     )
@@ -1667,24 +2087,264 @@ def capture_grader_screenshot(ip: str, grader_key: Path, timeout: float = 30.0) 
     return out
 
 
-def run_grader_bash(ip: str, grader_key: Path, script: str, timeout: int = 30) -> dict:
-    """Execute a grader script via the root SSH channel from a root-owned non-writable cwd."""
+_GRADER_SUPERVISOR_PY = """
+import os, signal, subprocess, sys, threading, time
+
+timeout_s = float(sys.argv[1])
+max_bytes = int(sys.argv[2])
+token = sys.argv[3]
+cmd = sys.argv[4:]
+me = os.getpid()
+my_pgid = os.getpgrp()
+needle = "LIVESTAGE_GRADER_TOKEN=" + token
+script_marker = ".livestage-grader-" + token + ".sh"
+
+def find_matching_pids(root_pgid):
+    has_proc = os.path.isdir("/proc")
+    ps_cmd = (
+        ["/bin/ps", "-axo", "pid=,ppid=,pgid=,state=,args="]
+        if has_proc
+        else ["/bin/ps", "-axwwE", "-o", "pid=,ppid=,pgid=,state=,command="]
+    )
+    out = subprocess.check_output(ps_cmd, text=True, errors="replace")
+    parsed = []
+    ppid_by_pid = {}
+    for raw in out.splitlines():
+        parts = raw.strip().split(None, 4)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            pgid = int(parts[2])
+        except ValueError:
+            continue
+        st = parts[3].upper()
+        cmd_s = parts[4] if len(parts) > 4 else ""
+        ppid_by_pid[pid] = ppid
+        parsed.append((pid, ppid, pgid, st, cmd_s))
+
+    ancestors = set([me])
+    cur_anc = me
+    while cur_anc in ppid_by_pid:
+        nxt = ppid_by_pid[cur_anc]
+        if nxt <= 1 or nxt in ancestors:
+            break
+        ancestors.add(nxt)
+        cur_anc = nxt
+
+    rows = []
+    direct = set()
+    pgids = set()
+    if root_pgid > 1 and root_pgid != my_pgid:
+        pgids.add(root_pgid)
+    for pid, ppid, pgid, st, cmd_s in parsed:
+        if pid <= 1 or pid in ancestors or pgid == my_pgid or st.startswith("Z"):
+            continue
+        rows.append((pid, ppid, pgid))
+        hit = (
+            (root_pgid > 1 and pgid == root_pgid)
+            or (needle in cmd_s)
+            or (script_marker in cmd_s)
+        )
+        if not hit and has_proc:
+            try:
+                with open("/proc/%d/environ" % pid, "rb") as fh:
+                    if needle.encode("utf-8") in fh.read(262144):
+                        hit = True
+            except OSError:
+                pass
+        if hit:
+            direct.add(pid)
+            if pgid > 1 and pgid != my_pgid:
+                pgids.add(pgid)
+    changed = True
+    while changed:
+        changed = False
+        for pid, ppid, pgid in rows:
+            if pid not in direct and (ppid in direct or pgid in pgids):
+                direct.add(pid)
+                if pgid > 1 and pgid != my_pgid:
+                    pgids.add(pgid)
+                changed = True
+    return direct, pgids
+
+def terminate_and_verify(proc_obj, root_pgid):
+    for _ in range(25):
+        if proc_obj is not None:
+            proc_obj.poll()
+        pids, pgids = find_matching_pids(root_pgid)
+        if not pids:
+            if proc_obj is not None:
+                try:
+                    proc_obj.wait(timeout=0.2)
+                except Exception:
+                    pass
+            return True
+        for g in pgids:
+            try:
+                os.killpg(g, signal.SIGSTOP)
+            except OSError:
+                pass
+        for p in pids:
+            try:
+                os.kill(p, signal.SIGSTOP)
+            except OSError:
+                pass
+        for g in pgids:
+            try:
+                os.killpg(g, signal.SIGKILL)
+            except OSError:
+                pass
+        for p in pids:
+            try:
+                os.kill(p, signal.SIGKILL)
+            except OSError:
+                pass
+        if proc_obj is not None:
+            try:
+                proc_obj.wait(timeout=0.1)
+            except Exception:
+                pass
+        time.sleep(0.05)
+    if proc_obj is not None:
+        proc_obj.poll()
+    rem_pids, _ = find_matching_pids(root_pgid)
+    return len(rem_pids) == 0
+
+if not cmd:
+    try:
+        ok = terminate_and_verify(None, 0)
+    except Exception:
+        ok = False
+    sys.exit(0 if ok else 125)
+
+out_chunks = []
+err_chunks = []
+out_len = [0]
+err_len = [0]
+
+def drain(pipe, sink, counter):
+    if pipe is None:
+        return
+    try:
+        while True:
+            chunk = pipe.read(32768)
+            if not chunk:
+                break
+            rem = max_bytes - counter[0]
+            if rem > 0:
+                sink.append(chunk[:rem])
+            counter[0] += len(chunk)
+    except OSError:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+proc = subprocess.Popen(
+    cmd,
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=True,
+)
+t_o = threading.Thread(target=drain, args=(proc.stdout, out_chunks, out_len), daemon=True)
+t_e = threading.Thread(target=drain, args=(proc.stderr, err_chunks, err_len), daemon=True)
+t_o.start()
+t_e.start()
+timed_out = False
+try:
+    rc = proc.wait(timeout=timeout_s)
+except subprocess.TimeoutExpired:
+    timed_out = True
+    rc = -1
+try:
+    clean_ok = terminate_and_verify(proc, proc.pid)
+except Exception:
+    clean_ok = False
+t_o.join(timeout=1.0)
+t_e.join(timeout=1.0)
+sys.stdout.buffer.write(b"".join(out_chunks))
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(b"".join(err_chunks))
+sys.stderr.buffer.flush()
+if not clean_ok:
+    sys.exit(125)
+if timed_out:
+    sys.exit(124)
+if rc == 0:
+    sys.exit(0)
+if rc in (124, 125) or rc < 0 or rc > 255:
+    sys.exit(1)
+sys.exit(rc)
+""".strip()
+
+
+def _cleanup_timed_out_grader(
+    ip: str,
+    grader_key: Path,
+    grader_token: str,
+    *,
+    timeout: float = 15.0,
+) -> None:
+    """Terminate and verify zero surviving processes for a timed-out or disconnected grader run."""
+    sup_quoted = shlex.quote(_GRADER_SUPERVISOR_PY)
+    script_path = f"/private/var/run/.livestage-grader-{grader_token}.sh"
+    cleanup_cmd = (
+        "set -eu; "
+        f"rm -f {script_path}; "
+        "SYS_PY=/usr/bin/python3; "
+        'if [ ! -x "$SYS_PY" ]; then SYS_PY=$(command -v python3); fi; '
+        f'"$SYS_PY" -I -c {sup_quoted} 0 {MAX_GRADER_OUTPUT_BYTES} {grader_token}'
+    )
+    try:
+        res = subprocess.run(
+            ["/usr/bin/ssh", "-T", *_ssh_base_opts(grader_key), f"root@{ip}", cleanup_cmd],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GraderCleanupError(
+            f"Unable to verify cleanup of timed-out guest evaluator ({grader_token}): {exc}"
+        ) from exc
+    if res.returncode != 0:
+        raise GraderCleanupError(
+            f"Guest evaluator process-group cleanup failed verification ({res.returncode})"
+        )
+
+
+def run_grader_bash(ip: str, grader_key: Path, script: str, timeout: float = 30) -> dict:
+    """Execute a grader script via root SSH with a guest-side deadline and verified group cleanup."""
+    grader_token = uuid.uuid4().hex
+    timeout_val = max(0.1, float(timeout))
+    sup_quoted = shlex.quote(_GRADER_SUPERVISOR_PY)
+    script_path = f"/private/var/run/.livestage-grader-{grader_token}.sh"
     remote_cmd = (
         "set -eu; umask 022; "
         f"mkdir -p {GRADER_WORK_DIR}; "
         f"/usr/sbin/chown root:wheel {GRADER_WORK_DIR}; "
         f"/bin/chmod 0555 {GRADER_WORK_DIR}; "
-        "GRADER_SCRIPT=/private/var/run/.livestage-grader-$$.sh; "
+        f"GRADER_SCRIPT={script_path}; "
         'trap "rm -f $GRADER_SCRIPT" EXIT; '
         '/bin/cat > "$GRADER_SCRIPT"; '
         '/usr/sbin/chown root:wheel "$GRADER_SCRIPT"; '
         '/bin/chmod 0444 "$GRADER_SCRIPT"; '
+        "SYS_PY=/usr/bin/python3; "
+        'if [ ! -x "$SYS_PY" ]; then SYS_PY=$(command -v python3); fi; '
         "ADMIN_UID=$(/usr/bin/id -u admin); "
         f"cd {GRADER_WORK_DIR}; "
+        f'"$SYS_PY" -I -c {sup_quoted} {timeout_val!r} {MAX_GRADER_OUTPUT_BYTES} {grader_token} '
         '/bin/launchctl asuser "$ADMIN_UID" /usr/bin/sudo -n -u admin /usr/bin/env -i '
         "HOME=/Users/admin USER=admin LOGNAME=admin LANG=en_US.UTF-8 "
         f"PATH={GRADER_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin "
         "PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 "
+        f"LIVESTAGE_GRADER_TOKEN={grader_token} "
         '/bin/bash --noprofile --norc "$GRADER_SCRIPT"'
     )
     proc = subprocess.Popen(
@@ -1699,30 +2359,67 @@ def run_grader_bash(ip: str, grader_key: Path, script: str, timeout: int = 30) -
             input_bytes=script.encode("utf-8"),
             max_stdout=MAX_GRADER_OUTPUT_BYTES,
             max_stderr=MAX_GRADER_OUTPUT_BYTES,
-            timeout=float(timeout + 15),
+            timeout=timeout_val + 15.0,
         )
     except subprocess.TimeoutExpired:
-        return {"status": "error", "output": "", "error": "timeout", "returncode": -1}
+        _cleanup_timed_out_grader(ip, grader_key, grader_token)
+        return {
+            "status": "timeout",
+            "output": "",
+            "error": "timeout",
+            "returncode": -1,
+            "cleanup_verified": True,
+        }
     out_s = out_b.decode("utf-8", errors="replace")
     err_s = err_b.decode("utf-8", errors="replace")
+    if proc.returncode == 125:
+        raise GraderCleanupError("Unable to verify guest evaluator process-group cleanup")
+    if proc.returncode == 124:
+        return {
+            "status": "timeout",
+            "output": out_s,
+            "error": err_s or "timeout",
+            "returncode": -1,
+            "cleanup_verified": True,
+        }
+    if proc.returncode == 255:
+        _cleanup_timed_out_grader(ip, grader_key, grader_token)
+        return {
+            "status": "error",
+            "output": out_s,
+            "error": err_s or "ssh_disconnected",
+            "returncode": -1,
+            "cleanup_verified": True,
+        }
     return {
         "status": "success" if proc.returncode == 0 else "error",
         "output": out_s,
         "error": err_s,
         "returncode": proc.returncode,
+        "cleanup_verified": True,
     }
 
 
-def eval_bash_spec(ip: str, grader_key: Path, spec: list) -> tuple[int | None, str | None]:
+def eval_bash_spec(
+    ip: str,
+    grader_key: Path,
+    spec: list,
+    *,
+    timeout: float = 30,
+) -> tuple[int | None, str | None]:
     """Evaluate a MacArena [[bash_cmd, weight], ...] grader spec via the root grading channel."""
     checks = [item for item in spec if isinstance(item, list) and len(item) >= 2 and item[1] == 100]
     if not checks:
         return 0, "no_100pt_check"
     for command, _ in checks:
         try:
-            resp = run_grader_bash(ip, grader_key, str(command), timeout=30)
+            resp = run_grader_bash(ip, grader_key, str(command), timeout=timeout)
+        except GraderCleanupError:
+            raise
         except (OSError, ValueError) as exc:
             return None, str(exc)
+        if not resp.get("cleanup_verified", True):
+            raise GraderCleanupError("Guest evaluator cleanup was not verified")
         status = resp.get("status")
         output = str(resp.get("output") or "")
         error = str(resp.get("error") or "")
@@ -1883,18 +2580,66 @@ def _staging_usage_exceeded(root: Path, max_bytes: int, max_files: int) -> str |
     """Check aggregate apparent + allocated bytes and entry count inside the staging directory."""
     total_bytes = 0
     total_files = 0
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    walk_errors: list[OSError] = []
+
+    try:
+        root_st = root.lstat()
+    except OSError as exc:
+        return f"Staging directory stat failed: {exc}"
+    if not stat.S_ISDIR(root_st.st_mode):
+        return "Staging root is not a directory"
+    if (root_st.st_mode & 0o500) != 0o500 or not os.access(root, os.R_OK | os.X_OK):
+        return f"Staging root lacks read/traverse permissions ({oct(root_st.st_mode & 0o777)})"
+
+    def _on_walk_error(exc: OSError) -> None:
+        walk_errors.append(exc)
+
+    for dirpath, dirnames, filenames in os.walk(
+        root, topdown=True, onerror=_on_walk_error, followlinks=False
+    ):
+        if walk_errors:
+            return f"Staging directory traversal failed: {walk_errors[0]}"
         total_files += len(dirnames) + len(filenames)
         if total_files > max_files:
             return f"Staging file count exceeded {max_files}"
         base = Path(dirpath)
-        for name in filenames:
-            with contextlib.suppress(OSError):
-                st = (base / name).lstat()
-                blocks_bytes = getattr(st, "st_blocks", 0) * 512
-                total_bytes += max(st.st_size, blocks_bytes)
-                if total_bytes > max_bytes:
-                    return f"Staging storage exceeded {max_bytes} bytes ({total_bytes})"
+        for dname in dirnames:
+            dp = base / dname
+            try:
+                dst = dp.lstat()
+            except FileNotFoundError as exc:
+                if not os.access(base, os.R_OK | os.X_OK):
+                    return f"Staging directory stat failed: {exc}"
+                continue
+            except OSError as exc:
+                return f"Staging directory stat failed: {exc}"
+            if stat.S_ISDIR(dst.st_mode) and (
+                (dst.st_mode & 0o500) != 0o500 or not os.access(dp, os.R_OK | os.X_OK)
+            ):
+                return (
+                    f"Staging directory {dp.name!r} lacks read/traverse permissions "
+                    f"({oct(dst.st_mode & 0o777)})"
+                )
+            d_blocks = getattr(dst, "st_blocks", 0) * 512
+            total_bytes += max(dst.st_size, d_blocks)
+            if total_bytes > max_bytes:
+                return f"Staging storage exceeded {max_bytes} bytes ({total_bytes})"
+        for fname in filenames:
+            fp = base / fname
+            try:
+                fst = fp.lstat()
+            except FileNotFoundError as exc:
+                if not os.access(base, os.R_OK | os.X_OK):
+                    return f"Staging file stat failed: {exc}"
+                continue
+            except OSError as exc:
+                return f"Staging file stat failed: {exc}"
+            f_blocks = getattr(fst, "st_blocks", 0) * 512
+            total_bytes += max(fst.st_size, f_blocks)
+            if total_bytes > max_bytes:
+                return f"Staging storage exceeded {max_bytes} bytes ({total_bytes})"
+    if walk_errors:
+        return f"Staging directory traversal failed: {walk_errors[0]}"
     return None
 
 
@@ -2536,7 +3281,7 @@ def invoke_adapter(
                         _terminate_process_group(proc.pid, proc, trial_token)
                         break
                     try:
-                        returncode = proc.wait(timeout=min(0.25, remaining))
+                        returncode = proc.wait(timeout=min(0.1, remaining))
                         break
                     except subprocess.TimeoutExpired:
                         q_err = _staging_usage_exceeded(
@@ -2549,13 +3294,16 @@ def invoke_adapter(
             finally:
                 _terminate_process_group(proc.pid, proc, trial_token)
                 log_thread.join(timeout=2.0)
+                if quota_error is None:
+                    quota_error = _staging_usage_exceeded(
+                        sbox, MAX_STAGE_TOTAL_BYTES, MAX_STAGE_FILES
+                    )
                 _restore_staging_permissions(sbox)
+                if quota_error is None:
+                    quota_error = _staging_usage_exceeded(
+                        sbox, MAX_STAGE_TOTAL_BYTES, MAX_STAGE_FILES
+                    )
             wall_ms = max(1, round((time.monotonic() - started) * 1000))
-
-            if quota_error is None:
-                quota_error = _staging_usage_exceeded(
-                    sbox, MAX_STAGE_TOTAL_BYTES, MAX_STAGE_FILES
-                )
             staged_bytes = None
             size_error: str | None = quota_error
             if size_error is None:

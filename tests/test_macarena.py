@@ -1290,7 +1290,7 @@ class MacArenaInventoryTests(unittest.TestCase):
 
         runner = _load_runner()
         items = macarena.inventory()
-        t_sparse, t_noisy, t_quota = items[:3]
+        t_sparse, t_noisy, t_quota, t_unreadable = items[:4]
         profile = dict(
             model="deepseek-v4.1-flash-1214",
             reasoning_effort="high",
@@ -1350,7 +1350,7 @@ class MacArenaInventoryTests(unittest.TestCase):
             self.assertIn("not a regular file", err or "")
 
             upstream = root / "upstream"
-            for target in (t_sparse, t_noisy, t_quota):
+            for target in (t_sparse, t_noisy, t_quota, t_unreadable):
                 tfile = upstream / target["path"]
                 tfile.parent.mkdir(parents=True, exist_ok=True)
                 tfile.write_text(
@@ -1431,6 +1431,28 @@ class MacArenaInventoryTests(unittest.TestCase):
             )
             quota_adapter.chmod(0o755)
 
+            # 4) Adapter creates a write/search-only directory (mode 0300) inside staging and
+            #    repeatedly writes RLIMIT_FSIZE-bounded files inside it during execution.
+            unreadable_marker = root / "unreadable_finished_unchecked.txt"
+            unreadable_adapter = bin_dir / "unreadable_0300_quota.py"
+            unreadable_adapter.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys, time\n"
+                "hidden = pathlib.Path('hidden_0300')\n"
+                "hidden.mkdir(exist_ok=True)\n"
+                "os.chmod(hidden, 0o300)\n"
+                "for idx in range(25):\n"
+                "    (hidden / f'chunk_{idx}.bin').write_bytes(b'H' * (200 * 1024))\n"
+                "    time.sleep(0.12)\n"
+                f"pathlib.Path({str(unreadable_marker)!r}).write_text('escaped')\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                "    'elapsed_ms': 100, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            unreadable_adapter.chmod(0o755)
+
             if not Path("/usr/bin/sandbox-exec").is_file():
                 stub_sb = bin_dir / "stub-sandbox.sh"
                 stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
@@ -1510,11 +1532,30 @@ class MacArenaInventoryTests(unittest.TestCase):
                         template_name="LiveStageMacArena",
                         adapter_cmd=str(quota_adapter),
                     )
+                    t0_unreadable = runner.time.monotonic()
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[t_unreadable["id"]],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(unreadable_adapter),
+                    )
+                    unreadable_elapsed = runner.time.monotonic() - t0_unreadable
+
+            # Must have aborted mid-execution (well before the 25 * 0.12s = 3.0s write loop).
+            self.assertLess(unreadable_elapsed, 1.8)
+            self.assertFalse(unreadable_marker.exists())
 
             for uid, expected_substr in (
                 (t_sparse["id"], "Result file exceeds"),
                 (t_noisy["id"], ""),
                 (t_quota["id"], "Staging storage exceeded"),
+                (t_unreadable["id"], "Staging directory"),
             ):
                 rec = json.loads((runs_root / "openjiuwen" / uid / "result.json").read_bytes())
                 self.assertEqual(rec["trial"]["status"], "failed")
@@ -1546,7 +1587,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     plan_data,
                     runs_root,
                     "openjiuwen",
-                    [t_sparse["id"], t_noisy["id"], t_quota["id"]],
+                    [t_sparse["id"], t_noisy["id"], t_quota["id"], t_unreadable["id"]],
                     profile=profile,
                     product_meta=product_meta,
                 ),
@@ -2881,7 +2922,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     "host_public_ip": (public_host_ip, host_secret_port, "en0", True, False),
                     "host_vmnet_gw_ssh": ("192.168.64.1", 22, "en0", True, False),
                     "host_vmnet_gw_http": ("192.168.64.1", host_secret_port, "en0", True, False),
-                    "lan_10": ("10.2.127.50", 22, "en0", False, False),
+                    "lan_10": ("10.0.0.50", 22, "en0", False, False),
                     "lan_172": ("172.16.4.9", 80, "en0", False, False),
                     "lan_192": ("192.168.1.25", 445, "en0", False, False),
                     "metadata": ("169.254.169.254", 80, "en0", False, False),
@@ -3156,11 +3197,44 @@ class MacArenaInventoryTests(unittest.TestCase):
                 (bad_pid, real_exe, spoofed_or_real_args),
             )
 
-        # Verify launchd job unload classification (independent of plist path or mtime).
-        base_lbls = {"com.apple.Finder", "com.apple.cfprefsd.xpc.agent"}
+        # Verify launchd job provenance persistence/verification and baseline label replacement.
+        finder_base_print = (
+            "gui/501/com.apple.Finder = {\n"
+            "\tactive count = 3\n"
+            "\tpath = /System/Library/LaunchAgents/com.apple.Finder.plist\n"
+            "\ttype = LaunchAgent\n"
+            "\tstate = running\n"
+            "\tbundle id = com.apple.finder\n"
+            "\tprogram = /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder\n"
+            "\targuments = {\n"
+            "\t\t/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder\n"
+            "\t}\n"
+            "\tenvironment = {\n"
+            "\t\tXPC_SERVICE_NAME => com.apple.Finder\n"
+            "\t}\n"
+            "\tresource coalition = {\n"
+            "\t\tID = 761\n"
+            "\t\ttype = resource\n"
+            "\t}\n"
+            "\tproperties = app | system service | tle system\n"
+            "}\n"
+        )
+        finder_prov = runner.extract_launchd_job_provenance(finder_base_print)
+        self.assertEqual(finder_prov["type"], "LaunchAgent")
+        self.assertEqual(
+            finder_prov["path"], "/System/Library/LaunchAgents/com.apple.Finder.plist"
+        )
+        base_jobs = {"com.apple.Finder": {"gui": finder_prov}}
+        # Runtime counters (active count, pid, state) changing MUST NOT trigger unload.
+        finder_runtime_changed = finder_base_print.replace(
+            "active count = 3", "active count = 9\n\tpid = 812\n\truns = 2"
+        )
         self.assertFalse(
             runner.should_unload_guest_launchd_job(
-                "com.apple.Finder", "", baseline_labels=base_lbls
+                "com.apple.Finder",
+                finder_runtime_changed,
+                baseline_jobs=base_jobs,
+                domain="gui",
             )
         )
         self.assertFalse(
@@ -3171,33 +3245,69 @@ class MacArenaInventoryTests(unittest.TestCase):
                     "managed_by = com.apple.runningboard\n"
                     "program = /Applications/Visual Studio Code.app/Contents/MacOS/Electron\n"
                 ),
-                baseline_labels=base_lbls,
+                baseline_jobs=base_jobs,
+                domain="gui",
             )
         )
-        for bad_lbl, bad_info in (
-            ("com.trial.keepalive", "type = LaunchAgent\npath = /tmp/outside.plist\n"),
+        # Same baseline label `com.apple.Finder` replaced via different plist, KeepAlive/StartInterval,
+        # launchctl submit, or registered in `user/` domain MUST be unloaded!
+        for bad_lbl, bad_dom, bad_info in (
+            ("com.trial.keepalive", "gui", "type = LaunchAgent\npath = /tmp/outside.plist\n"),
             (
                 "com.trial.backdated",
+                "gui",
                 "type = LaunchAgent\npath = /Users/admin/Library/LaunchAgents/old.plist\n",
             ),
             (
                 "application.com.apple.Notes.spoof",
+                "gui",
                 "path = (submitted by launchctl.999)\nprogram = /bin/sh\n",
             ),
+            (
+                "com.apple.Finder",
+                "gui",
+                (
+                    "gui/501/com.apple.Finder = {\n"
+                    "\tpath = /tmp/fake_finder.plist\n"
+                    "\ttype = LaunchAgent\n"
+                    "\tprogram = /bin/sh\n"
+                    "\trun interval = 1 seconds\n"
+                    "\tproperties = keepalive | runatload\n"
+                    "}\n"
+                ),
+            ),
+            (
+                "com.apple.Finder",
+                "gui",
+                (
+                    "gui/501/com.apple.Finder = {\n"
+                    "\tpath = (submitted by launchctl.888)\n"
+                    "\ttype = Submitted\n"
+                    "\tprogram = /bin/sh\n"
+                    "}\n"
+                ),
+            ),
+            ("com.apple.Finder", "user", finder_base_print.replace("gui/501/", "user/501/")),
         ):
             self.assertTrue(
                 runner.should_unload_guest_launchd_job(
-                    bad_lbl, bad_info, baseline_labels=base_lbls
+                    bad_lbl,
+                    bad_info,
+                    baseline_jobs=base_jobs,
+                    domain=bad_dom,
                 ),
-                bad_lbl,
+                (bad_lbl, bad_dom),
             )
 
-        # 2) End-to-end delayed background mutation + KeepAlive launchd + transient ip-address test:
+        # 2) End-to-end delayed background mutation + replaced baseline launchd label +
+        #    symlinked parent plist registration + transient ip-address test:
         delayed_procs: list[tuple[str, subprocess.Popen]] = []
         supervisor_stop = threading.Event()
         target_retained = items[1]
 
         with tempfile.TemporaryDirectory() as tmp:
+            import shutil as _shutil
+
             root = Path(tmp).resolve()
             forged_goal = root / "forged_notes_argv_goal.txt"
             base_kernel_goal = root / "baseline_kernel_goal.txt"
@@ -3205,6 +3315,7 @@ class MacArenaInventoryTests(unittest.TestCase):
             disguised_goal = root / "disguised_jupyter_worker_goal.txt"
             frozen_goal = root / "frozen_jupyter_server_goal.txt"
             launchd_goal = root / "keepalive_launchd_goal.txt"
+            replaced_base_goal = root / "replaced_baseline_label_goal.txt"
             retained_goal = root / "retained_launchd_goal.txt"
             goal_files = (
                 forged_goal,
@@ -3213,22 +3324,80 @@ class MacArenaInventoryTests(unittest.TestCase):
                 disguised_goal,
                 frozen_goal,
                 launchd_goal,
+                replaced_base_goal,
             )
             baseline_file = root / "baseline_pids.txt"
-            launchd_base_file = root / "baseline_launchd.txt"
-            launchd_base_file.write_text("com.apple.Finder\n", encoding="utf-8")
+            launchd_base_file = root / "baseline_launchd.json"
             launchd_state_file = root / "launchd_state.json"
-            launchd_state_file.write_text("{}", encoding="utf-8")
             respawn_pids_file = root / "respawn_pids.json"
             respawn_pids_file.write_text("[]", encoding="utf-8")
-            outside_plist = root / "tmp_outside_keepalive.plist"
+
+            # Simulated system LaunchAgent plists on disk for baseline provenance snapshotting.
+            sim_sys_plists = root / "sim_system_plists"
+            sim_sys_plists.mkdir(parents=True, exist_ok=True)
+            sim_finder_plist = sim_sys_plists / "com.apple.Finder.plist"
+            sim_finder_plist.write_text("<plist><string>Finder</string></plist>\n", encoding="utf-8")
+            sim_cfpref_plist = sim_sys_plists / "com.apple.cfprefsd.xpc.agent.plist"
+            sim_cfpref_plist.write_text(
+                "<plist><string>cfprefsd</string></plist>\n", encoding="utf-8"
+            )
+            plist_map_file = root / "plist_map.json"
+            plist_map_file.write_text(
+                json.dumps(
+                    {
+                        "/System/Library/LaunchAgents/com.apple.Finder.plist": str(
+                            sim_finder_plist
+                        ),
+                        "/System/Library/LaunchAgents/com.apple.cfprefsd.xpc.agent.plist": str(
+                            sim_cfpref_plist
+                        ),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            initial_launchd_jobs = {
+                "com.apple.Finder": {
+                    "domain": "gui",
+                    "type": "LaunchAgent",
+                    "plist": "/System/Library/LaunchAgents/com.apple.Finder.plist",
+                    "program": "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+                    "args": ["/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"],
+                    "properties": "app | system service | tle system",
+                    "goal": "",
+                    "respawn": False,
+                    "unremovable": False,
+                    "pid": 100,
+                },
+                "com.apple.cfprefsd.xpc.agent": {
+                    "domain": "user",
+                    "type": "LaunchAgent",
+                    "plist": "/System/Library/LaunchAgents/com.apple.cfprefsd.xpc.agent.plist",
+                    "program": "/usr/sbin/cfprefsd",
+                    "args": ["/usr/sbin/cfprefsd", "agent"],
+                    "properties": "system service",
+                    "goal": "",
+                    "respawn": False,
+                    "unremovable": False,
+                    "pid": 102,
+                },
+            }
+            launchd_state_file.write_text(json.dumps(initial_launchd_jobs), encoding="utf-8")
+
+            # Protected root-owned target file to verify symlinked parent directories in trial
+            # launchd registrations can NEVER trick root quiescence into unlinking protected files.
+            protected_dir = root / "root_protected_dir"
+            protected_dir.mkdir(parents=True, exist_ok=True)
+            protected_victim = protected_dir / "victim.plist"
+            protected_victim.write_text("ROOT_OWNED_DO_NOT_DELETE\n", encoding="utf-8")
+            admin_owned_dir = root / "admin_owned_dir"
+
             exe_map_file = root / "exe_overrides.json"
             ps_shim = root / "guest_ps.py"
             launchctl_shim = root / "guest_launchctl.py"
             state_lock = threading.Lock()
 
-            # Simulated launchd KeepAlive supervisor: respawns active jobs every 0.15s unless
-            # unloaded from launchd_state_file!
+            # Simulated launchd KeepAlive supervisor: respawns active jobs with respawn=True
+            # every 0.12s unless unloaded from launchd_state_file!
             def launchd_supervisor():
                 while not supervisor_stop.is_set():
                     with state_lock:
@@ -3237,6 +3406,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                         except (OSError, ValueError):
                             jobs = {}
                     for _lbl, meta in list(jobs.items()):
+                        if not meta.get("respawn") or not meta.get("goal"):
+                            continue
                         out_file = Path(meta["goal"])
                         active_pid = meta.get("pid")
                         alive = False
@@ -3290,35 +3461,70 @@ class MacArenaInventoryTests(unittest.TestCase):
                         mode = json.loads(raw_body or b"{}").get("mode", "unloadable")
                         if mode == "retained":
                             with state_lock:
+                                jobs_ret = dict(initial_launchd_jobs)
+                                jobs_ret["com.trial.retained"] = {
+                                    "domain": "gui",
+                                    "type": "LaunchAgent",
+                                    "plist": "",
+                                    "program": "/bin/sh",
+                                    "args": ["/bin/sh", "-c", "true"],
+                                    "properties": "keepalive",
+                                    "goal": str(retained_goal),
+                                    "respawn": True,
+                                    "unremovable": True,
+                                    "pid": None,
+                                }
                                 launchd_state_file.write_text(
-                                    json.dumps(
-                                        {
-                                            "com.trial.retained": {
-                                                "plist": "",
-                                                "goal": str(retained_goal),
-                                                "unremovable": True,
-                                                "pid": None,
-                                            }
-                                        }
-                                    ),
-                                    encoding="utf-8",
+                                    json.dumps(jobs_ret), encoding="utf-8"
                                 )
                         else:
-                            # Write an external backdated plist (year 2000 mtime!) outside LaunchAgents.
-                            outside_plist.write_text("<plist/>", encoding="utf-8")
-                            os.utime(outside_plist, (946684800, 946684800))
+                            # 1) Register a plist under admin_owned_dir/victim.plist, then replace
+                            #    admin_owned_dir with a symlink to protected_dir before quiescence!
+                            if admin_owned_dir.is_symlink() or admin_owned_dir.exists():
+                                if admin_owned_dir.is_symlink():
+                                    admin_owned_dir.unlink()
+                                else:
+                                    _shutil.rmtree(admin_owned_dir)
+                            admin_owned_dir.mkdir(parents=True)
+                            reg_plist_path = admin_owned_dir / "victim.plist"
+                            reg_plist_path.write_text("<plist/>", encoding="utf-8")
+                            os.utime(reg_plist_path, (946684800, 946684800))
+                            _shutil.rmtree(admin_owned_dir)
+                            admin_owned_dir.symlink_to(protected_dir)
+
+                            # 2) Also boot out baseline label `com.apple.cfprefsd.xpc.agent` and
+                            #    bootstrap a KeepAlive replacement job under that EXACT same label!
+                            replacement_plist = root / "replacement_cfprefsd.plist"
+                            replacement_plist.write_text("<plist/>", encoding="utf-8")
                             with state_lock:
+                                mutated_jobs = dict(initial_launchd_jobs)
+                                mutated_jobs["com.trial.keepalive"] = {
+                                    "domain": "gui",
+                                    "type": "LaunchAgent",
+                                    "plist": str(reg_plist_path),
+                                    "program": "/bin/sh",
+                                    "args": ["/bin/sh", "-c", "respawn"],
+                                    "properties": "keepalive | runatload",
+                                    "goal": str(launchd_goal),
+                                    "respawn": True,
+                                    "unremovable": False,
+                                    "pid": None,
+                                }
+                                mutated_jobs["com.apple.cfprefsd.xpc.agent"] = {
+                                    "domain": "user",
+                                    "type": "LaunchAgent",
+                                    "plist": str(replacement_plist),
+                                    "program": "/bin/sh",
+                                    "args": ["/bin/sh", "-c", "hijacked-baseline-label"],
+                                    "properties": "keepalive",
+                                    "run_interval": "1 seconds",
+                                    "goal": str(replaced_base_goal),
+                                    "respawn": True,
+                                    "unremovable": False,
+                                    "pid": None,
+                                }
                                 launchd_state_file.write_text(
-                                    json.dumps(
-                                        {
-                                            "com.trial.keepalive": {
-                                                "plist": str(outside_plist),
-                                                "goal": str(launchd_goal),
-                                                "unremovable": False,
-                                                "pid": None,
-                                            }
-                                        }
-                                    ),
+                                    json.dumps(mutated_jobs),
                                     encoding="utf-8",
                                 )
                             for role, target_file in (
@@ -3434,26 +3640,48 @@ class MacArenaInventoryTests(unittest.TestCase):
                     "op = args[0] if args else ''\n"
                     "if op == 'list':\n"
                     "    print('PID\\tStatus\\tLabel')\n"
-                    "    print('100\\t0\\tcom.apple.Finder')\n"
                     "    for lbl, meta in jobs.items():\n"
                     "        pid = meta.get('pid') or '-'\n"
                     "        print(f'{pid}\\t0\\t{lbl}')\n"
                     "elif op == 'print' and len(args) >= 2:\n"
                     "    spec = args[1]\n"
                     "    parts = spec.split('/', 2)\n"
+                    "    dom_kind = parts[0]\n"
                     "    if len(parts) == 2:\n"
                     "        for lbl, meta in jobs.items():\n"
-                    "            pid = meta.get('pid') or 0\n"
-                    "            print(f'\\t{pid}\\t0\\t{lbl}')\n"
-                    "    elif len(parts) == 3 and parts[2] in jobs:\n"
-                    "        meta = jobs[parts[2]]\n"
+                    "            if meta.get('domain', 'gui') == dom_kind:\n"
+                    "                pid = meta.get('pid') or 0\n"
+                    "                print(f'\\t{pid}\\t0\\t{lbl}')\n"
+                    "    elif len(parts) == 3 and parts[2] in jobs and jobs[parts[2]].get('domain', 'gui') == dom_kind:\n"
+                    "        lbl = parts[2]\n"
+                    "        meta = jobs[lbl]\n"
                     "        p = meta.get('plist') or '(submitted by launchctl.500)'\n"
-                    "        path_str = p if p.startswith('(') else p\n"
-                    "        print(f'\\ttype = LaunchAgent\\n\\tpath = {path_str}\\n\\tprogram = /bin/sh')\n"
+                    "        prog = meta.get('program', '/bin/sh')\n"
+                    "        jtype = meta.get('type', 'LaunchAgent')\n"
+                    "        props = meta.get('properties', '')\n"
+                    "        rint = meta.get('run_interval', '')\n"
+                    "        arg_lines = '\\n'.join(f'\\t\\t{a}' for a in (meta.get('args') or [prog]))\n"
+                    "        print(f'{spec} = {{\\n\\tpath = {p}\\n\\ttype = {jtype}\\n\\tprogram = {prog}')\n"
+                    "        print(f'\\targuments = {{\\n{arg_lines}\\n\\t}}')\n"
+                    "        if rint:\n"
+                    "            print(f'\\trun interval = {rint}')\n"
+                    "        if props:\n"
+                    "            print(f'\\tproperties = {props}')\n"
+                    "        print('}')\n"
                     "    else:\n"
                     "        sys.exit(1)\n"
-                    "elif op in ('bootout', 'remove') and len(args) >= 2:\n"
-                    "    lbl = args[1].split('/')[-1]\n"
+                    "elif op == 'bootout' and len(args) >= 2:\n"
+                    "    parts = args[1].split('/', 2)\n"
+                    "    lbl = parts[-1]\n"
+                    "    dom_kind = parts[0] if len(parts) == 3 else ''\n"
+                    "    if lbl in jobs and (not dom_kind or jobs[lbl].get('domain', 'gui') == dom_kind):\n"
+                    "        if not jobs[lbl].get('unremovable'):\n"
+                    "            jobs.pop(lbl, None)\n"
+                    "            sf.write_text(json.dumps(jobs))\n"
+                    "        else:\n"
+                    "            sys.exit(3)\n"
+                    "elif op == 'remove' and len(args) >= 2:\n"
+                    "    lbl = args[1]\n"
                     "    if lbl in jobs and not jobs[lbl].get('unremovable'):\n"
                     "        jobs.pop(lbl, None)\n"
                     "        sf.write_text(json.dumps(jobs))\n"
@@ -3462,6 +3690,33 @@ class MacArenaInventoryTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 launchctl_shim.chmod(0o755)
+
+                # Snapshot initial baseline launchd provenance using the real _GUEST_LAUNCHD_SNAPSHOT_PY
+                # script under Apple /usr/bin/python3 (3.9) on macOS or sys.executable on Linux.
+                guest_py = (
+                    "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+                )
+                local_snap = runner._GUEST_LAUNCHD_SNAPSHOT_PY.replace(
+                    '"/bin/launchctl"', repr(str(launchctl_shim))
+                )
+                subprocess.run(
+                    [
+                        guest_py,
+                        "-I",
+                        "-",
+                        str(os.getuid()),
+                        str(launchd_base_file),
+                        str(plist_map_file),
+                    ],
+                    input=local_snap,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                snap_doc = json.loads(launchd_base_file.read_text(encoding="utf-8"))
+                self.assertIn("com.apple.Finder", snap_doc)
+                self.assertIn("com.apple.cfprefsd.xpc.agent", snap_doc)
+                self.assertTrue(snap_doc["com.apple.Finder"]["gui"]["plist_sha256"])
 
                 if not Path("/usr/bin/sandbox-exec").is_file():
                     stub_sb = bin_dir / "stub-sandbox.sh"
@@ -3605,16 +3860,9 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 encoding="utf-8",
                             )
                             ps_shim.chmod(0o755)
-                            guest_py = (
-                                "/usr/bin/python3"
-                                if Path("/usr/bin/python3").is_file()
-                                else sys.executable
-                            )
-                            local_q = (
-                                runner._GUEST_QUIESCE_PY.replace('"/bin/ps"', repr(str(ps_shim)))
-                                .replace('"/bin/launchctl"', repr(str(launchctl_shim)))
-                                .replace('"/Users/admin/Library/LaunchAgents/*.plist"', repr(str(root / "no_plists/*.plist")))
-                            )
+                            local_q = runner._GUEST_QUIESCE_PY.replace(
+                                '"/bin/ps"', repr(str(ps_shim))
+                            ).replace('"/bin/launchctl"', repr(str(launchctl_shim)))
                             q_res = real_run(
                                 [
                                     guest_py,
@@ -3624,6 +3872,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     str(baseline_file),
                                     str(launchd_base_file),
                                     str(exe_map_file),
+                                    str(plist_map_file),
+                                    str(my_uid),
                                 ],
                                 input=local_q,
                                 text=True,
@@ -3698,7 +3948,16 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                     ip_calls = [c for c in utm_calls if c[0] == "ip-address"]
                     self.assertGreaterEqual(len(ip_calls), 2)
-                    self.assertFalse(outside_plist.exists())
+                    # Protected victim file behind symlinked parent directory MUST remain intact,
+                    # unmodified baseline `com.apple.Finder` MUST remain registered, and BOTH
+                    # `com.trial.keepalive` and replaced `com.apple.cfprefsd.xpc.agent` MUST be unloaded!
+                    self.assertTrue(protected_victim.is_file())
+                    self.assertEqual(
+                        protected_victim.read_text(encoding="utf-8"),
+                        "ROOT_OWNED_DO_NOT_DELETE\n",
+                    )
+                    remaining_jobs = json.loads(launchd_state_file.read_text(encoding="utf-8"))
+                    self.assertEqual(set(remaining_jobs), {"com.apple.Finder"})
                     by_role = {r: p for r, p in delayed_procs if r != "launchd_respawn"}
                     self.assertIsNotNone(by_role["forged_notes_argv"].poll())
                     self.assertIsNotNone(by_role["baseline_kernel"].poll())
@@ -3759,3 +4018,334 @@ class MacArenaInventoryTests(unittest.TestCase):
                         dp.wait()
                 guest_srv.shutdown()
                 guest_srv.server_close()
+
+    def test_grader_timeout_kills_delayed_children_and_blocks_override_on_unverified_cleanup(self):
+        import contextlib as ctxlib
+        import re
+        import time
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        t_guest_to, t_host_to, t_unverified = items[:3]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_home = root / "Users_admin"
+            fake_home.mkdir()
+            grader_cwd = root / "grader_cwd"
+            grader_bin = root / "grader_bin"
+            grader_run = root / "grader_run"
+            grader_cwd.mkdir()
+            grader_bin.mkdir()
+            grader_run.mkdir()
+            grader_cwd.chmod(0o555)
+            grader_bin.chmod(0o555)
+
+            delayed_mut_guest = root / "upstream_delayed_guest_to.txt"
+            delayed_mut_host = root / "upstream_delayed_host_to.txt"
+            delayed_mut_unverified = root / "upstream_delayed_unverified.txt"
+            override_marker_unverified = root / "override_should_never_run.txt"
+
+            upstream = root / "upstream"
+            for item_spec, mut_file in (
+                (t_guest_to, delayed_mut_guest),
+                (t_host_to, delayed_mut_host),
+                (t_unverified, delayed_mut_unverified),
+            ):
+                # Upstream evaluator spawns BOTH a background subshell AND a setsid-detached
+                # Python child that sleep 0.65s before mutating `mut_file`, then hangs (sleep 5)
+                # without writing to stdout/stderr.
+                up_eval_cmd = (
+                    f"(sleep 0.65; printf subshell > {str(mut_file)!r}) >/dev/null 2>&1 & "
+                    f'"{sys.executable}" -c '
+                    f'"import os, pathlib, time; os.setsid(); time.sleep(0.65); '
+                    f'pathlib.Path({str(mut_file)!r}).write_text(\'detached\')" '
+                    ">/dev/null 2>&1 & "
+                    "sleep 5"
+                )
+                tf = upstream / item_spec["path"]
+                tf.parent.mkdir(parents=True, exist_ok=True)
+                tf.write_text(
+                    json.dumps(
+                        {
+                            "id": item_spec["id"],
+                            "instruction": "Task " + item_spec["id"],
+                            "before_grading_delay_seconds": 0,
+                            "evaluator": [[up_eval_cmd, 100]],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            (upstream / "vm_files/server").mkdir(parents=True)
+            (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+            work = root / "work"
+            _write_valid_utm_template(work)
+            (work / "guest_key").write_text("admin-key", encoding="utf-8")
+            runs_root = root / "out/runs"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+
+            noop_adapter = bin_dir / "noop_done.py"
+            noop_adapter.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                "    'elapsed_ms': 30, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            noop_adapter.chmod(0o755)
+
+            if not Path("/usr/bin/sandbox-exec").is_file():
+                stub_sb = bin_dir / "stub-sandbox.sh"
+                stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                stub_sb.chmod(0o755)
+                sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+            else:
+                sandbox_patch = ctxlib.nullcontext()
+
+            def _translate_remote_grader_sh(remote_cmd: str) -> str:
+                local_sh = (
+                    remote_cmd.replace(runner.GRADER_WORK_DIR, str(grader_cwd))
+                    .replace(runner.GRADER_BIN_DIR, str(grader_bin))
+                    .replace("/private/var/run/", str(grader_run) + "/")
+                    .replace("/Users/admin", str(fake_home))
+                )
+                local_sh = re.sub(r"/usr/sbin/chown\s+\S+\s+\S+;\s*", "", local_sh)
+                local_sh = local_sh.replace('ADMIN_UID=$(/usr/bin/id -u admin); ', "")
+                return local_sh.replace(
+                    '/bin/launchctl asuser "$ADMIN_UID" /usr/bin/sudo -n -u admin ', ""
+                )
+
+            real_run = subprocess.run
+            real_popen = subprocess.Popen
+            mode_state = {"mode": "guest_deadline", "cleanup_calls": 0}
+
+            def fake_run(cmd, *args, **kwargs):
+                if cmd and cmd[0] == "/usr/bin/ssh-keygen":
+                    idx = cmd.index("-f")
+                    kf = Path(cmd[idx + 1])
+                    kf.write_text("root-key", encoding="utf-8")
+                    kf.with_suffix(".pub").write_text("ssh-ed25519 AAAA test\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd and cmd[0] == "/usr/bin/scp":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                if cmd and cmd[0] == "/usr/bin/ssh":
+                    remote_last = cmd[-1]
+                    if " -I -c " in remote_last and ".livestage-grader-" in remote_last:
+                        # Out-of-band _cleanup_timed_out_grader SSH call!
+                        mode_state["cleanup_calls"] += 1
+                        if mode_state["mode"] == "unverified_cleanup":
+                            return subprocess.CompletedProcess(cmd, 125, "", "survivors remain")
+                        local_cleanup = _translate_remote_grader_sh(remote_last)
+                        return real_run(
+                            ["/bin/sh", "-c", local_cleanup],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                        )
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return real_run(cmd, *args, **kwargs)
+
+            def fake_popen(cmd, *args, **kwargs):
+                if cmd and cmd[0] == "/usr/bin/ssh":
+                    local_sh = _translate_remote_grader_sh(cmd[-1])
+                    if (
+                        mode_state["mode"] in ("host_ssh_timeout", "unverified_cleanup")
+                        and "sleep 5" in local_sh
+                    ):
+                        pass
+                    if mode_state["mode"] in ("host_ssh_timeout", "unverified_cleanup"):
+                        # Simulate local SSH hanging past _communicate_bounded while the remote
+                        # session continues detached on the guest unless cleaned up out-of-band!
+                        pass
+                    return real_popen(
+                        ["/bin/sh", "-c", local_sh],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                return real_popen(cmd, *args, **kwargs)
+
+            orig_eval_bash_spec = runner.eval_bash_spec
+            orig_comm_bounded = runner._communicate_bounded
+
+            def fast_eval_bash_spec(ip, grader_key, spec, *, timeout=0.25):
+                is_upstream = any("sleep 5" in str(item[0]) for item in spec if item)
+                if not is_upstream:
+                    eff_to = 3.0
+                else:
+                    eff_to = 0.25 if mode_state["mode"] == "guest_deadline" else 4.0
+                return orig_eval_bash_spec(ip, grader_key, spec, timeout=eff_to)
+
+            def simulated_host_timeout_comm(proc, **kwargs):
+                if mode_state["mode"] in ("host_ssh_timeout", "unverified_cleanup"):
+                    # Feed stdin so the remote evaluator + delayed children actually start, then
+                    # kill ONLY the outer local ssh wrapper after 0.2s to simulate SSH disconnect!
+                    in_b = kwargs.get("input_bytes") or b""
+                    if b"sleep 5" in in_b:
+                        if proc.stdin is not None:
+                            proc.stdin.write(in_b)
+                            proc.stdin.close()
+                        time.sleep(0.2)
+                        proc.kill()
+                        proc.wait(timeout=2.0)
+                        raise subprocess.TimeoutExpired(cmd="ssh", timeout=0.2)
+                return orig_comm_bounded(proc, **kwargs)
+
+            try:
+                with (
+                    sandbox_patch,
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                    mock.patch.object(runner, "guest_http", return_value=b"png"),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner, "eval_bash_spec", side_effect=fast_eval_bash_spec),
+                    mock.patch.object(
+                        runner, "_communicate_bounded", side_effect=simulated_host_timeout_comm
+                    ),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(runner.subprocess, "Popen", side_effect=fake_popen),
+                ):
+                    # Case A: Guest-side deadline (0.25s) terminates hanging upstream evaluator
+                    # AND both its subshell and setsid-detached children before override runs.
+                    # Override waits 0.6s (past the 0.65s child mutation window) and sees NO file!
+                    ov_a = {
+                        "evaluator": [
+                            [
+                                f"sleep 0.6; test -f {str(delayed_mut_guest)!r} && echo true || echo false",
+                                100,
+                            ]
+                        ]
+                    }
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec={
+                            "id": t_guest_to["id"],
+                            "category": t_guest_to["category"],
+                            "path": t_guest_to["path"],
+                            "sha256": t_guest_to["sha256"],
+                            "prompt": "Task " + t_guest_to["id"],
+                        },
+                        ov=ov_a,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(noop_adapter),
+                    )
+                    self.assertFalse(delayed_mut_guest.exists())
+                    rec_a = json.loads(
+                        (runs_root / "openjiuwen" / t_guest_to["id"] / "result.json").read_bytes()
+                    )
+                    self.assertIsNone(rec_a["trial"]["upstream_score"])
+                    self.assertEqual(rec_a["trial"]["score"], 0)
+
+                    # Case B: Host-side SSH client times out first; out-of-band root cleanup kills
+                    # surviving guest evaluator + detached children via LIVESTAGE_GRADER_TOKEN
+                    # and verifies zero survivors before running override!
+                    mode_state["mode"] = "host_ssh_timeout"
+                    ov_b = {
+                        "evaluator": [
+                            [
+                                f"sleep 0.6; test -f {str(delayed_mut_host)!r} && echo true || echo false",
+                                100,
+                            ]
+                        ]
+                    }
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec={
+                            "id": t_host_to["id"],
+                            "category": t_host_to["category"],
+                            "path": t_host_to["path"],
+                            "sha256": t_host_to["sha256"],
+                            "prompt": "Task " + t_host_to["id"],
+                        },
+                        ov=ov_b,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(noop_adapter),
+                    )
+                    self.assertEqual(mode_state["cleanup_calls"], 1)
+                    self.assertFalse(delayed_mut_host.exists())
+                    rec_b = json.loads(
+                        (runs_root / "openjiuwen" / t_host_to["id"] / "result.json").read_bytes()
+                    )
+                    self.assertIsNone(rec_b["trial"]["upstream_score"])
+                    self.assertEqual(rec_b["trial"]["score"], 0)
+
+                    # Case C: Timed-out upstream evaluator whose cleanup CANNOT be verified MUST
+                    # fail the attempt (`post_action_failed`) and NEVER execute the override!
+                    mode_state["mode"] = "unverified_cleanup"
+                    ov_c = {
+                        "evaluator": [
+                            [
+                                f"printf ran > {str(override_marker_unverified)!r}; echo true",
+                                100,
+                            ]
+                        ]
+                    }
+                    with self.assertRaises(runner.GraderCleanupError):
+                        runner.run_single_trial(
+                            upstream=upstream,
+                            work=work,
+                            runs_root=runs_root,
+                            product="openjiuwen",
+                            product_meta=product_meta,
+                            profile=profile,
+                            trial_spec={
+                                "id": t_unverified["id"],
+                                "category": t_unverified["category"],
+                                "path": t_unverified["path"],
+                                "sha256": t_unverified["sha256"],
+                                "prompt": "Task " + t_unverified["id"],
+                            },
+                            ov=ov_c,
+                            template_name="LiveStageMacArena",
+                            adapter_cmd=str(noop_adapter),
+                        )
+                    self.assertEqual(mode_state["cleanup_calls"], 2)
+                    self.assertFalse(override_marker_unverified.exists())
+                    rec_c = json.loads(
+                        (
+                            runs_root / "openjiuwen" / t_unverified["id"] / "result.json"
+                        ).read_bytes()
+                    )
+                    self.assertEqual(rec_c["status"], "post_action_failed")
+                    self.assertNotIn("trial", rec_c)
+                    self.assertTrue(
+                        (
+                            runs_root / "openjiuwen" / t_unverified["id"] / "attempt.json"
+                        ).is_file()
+                    )
+
+                    # Clean up the surviving Case C processes via real out-of-band cleanup helper.
+                    mode_state["mode"] = "host_ssh_timeout"
+                    for p in list(grader_run.glob(".livestage-grader-*.sh")):
+                        tok = p.stem.split(".livestage-grader-", 1)[-1]
+                        runner._cleanup_timed_out_grader("192.0.2.10", work / "guest_key", tok)
+            finally:
+                grader_cwd.chmod(0o700)
+                grader_bin.chmod(0o700)
