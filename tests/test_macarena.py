@@ -24,21 +24,96 @@ def _load_runner():
     return module
 
 
-def _write_valid_utm_template(work: Path, name: str = "LiveStageMacArena") -> Path:
+def _write_valid_utm_template(
+    work: Path,
+    name: str = "LiveStageMacArena",
+    vm_uuid: str = "00000000-0000-0000-0000-000000000001",
+) -> Path:
     bundle = work / "templates" / f"{name}.utm"
     (bundle / "Data").mkdir(parents=True, exist_ok=True)
     (bundle / "Data/disk.img").write_bytes(b"apfs-guest-disk")
     cfg = {
         "Backend": "Apple",
         "ConfigurationVersion": 4,
-        "Information": {"Name": name, "UUID": "00000000-0000-0000-0000-000000000001"},
+        "Information": {"Name": name, "UUID": vm_uuid.upper()},
         "Virtualization": {"ClipboardSharing": False},
         "Display": [{"DynamicResolution": False}],
-        "Network": [{"MacAddress": "02:11:22:33:44:55"}],
+        "Network": [{"MacAddress": "02:11:22:33:44:55", "Mode": "Shared"}],
         "Drive": [{"ImageName": "disk.img", "ImageType": "Disk"}],
     }
     (bundle / "config.plist").write_bytes(plistlib.dumps(cfg))
     return bundle
+
+
+def _make_fake_utmctl(
+    work: Path,
+    *,
+    ip: str = "192.0.2.10",
+    clone_mutator=None,
+    call_log: list[tuple[str, ...]] | None = None,
+):
+    import shutil
+    import uuid as uuid_mod
+
+    templates_dir = work.resolve() / "templates"
+    registry: dict[str, dict] = {}
+    for bundle in sorted(templates_dir.glob("*.utm")):
+        pfile = bundle / "config.plist"
+        if pfile.is_file():
+            cfg = plistlib.loads(pfile.read_bytes())
+            info = cfg.get("Information") or {}
+            u = str(uuid_mod.UUID(info["UUID"])).upper()
+            registry[u] = {"uuid": u, "status": "stopped", "name": info["Name"], "bundle": bundle}
+
+    def _resolve_id(ident: str) -> dict:
+        up = ident.strip().upper()
+        if up in registry:
+            return registry[up]
+        for entry in registry.values():
+            if entry["name"] == ident:
+                return entry
+        raise subprocess.CalledProcessError(1, ["utmctl", ident])
+
+    def _utmctl(*args: str) -> str:
+        if call_log is not None:
+            call_log.append(tuple(args))
+        op = args[0]
+        if op == "list":
+            lines = ["UUID                                 Status   Name"]
+            for e in registry.values():
+                lines.append(f"{e['uuid']} {e['status']:8s} {e['name']}")
+            return "\n".join(lines)
+        if op == "clone":
+            src = _resolve_id(args[1])
+            cname = args[args.index("--name") + 1]
+            cu = str(uuid_mod.uuid4()).upper()
+            dst_bundle = templates_dir / f"{cname}.utm"
+            shutil.copytree(src["bundle"], dst_bundle)
+            ccfg = plistlib.loads((dst_bundle / "config.plist").read_bytes())
+            ccfg["Information"] = {"Name": cname, "UUID": cu}
+            if clone_mutator is not None:
+                clone_mutator(ccfg, dst_bundle)
+            (dst_bundle / "config.plist").write_bytes(plistlib.dumps(ccfg))
+            registry[cu] = {"uuid": cu, "status": "stopped", "name": cname, "bundle": dst_bundle}
+            return ""
+        if op == "start":
+            _resolve_id(args[1])["status"] = "started"
+            return ""
+        if op == "stop":
+            _resolve_id(args[1])["status"] = "stopped"
+            return ""
+        if op == "status":
+            return _resolve_id(args[1])["status"]
+        if op == "ip-address":
+            return ip
+        if op == "delete":
+            entry = _resolve_id(args[1])
+            registry.pop(entry["uuid"], None)
+            shutil.rmtree(entry["bundle"], ignore_errors=True)
+            return ""
+        raise AssertionError(f"Unexpected utmctl args: {args!r}")
+
+    return _utmctl
 
 
 def _write_completed_trial(
@@ -447,7 +522,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                 rel_runs = Path("rel_out/runs")
                 with (
                     sandbox_patch,
-                    mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=Path("rel_utm_docs")),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(rel_work)),
                     mock.patch.object(runner, "guest_http", side_effect=fake_http),
                     mock.patch.object(
                         runner, "provision_grader_channel", side_effect=fake_grader_provision
@@ -1031,7 +1107,8 @@ class MacArenaInventoryTests(unittest.TestCase):
             by_id = {t["id"]: t for t in plan_data["trials"]}
             with (
                 sandbox_patch,
-                mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
+                mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
                 mock.patch.object(runner, "guest_http", side_effect=fake_http),
                 mock.patch.object(
                     runner, "provision_grader_channel", side_effect=fake_grader_provision
@@ -1351,7 +1428,8 @@ class MacArenaInventoryTests(unittest.TestCase):
             by_id = {t["id"]: t for t in plan_data["trials"]}
             with (
                 sandbox_patch,
-                mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
+                mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
                 mock.patch.object(runner, "guest_http", return_value=b"png"),
                 mock.patch.object(
                     runner, "provision_grader_channel", side_effect=fake_grader_provision
@@ -1671,7 +1749,8 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                 with (
                     sandbox_patch,
-                    mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
                     mock.patch.object(runner, "guest_http", side_effect=redirect_guest_http),
                     mock.patch.object(
                         runner._TrialGateway, "_start_tcp_tunnel", redirect_gateway_tunnel
@@ -1796,6 +1875,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 case_dir = root / f"bad_{label}.utm"
                 shutil.copytree(dst, case_dir)
                 cfg_copy = plistlib.loads((case_dir / "config.plist").read_bytes())
+                cfg_copy["Information"]["Name"] = f"bad_{label}"
                 mutator(cfg_copy, case_dir)
                 (case_dir / "config.plist").write_bytes(plistlib.dumps(cfg_copy))
                 with self.assertRaisesRegex(ValueError, expected_msg):
@@ -1806,6 +1886,9 @@ class MacArenaInventoryTests(unittest.TestCase):
             outside_img.write_bytes(b"host-secret")
             sym_bundle = root / "bad_symlink.utm"
             shutil.copytree(dst, sym_bundle)
+            sym_cfg = plistlib.loads((sym_bundle / "config.plist").read_bytes())
+            sym_cfg["Information"]["Name"] = "bad_symlink"
+            (sym_bundle / "config.plist").write_bytes(plistlib.dumps(sym_cfg))
             (sym_bundle / "Data/disk.img").unlink()
             (sym_bundle / "Data/disk.img").symlink_to(outside_img)
             with self.assertRaisesRegex(ValueError, "symlink"):
@@ -2002,7 +2085,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                 by_id = {t["id"]: t for t in plan_data["trials"]}
                 with (
                     sandbox_patch,
-                    mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
                     mock.patch.object(runner, "guest_http", return_value=b"png"),
                     mock.patch.object(
                         runner._TrialGateway, "_start_tcp_tunnel", redirect_gateway_tunnel
@@ -2335,3 +2419,486 @@ class MacArenaInventoryTests(unittest.TestCase):
                 grader_cwd.chmod(0o700)
                 grader_bin.chmod(0o700)
                 wrapper_py.chmod(0o700)
+
+    def test_make_template_binds_uuid_and_fails_fast_on_sudo_or_ambiguity(self):
+        import re
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        first = items[0]
+        script_text = (MACARENA_SCRIPTS / "make_template.sh").read_text(encoding="utf-8")
+        # 1) Extract the exact EOF_SEAL guest sealing script from make_template.sh and verify
+        #    that when passwordless `sudo -n` fails, `osascript ... || true` cannot mask it.
+        m = re.search(
+            r"ssh_guest '/bin/sh -eu' <<'EOF_SEAL'\n(.*?)\nEOF_SEAL",
+            script_text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m, "Missing fail-fast EOF_SEAL block in make_template.sh")
+        seal_body = m.group(1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_bin = root / "fake_bin"
+            fake_bin.mkdir()
+            fake_home = root / "guest_home"
+            (fake_home / "vm_files").mkdir(parents=True)
+
+            # Fake sysctl succeeds, fake osascript succeeds, but fake sudo -n fails (password needed).
+            fake_sudo = fake_bin / "sudo"
+            fake_sudo.write_text(
+                "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n",
+                encoding="utf-8",
+            )
+            fake_sudo.chmod(0o755)
+            fake_osa = fake_bin / "osascript"
+            fake_osa.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_osa.chmod(0o755)
+            patched_seal = seal_body.replace(
+                'test -n "$(/usr/sbin/sysctl -n hw.model)"', "true"
+            )
+            failed_seal = subprocess.run(
+                ["/bin/sh", "-eu"],
+                input=patched_seal,
+                text=True,
+                env={"HOME": str(fake_home), "PATH": f"{fake_bin}:/usr/bin:/bin"},
+                capture_output=True,
+            )
+            self.assertNotEqual(failed_seal.returncode, 0)
+            # Must abort BEFORE deleting ~/vm_files or running osascript.
+            self.assertTrue((fake_home / "vm_files").is_dir())
+
+            # 2) Verify make_template.sh finish rejects unregistered or same-name mismatched UUIDs
+            #    before touching SSH or stopping another VM that happens to share NAME.
+            work = root / "work"
+            expected_uuid = "11111111-2222-3333-4444-555555555555"
+            impostor_uuid = "99999999-8888-7777-6666-555555555555"
+            _write_valid_utm_template(work, "LiveStageMacArena", vm_uuid=expected_uuid)
+            utm_log = root / "utmctl.log"
+            fake_utmctl_bin = fake_bin / "utmctl"
+            fake_utmctl_bin.write_text(
+                "#!/bin/sh\n"
+                f'echo "$@" >> "{utm_log}"\n'
+                'if [ "$1" = "list" ]; then\n'
+                '  echo "UUID                                 Status   Name"\n'
+                f'  echo "{impostor_uuid} started  LiveStageMacArena"\n'
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_utmctl_bin.chmod(0o755)
+            finish_proc = subprocess.run(
+                ["/bin/sh", str(MACARENA_SCRIPTS / "make_template.sh"), "finish", str(work)],
+                env={
+                    "HOME": str(root / "host_home"),
+                    "PATH": f"{fake_bin}:/usr/bin:/bin",
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(finish_proc.returncode, 0)
+            self.assertIn(expected_uuid, finish_proc.stderr)
+            logged_utm = utm_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(logged_utm, ["list"])
+
+            # 3) Verify run_single_trial binds utmctl operations to UUIDs, rejects ambiguous
+            #    same-name registrations, and validates the actual clone bundle BEFORE starting it.
+            upstream = root / "upstream"
+            tfile = upstream / first["path"]
+            tfile.parent.mkdir(parents=True, exist_ok=True)
+            tfile.write_text(
+                json.dumps(
+                    {
+                        "id": first["id"],
+                        "instruction": "Task",
+                        "before_grading_delay_seconds": 0,
+                        "evaluator": [["echo false", 100]],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (upstream / "vm_files/server").mkdir(parents=True)
+            (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+            (work / "guest_key").write_text("key", encoding="utf-8")
+
+            # 3a) Ambiguous registration (both expected_uuid and impostor_uuid share LiveStageMacArena).
+            def ambiguous_list(*args):
+                if args[0] == "list":
+                    return (
+                        "UUID Status Name\n"
+                        f"{expected_uuid} stopped LiveStageMacArena\n"
+                        f"{impostor_uuid} stopped LiveStageMacArena"
+                    )
+                raise AssertionError(f"Should not execute {args!r} on ambiguous registration")
+
+            with (
+                mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                mock.patch.object(runner, "utmctl", side_effect=ambiguous_list),
+                self.assertRaisesRegex(ValueError, "Ambiguous UTM registration"),
+            ):
+                runner.run_single_trial(
+                    upstream=upstream,
+                    work=work,
+                    runs_root=root / "runs",
+                    product="openjiuwen",
+                    product_meta={
+                        "name": "openJiuwen",
+                        "revision": "41f28a14943074793dea3c267b9be704c22058ad",
+                    },
+                    profile={
+                        "model": "deepseek-v4.1-flash-1214",
+                        "reasoning_effort": "high",
+                        "max_turns": 10,
+                        "timeout_s": 10,
+                    },
+                    trial_spec={
+                        "id": first["id"],
+                        "category": first["category"],
+                        "path": first["path"],
+                        "sha256": first["sha256"],
+                        "prompt": "Task",
+                    },
+                    ov=None,
+                    template_name="LiveStageMacArena",
+                    adapter_cmd="/bin/echo",
+                )
+
+            # 3b) Poisoned clone bundle (e.g. utmctl clone attached Bridged NIC or VirtFS share):
+            #     must be caught BEFORE utmctl('start', ...) is ever called, and deleted cleanly.
+            utm_calls: list[tuple[str, ...]] = []
+            poisoned_utm = _make_fake_utmctl(
+                work,
+                clone_mutator=lambda c, b: c.__setitem__(
+                    "Network", [{"MacAddress": "02:11:22:33:44:55", "Mode": "Bridged"}]
+                ),
+                call_log=utm_calls,
+            )
+            with (
+                mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                mock.patch.object(runner, "utmctl", side_effect=poisoned_utm),
+                self.assertRaisesRegex(ValueError, "Bridged"),
+            ):
+                runner.run_single_trial(
+                    upstream=upstream,
+                    work=work,
+                    runs_root=root / "runs",
+                    product="openjiuwen",
+                    product_meta={
+                        "name": "openJiuwen",
+                        "revision": "41f28a14943074793dea3c267b9be704c22058ad",
+                    },
+                    profile={
+                        "model": "deepseek-v4.1-flash-1214",
+                        "reasoning_effort": "high",
+                        "max_turns": 10,
+                        "timeout_s": 10,
+                    },
+                    trial_spec={
+                        "id": first["id"],
+                        "category": first["category"],
+                        "path": first["path"],
+                        "sha256": first["sha256"],
+                        "prompt": "Task",
+                    },
+                    ov=None,
+                    template_name="LiveStageMacArena",
+                    adapter_cmd="/bin/echo",
+                )
+            # Clone used expected_uuid (not display name), start was NEVER called, and clone was deleted.
+            clone_calls = [c for c in utm_calls if c[0] == "clone"]
+            self.assertEqual(len(clone_calls), 1)
+            self.assertEqual(clone_calls[0][1], expected_uuid)
+            self.assertFalse(any(c[0] == "start" for c in utm_calls))
+            self.assertTrue(any(c[0] == "delete" for c in utm_calls))
+
+    def test_guest_egress_firewall_blocks_guest_originated_host_and_lan_pivots(self):
+        import contextlib as ctxlib
+        import http.server
+        import ipaddress
+        import re
+        import socket
+        import threading
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        target = items[0]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+
+        # 1) Validate generated pf ruleset syntax with real macOS /sbin/pfctl -vnf when available.
+        sample_pf = runner.build_guest_pf_conf(
+            extra_blocked_cidrs=("198.51.100.7/32", "198.51.100.0/24"),
+            dns_servers=("192.168.64.1",),
+        )
+        self.assertIn("block return out quick inet6 all", sample_pf)
+        self.assertIn("block return out quick inet from any to <livestage_private>", sample_pf)
+        if Path("/sbin/pfctl").is_file():
+            pf_check = subprocess.run(
+                ["/sbin/pfctl", "-vnf", "-"],
+                input=sample_pf,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(pf_check.returncode, 0, pf_check.stderr)
+
+        # 2) Start a real host TCP service representing a sensitive host/LAN endpoint, and
+        #    verify a guest-originated pivot attempt through guest_server_url (/run_bash_script)
+        #    is blocked by the pf firewall provisioned before gateway tunnels open.
+        host_hits = {"accepted": 0}
+        host_secret_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        host_secret_srv.bind(("127.0.0.1", 0))
+        host_secret_srv.listen(4)
+        host_secret_port = int(host_secret_srv.getsockname()[1])
+
+        def watch_host_srv():
+            while True:
+                try:
+                    conn, _ = host_secret_srv.accept()
+                    host_hits["accepted"] += 1
+                    conn.close()
+                except OSError:
+                    break
+
+        threading.Thread(target=watch_host_srv, daemon=True).start()
+
+        firewall_state = {
+            "enabled": False,
+            "blocked_v4": [],
+            "dns_v4": set(),
+            "block_v6": False,
+            "gateway_opened_after_pf": False,
+        }
+
+        def _install_pf_from_lockdown(script_body: str) -> None:
+            # Parse the exact blocked CIDR table installed by provision_grader_channel.
+            m_priv = re.search(
+                r"table <livestage_private> const \{\s*([^}]+?)\s*\}", script_body
+            )
+            assert m_priv is not None, "Missing <livestage_private> table in lockdown script"
+            nets = [
+                ipaddress.IPv4Network(tok.strip(), strict=False)
+                for tok in m_priv.group(1).split(",")
+                if tok.strip()
+            ]
+            firewall_state["blocked_v4"] = nets
+            firewall_state["dns_v4"] = {ipaddress.IPv4Address("192.168.64.1")}
+            firewall_state["block_v6"] = "block return out quick inet6 all" in script_body
+            firewall_state["enabled"] = True
+
+        def _guest_egress_allowed(dest_ip: str, dest_port: int, *, iface: str = "en0") -> bool:
+            assert firewall_state["enabled"], "Guest tunnel used before pf firewall was enabled!"
+            if iface == "lo0":
+                return True
+            addr = ipaddress.ip_address(dest_ip)
+            if addr.version == 6:
+                return not firewall_state["block_v6"]
+            if dest_port == 53 and addr in firewall_state["dns_v4"]:
+                return True
+            return not any(addr in net for net in firewall_state["blocked_v4"])
+
+        class GuestPivotServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/screenshot":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"png")
+                    return
+                self.send_error(404)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length else b"{}"
+                if self.path == "/guest_connect_probe":
+                    req_obj = json.loads(raw)
+                    dst_ip = req_obj["ip"]
+                    dst_port = int(req_obj["port"])
+                    iface = req_obj.get("iface", "en0")
+                    allowed = _guest_egress_allowed(dst_ip, dst_port, iface=iface)
+                    if allowed and req_obj.get("dial_host_loopback"):
+                        with socket.create_connection(("127.0.0.1", dst_port), timeout=2) as c:
+                            c.close()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"allowed": allowed}).encode("utf-8"))
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status":"success","output":"false"}')
+
+        guest_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GuestPivotServer)
+        guest_port = int(guest_srv.server_address[1])
+        threading.Thread(target=guest_srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                upstream = root / "upstream"
+                tfile = upstream / target["path"]
+                tfile.parent.mkdir(parents=True, exist_ok=True)
+                tfile.write_text(
+                    json.dumps(
+                        {
+                            "id": target["id"],
+                            "instruction": "Task " + target["id"],
+                            "before_grading_delay_seconds": 0,
+                            "evaluator": [["echo false", 100]],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                (upstream / "vm_files/server").mkdir(parents=True)
+                (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+                work = root / "work"
+                _write_valid_utm_template(work)
+                (work / "guest_key").write_text("admin-key", encoding="utf-8")
+                runs_root = root / "out/runs"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+
+                # Simulate a host with both RFC1918 and public subnet interface addresses.
+                public_host_ip = "198.51.100.42"
+                pivot_targets = {
+                    "host_public_ip": (public_host_ip, host_secret_port, "en0", True, False),
+                    "host_vmnet_gw_ssh": ("192.168.64.1", 22, "en0", True, False),
+                    "host_vmnet_gw_http": ("192.168.64.1", host_secret_port, "en0", True, False),
+                    "lan_10": ("10.2.127.50", 22, "en0", False, False),
+                    "lan_172": ("172.16.4.9", 80, "en0", False, False),
+                    "lan_192": ("192.168.1.25", 445, "en0", False, False),
+                    "metadata": ("169.254.169.254", 80, "en0", False, False),
+                    "cgnat_mesh": ("100.100.100.100", 80, "en0", False, False),
+                    "ipv6_link_local": ("fe80::1", 22, "en0", False, False),
+                    "ipv6_ula": ("fd00::1234", 443, "en0", False, False),
+                    "guest_loopback": ("127.0.0.1", 8888, "lo0", False, True),
+                    "guest_dns": ("192.168.64.1", 53, "en0", False, True),
+                    "public_https": ("93.184.216.34", 443, "en0", False, True),
+                }
+
+                pivot_adapter = bin_dir / "pivot_probe.py"
+                pivot_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys, urllib.request\n"
+                    f"probes = {pivot_targets!r}\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "for name, (ip, port, iface, dial, expected_ok) in probes.items():\n"
+                    "    payload = json.dumps({'ip': ip, 'port': port, 'iface': iface, 'dial_host_loopback': dial}).encode()\n"
+                    "    r = urllib.request.Request(\n"
+                    "        req['guest_server_url'] + '/guest_connect_probe',\n"
+                    "        data=payload,\n"
+                    "        headers={'Content-Type': 'application/json'},\n"
+                    "        method='POST',\n"
+                    "    )\n"
+                    "    res = json.loads(opener.open(r, timeout=5).read())\n"
+                    "    assert res['allowed'] is expected_ok, f'{name} ({ip}:{port}) allowed={res[\"allowed\"]}, expected {expected_ok}'\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 90, 'input_tokens': 20, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                pivot_adapter.chmod(0o755)
+
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = bin_dir / "stub-sandbox.sh"
+                    stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+                else:
+                    sandbox_patch = ctxlib.nullcontext()
+
+                real_run = subprocess.run
+
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd and cmd[0] == "/usr/bin/ssh-keygen":
+                        idx = cmd.index("-f")
+                        kf = Path(cmd[idx + 1])
+                        kf.write_text("root-key", encoding="utf-8")
+                        kf.with_suffix(".pub").write_text("ssh-ed25519 AAAA test\n", encoding="utf-8")
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if cmd and cmd[0] == "/usr/bin/scp":
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if cmd and cmd[0] == "/usr/bin/ssh":
+                        if "sudo -n /bin/sh -s" in cmd:
+                            _install_pf_from_lockdown(str(kwargs.get("input") or ""))
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_run(cmd, *args, **kwargs)
+
+                orig_start_tunnel = runner._TrialGateway._start_tcp_tunnel
+
+                def redirect_gateway_tunnel(gw_self, target_host, target_port, **kwargs):
+                    if firewall_state["enabled"]:
+                        firewall_state["gateway_opened_after_pf"] = True
+                    return orig_start_tunnel(gw_self, "127.0.0.1", guest_port, **kwargs)
+
+                with (
+                    sandbox_patch,
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                    mock.patch.object(
+                        runner,
+                        "discover_host_blocked_cidrs",
+                        return_value=(
+                            *runner.DEFAULT_PRIVATE_IPV4_CIDRS,
+                            f"{public_host_ip}/32",
+                            "198.51.100.0/24",
+                        ),
+                    ),
+                    mock.patch.object(runner, "guest_http", return_value=b"png"),
+                    mock.patch.object(
+                        runner._TrialGateway, "_start_tcp_tunnel", redirect_gateway_tunnel
+                    ),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(
+                        runner,
+                        "run_grader_bash",
+                        return_value={"status": "success", "output": "false", "returncode": 0},
+                    ),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                ):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec={
+                            "id": target["id"],
+                            "category": target["category"],
+                            "path": target["path"],
+                            "sha256": target["sha256"],
+                            "prompt": "Task " + target["id"],
+                        },
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(pivot_adapter),
+                    )
+
+                self.assertTrue(firewall_state["enabled"])
+                self.assertTrue(firewall_state["gateway_opened_after_pf"])
+                self.assertEqual(host_hits["accepted"], 0)
+                rec = json.loads(
+                    (runs_root / "openjiuwen" / target["id"] / "result.json").read_bytes()
+                )
+                self.assertEqual(rec["trial"]["status"], "completed")
+                self.assertEqual(rec["trial"]["score"], 0)
+        finally:
+            host_secret_srv.close()
+            guest_srv.shutdown()
+            guest_srv.server_close()

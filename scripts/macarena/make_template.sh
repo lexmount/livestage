@@ -14,17 +14,40 @@ else
   PY=python3
 fi
 
+run_helper() {
+  "$PY" -I -c "
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location('macarena_run', sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+action = sys.argv[2]
+if action == 'check-source':
+    mod.validate_utm_template(pathlib.Path(sys.argv[3]), allow_pre_seal_clipboard=True)
+elif action == 'check-available':
+    mod.ensure_utm_name_available(sys.argv[3])
+elif action == 'sanitize':
+    print(mod.sanitize_and_seal_utm_template(pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4]), name=sys.argv[5]))
+elif action == 'resolve':
+    req_stop = (len(sys.argv) > 4 and sys.argv[4] == 'stopped')
+    u, _ = mod.resolve_registered_vm(pathlib.Path(sys.argv[3]), require_stopped=req_stop)
+    print(u)
+else:
+    raise SystemExit(f'Unknown helper action: {action}')
+" "$HERE/run.py" "$@"
+}
+
 guest_ip() {
+  TARGET_UUID=$1
   i=0
   while [ "$i" -lt 60 ]; do
-    IP=$(utmctl ip-address "$NAME" 2>/dev/null | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true)
+    IP=$(utmctl ip-address "$TARGET_UUID" 2>/dev/null | grep -m1 -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || true)
     if [ -n "$IP" ]; then
       return 0
     fi
     i=$((i + 1))
     sleep 3
   done
-  echo "Unable to resolve guest IP for $NAME" >&2
+  echo "Unable to resolve guest IP for $NAME ($TARGET_UUID)" >&2
   exit 1
 }
 
@@ -43,22 +66,53 @@ if [ "${1:-}" = "finish" ]; then
   WORK=$2
   NAME=${3:-LiveStageMacArena}
   VM="$WORK/templates/$NAME.utm"
-  "$PY" -I -c "import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location('r', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.validate_utm_template(pathlib.Path(sys.argv[2]))" "$HERE/run.py" "$VM"
-  guest_ip
-  ssh_guest 'test "$(/usr/sbin/sysctl -n hw.model)" != "" && sudo -n sh -c "mkdir -p /etc/ssh/sshd_config.d /etc/sudoers.d && printf \"PermitRootLogin prohibit-password\n\" > /etc/ssh/sshd_config.d/99-livestage-grader.conf && chmod 644 /etc/ssh/sshd_config.d/99-livestage-grader.conf && printf \"admin ALL=(ALL) NOPASSWD: ALL\n\" > /etc/sudoers.d/livestage-bootstrap && chmod 440 /etc/sudoers.d/livestage-bootstrap && chown -R root:wheel /opt/homebrew /usr/local 2>/dev/null || true && chmod -R go-w /opt/homebrew /usr/local 2>/dev/null || true" && rm -rf "$HOME/vm_files"; osascript -e "tell application \"System Settings\" to quit" || true'
+  VM_UUID=$(run_helper resolve "$VM")
+  guest_ip "$VM_UUID"
+  ssh_guest '/bin/sh -eu' <<'EOF_SEAL'
+set -eu
+test -n "$(/usr/sbin/sysctl -n hw.model)"
+sudo -n /bin/sh -eu <<'EOF_ROOT'
+set -eu
+umask 022
+mkdir -p /etc/ssh/sshd_config.d /etc/sudoers.d
+printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/99-livestage-grader.conf
+chown root:wheel /etc/ssh/sshd_config.d/99-livestage-grader.conf
+chmod 644 /etc/ssh/sshd_config.d/99-livestage-grader.conf
+printf 'admin ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/livestage-bootstrap
+chown root:wheel /etc/sudoers.d/livestage-bootstrap
+chmod 440 /etc/sudoers.d/livestage-bootstrap
+/usr/sbin/visudo -cf /etc/sudoers >/dev/null
+for d in /opt/homebrew /usr/local; do
+  if [ -d "$d" ]; then
+    chown -R root:wheel "$d"
+    chmod -R go-w "$d"
+  fi
+done
+EOF_ROOT
+sudo -n true
+sudo -n test -r /etc/ssh/sshd_config.d/99-livestage-grader.conf
+sudo -n grep -qx 'PermitRootLogin prohibit-password' /etc/ssh/sshd_config.d/99-livestage-grader.conf
+sudo -n test -r /etc/sudoers.d/livestage-bootstrap
+sudo -n /usr/sbin/visudo -cf /etc/sudoers >/dev/null
+test -x /sbin/pfctl
+rm -rf "$HOME/vm_files"
+if command -v osascript >/dev/null 2>&1; then
+  osascript -e 'tell application "System Settings" to quit' >/dev/null 2>&1 || true
+fi
+EOF_SEAL
   sleep 2
-  utmctl stop "$NAME"
+  utmctl stop "$VM_UUID"
   i=0
   while [ "$i" -lt 45 ]; do
-    if utmctl status "$NAME" | grep -qi stopped; then
-      "$PY" -I -c "import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location('r', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.validate_utm_template(pathlib.Path(sys.argv[2]))" "$HERE/run.py" "$VM"
-      echo "Template $NAME sealed and stopped."
+    if utmctl status "$VM_UUID" | grep -qi stopped; then
+      _=$(run_helper resolve "$VM" stopped)
+      echo "Template $NAME ($VM_UUID) sealed and stopped."
       exit 0
     fi
     i=$((i + 1))
     sleep 2
   done
-  echo "Template $NAME did not stop cleanly" >&2
+  echo "Template $NAME ($VM_UUID) did not stop cleanly" >&2
   exit 1
 fi
 
@@ -72,27 +126,33 @@ if [ -e "$VM" ]; then
   echo "Template already exists: $VM" >&2
   exit 1
 fi
-# Reject source bundles with symlinks, host shares, or external storage BEFORE copying.
-"$PY" -I -c "import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location('r', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.validate_utm_template(pathlib.Path(sys.argv[2]), allow_pre_seal_clipboard=True)" "$HERE/run.py" "$SRC"
+run_helper check-source "$SRC"
+run_helper check-available "$NAME"
 mkdir -p "$WORK/templates"
 cp -cR "$SRC" "$VM"
-"$PY" -I -c "import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location('r', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.sanitize_and_seal_utm_template(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), name=sys.argv[4])" "$HERE/run.py" "$SRC" "$VM" "$NAME"
+VM_UUID=$(run_helper sanitize "$SRC" "$VM" "$NAME")
 
 if [ ! -f "$WORK/guest_key" ]; then
   ssh-keygen -q -t ed25519 -N "" -C livestage-macarena-guest -f "$WORK/guest_key"
 fi
 open -a UTM "$VM"
+REGISTERED=""
 i=0
 while [ "$i" -lt 30 ]; do
-  if utmctl list | grep -q " $NAME\$"; then
+  if REGISTERED=$(run_helper resolve "$VM" 2>/dev/null) && [ "$REGISTERED" = "$VM_UUID" ]; then
     break
   fi
+  REGISTERED=""
   i=$((i + 1))
   sleep 2
 done
-utmctl start "$NAME"
-guest_ip
-echo "Started $NAME at $IP; install $WORK/guest_key.pub for admin@$IP if not yet authorized."
+if [ "$REGISTERED" != "$VM_UUID" ]; then
+  echo "Timed out waiting for UTM to register $VM ($VM_UUID)" >&2
+  exit 1
+fi
+utmctl start "$VM_UUID"
+guest_ip "$VM_UUID"
+echo "Started $NAME ($VM_UUID) at $IP; install $WORK/guest_key.pub for admin@$IP if not yet authorized."
 if [ -n "$HARNESS" ] && [ -d "$HARNESS" ]; then
   ssh_guest 'mkdir -p "$HOME/.lexmount/ui-harness/bin"'
   (cd "$HARNESS" && tar -cf - bin/ui-harness -C desktop/macos "UI Harness Mac Tools.app") | \

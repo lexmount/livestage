@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import http.client
 import http.server
+import ipaddress
 import json
 import os
 import plistlib
@@ -112,6 +113,21 @@ _EXTERNAL_DRIVE_KEYS = frozenset(
         "Bookmark",
         "ShareURL",
     }
+)
+DEFAULT_PRIVATE_IPV4_CIDRS = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "255.255.255.255/32",
+)
+_UTM_LIST_ROW = re.compile(
+    r"^\s*([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})\s+(\S+)\s+(.+?)\s*$"
 )
 
 
@@ -236,8 +252,31 @@ def _validate_drives(cfg: dict, bundle_root: Path) -> None:
             _check_no_external_refs(drv, section=f"{key}[{idx}]")
 
 
+def _validate_networks(cfg: dict) -> None:
+    for key in ("Network", "Networks"):
+        if key not in cfg or cfg[key] is None:
+            continue
+        nics = cfg[key]
+        if not isinstance(nics, list):
+            raise ValueError(f"Invalid {key} section in UTM config.plist")
+        for idx, nic in enumerate(nics):
+            if not isinstance(nic, dict):
+                raise ValueError(f"Invalid network entry {key}[{idx}] in UTM config.plist")
+            for mode_key in ("Mode", "NetworkMode"):
+                mode_val = nic.get(mode_key)
+                if mode_val not in (None, "", "Shared", "Emulated"):
+                    raise ValueError(
+                        f"UTM template {key}[{idx}] uses disallowed {mode_key}={mode_val!r} "
+                        "(only isolated Shared/Emulated NAT is permitted)"
+                    )
+            pfw = nic.get("PortForward")
+            if pfw not in (None, []):
+                raise ValueError(f"UTM template {key}[{idx}] defines host PortForward rules")
+            _check_no_external_refs(nic, section=f"{key}[{idx}]")
+
+
 def validate_utm_template(bundle_dir: Path, *, allow_pre_seal_clipboard: bool = False) -> dict:
-    """Validate that a UTM bundle has no symlinks, host directory shares, or external storage."""
+    """Validate that a UTM bundle has valid identity and zero host shares, bridged NICs or external storage."""
     bundle_root = _check_bundle_tree(bundle_dir)
     raw = (bundle_dir / "config.plist").read_bytes()
     try:
@@ -247,11 +286,36 @@ def validate_utm_template(bundle_dir: Path, *, allow_pre_seal_clipboard: bool = 
     if not isinstance(cfg, dict):
         raise ValueError(f"UTM config.plist root must be a dictionary: {bundle_dir}")
 
+    info = cfg.get("Information")
+    if not isinstance(info, dict):
+        raise ValueError(f"Missing Information section in UTM config.plist: {bundle_dir}")
+    raw_uuid = info.get("UUID")
+    if not isinstance(raw_uuid, str) or not raw_uuid.strip():
+        raise ValueError(f"Missing Information.UUID in UTM config.plist: {bundle_dir}")
+    try:
+        _ = uuid.UUID(raw_uuid.strip())
+    except ValueError as exc:
+        raise ValueError(
+            f"Malformed Information.UUID {raw_uuid!r} in UTM config.plist: {bundle_dir}"
+        ) from exc
+    raw_name = info.get("Name")
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ValueError(f"Missing Information.Name in UTM config.plist: {bundle_dir}")
+    if (
+        not allow_pre_seal_clipboard
+        and bundle_dir.suffix == ".utm"
+        and raw_name != bundle_dir.stem
+    ):
+        raise ValueError(
+            f"UTM bundle stem {bundle_dir.stem!r} differs from Information.Name {raw_name!r}"
+        )
+
     qemu = cfg.get("QEMU")
     if isinstance(qemu, dict) and qemu.get("AdditionalArguments"):
         raise ValueError("UTM template cannot specify custom QEMU AdditionalArguments")
 
     _validate_drives(cfg, bundle_root)
+    _validate_networks(cfg)
     for sec in ("Sharing", "Virtualization", "QEMU", "Serial", "FileDrives", "SharedDirectories"):
         if sec in cfg and cfg[sec] is not None:
             _check_no_external_refs(
@@ -276,16 +340,17 @@ def sanitize_and_seal_utm_template(
     name: str,
     vm_uuid: str | None = None,
     mac_addr: str | None = None,
-) -> None:
-    """Validate a source UTM bundle, strip host-facing attachments on dst, and re-validate."""
+) -> str:
+    """Validate a source UTM bundle, strip host-facing attachments on dst, and return sealed UUID."""
     validate_utm_template(src_bundle, allow_pre_seal_clipboard=True)
     cfg = plistlib.loads((dst_bundle / "config.plist").read_bytes())
     if not isinstance(cfg, dict):
         raise ValueError("UTM config.plist root must be a dictionary")
 
+    sealed_uuid = str(uuid.UUID(vm_uuid) if vm_uuid else uuid.uuid4()).upper()
     info = dict(cfg.get("Information") or {})
     info["Name"] = name
-    info["UUID"] = (vm_uuid or str(uuid.uuid4())).upper()
+    info["UUID"] = sealed_uuid
     cfg["Information"] = info
 
     virt = dict(cfg.get("Virtualization") or {})
@@ -333,15 +398,231 @@ def sanitize_and_seal_utm_template(
 
     rand_mac = mac_addr or ("02:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(5)))
     nets = cfg.get("Network")
-    if isinstance(nets, list) and nets and isinstance(nets[0], dict):
-        nets = list(nets)
-        n0 = dict(nets[0])
-        n0["MacAddress"] = rand_mac
-        nets[0] = n0
-        cfg["Network"] = nets
+    if isinstance(nets, list) and nets:
+        cleaned_nets = []
+        for idx, entry in enumerate(nets):
+            if not isinstance(entry, dict):
+                raise ValueError(f"Invalid Network[{idx}] entry in UTM config.plist")
+            ncopy = dict(entry)
+            if idx == 0:
+                ncopy["MacAddress"] = rand_mac
+            if "NetworkMode" in ncopy:
+                ncopy["NetworkMode"] = "Shared"
+            else:
+                ncopy["Mode"] = "Shared"
+            ncopy.pop("PortForward", None)
+            cleaned_nets.append(ncopy)
+        cfg["Network"] = cleaned_nets
 
     _atomic_write_bytes(dst_bundle / "config.plist", plistlib.dumps(cfg))
     validate_utm_template(dst_bundle)
+    return sealed_uuid
+
+
+def parse_utmctl_list(output: str) -> list[dict]:
+    entries = []
+    for line in output.splitlines():
+        m = _UTM_LIST_ROW.match(line)
+        if not m:
+            continue
+        entries.append(
+            {
+                "uuid": str(uuid.UUID(m.group(1))).upper(),
+                "status": m.group(2).strip().lower(),
+                "name": m.group(3).strip(),
+            }
+        )
+    return entries
+
+
+def _utm_documents_dir() -> Path:
+    return Path.home() / "Library/Containers/com.utmapp.UTM/Data/Documents"
+
+
+def ensure_utm_name_available(name: str, *, allow_bundle: Path | None = None) -> None:
+    """Reject pre-existing UTM registrations or default-container bundles sharing `name`."""
+    default_doc = _utm_documents_dir() / f"{name}.utm"
+    if (default_doc.exists() or default_doc.is_symlink()) and (
+        allow_bundle is None
+        or default_doc.is_symlink()
+        or default_doc.resolve() != allow_bundle.resolve()
+    ):
+        raise ValueError(
+            f"Conflicting UTM bundle exists at {default_doc}; remove or rename it first"
+        )
+    entries = parse_utmctl_list(utmctl("list"))
+    conflicts = [e for e in entries if e["name"] == name]
+    if conflicts:
+        raise ValueError(
+            f"UTM already has a registered VM named {name!r} ({conflicts[0]['uuid']}); "
+            "unregister or choose a distinct template name"
+        )
+
+
+def resolve_registered_vm(
+    bundle_dir: Path, *, require_stopped: bool = False
+) -> tuple[str, str]:
+    """Verify `bundle_dir` and bind unambiguously to its registered UTM UUID."""
+    cfg = validate_utm_template(bundle_dir)
+    expected_uuid = str(uuid.UUID(cfg["Information"]["UUID"])).upper()
+    expected_name = str(cfg["Information"]["Name"])
+
+    default_doc = _utm_documents_dir() / f"{expected_name}.utm"
+    if (default_doc.exists() or default_doc.is_symlink()) and (
+        default_doc.is_symlink() or default_doc.resolve() != bundle_dir.resolve()
+    ):
+        raise ValueError(
+            f"Ambiguous UTM bundle on disk at {default_doc} conflicts with {bundle_dir}"
+        )
+
+    entries = parse_utmctl_list(utmctl("list"))
+    uuid_matches = [e for e in entries if e["uuid"] == expected_uuid]
+    name_matches = [e for e in entries if e["name"] == expected_name]
+    if len(uuid_matches) != 1:
+        raise ValueError(
+            f"Validated template UUID {expected_uuid} ({bundle_dir}) is not registered in UTM"
+        )
+    if any(e["uuid"] != expected_uuid for e in name_matches):
+        raise ValueError(
+            f"Ambiguous UTM registration for {expected_name!r}: multiple VMs share that name"
+        )
+    entry = uuid_matches[0]
+    if entry["name"] != expected_name:
+        raise ValueError(
+            f"Registered UTM VM {expected_uuid} has name {entry['name']!r}, expected {expected_name!r}"
+        )
+    if require_stopped and entry["status"] != "stopped":
+        raise RuntimeError(
+            f"UTM template {expected_uuid} ({expected_name}) must be stopped before cloning "
+            f"(found status={entry['status']!r})"
+        )
+    return expected_uuid, expected_name
+
+
+def locate_and_validate_clone(
+    template_bundle: Path, clone_name: str, template_uuid: str
+) -> tuple[str, Path]:
+    """Resolve the cloned VM's UUID and validate its on-disk .utm bundle before boot."""
+    entries = parse_utmctl_list(utmctl("list"))
+    matches = [e for e in entries if e["name"] == clone_name]
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Expected unique cloned UTM registration for {clone_name!r}, found {len(matches)}"
+        )
+    clone_uuid = matches[0]["uuid"]
+    if clone_uuid == template_uuid:
+        raise ValueError(f"Cloned VM {clone_name!r} reused template UUID {template_uuid}")
+
+    search_dirs = [template_bundle.resolve().parent, _utm_documents_dir()]
+    found_bundles: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for sdir in search_dirs:
+        cand = sdir / f"{clone_name}.utm"
+        if cand.is_symlink():
+            raise ValueError(f"Cloned UTM bundle cannot be a symlink: {cand}")
+        if not cand.is_dir():
+            continue
+        rcand = cand.resolve()
+        if rcand in seen_resolved:
+            continue
+        seen_resolved.add(rcand)
+        pfile = cand / "config.plist"
+        if pfile.is_symlink() or not pfile.is_file():
+            continue
+        cand_cfg = plistlib.loads(pfile.read_bytes())
+        cand_info = cand_cfg.get("Information") if isinstance(cand_cfg, dict) else None
+        raw_cu = cand_info.get("UUID") if isinstance(cand_info, dict) else None
+        if isinstance(raw_cu, str):
+            with contextlib.suppress(ValueError):
+                if str(uuid.UUID(raw_cu)).upper() == clone_uuid:
+                    found_bundles.append(cand)
+    if len(found_bundles) != 1:
+        raise ValueError(
+            f"Unable to uniquely bind cloned UTM bundle on disk for {clone_name!r} ({clone_uuid})"
+        )
+    clone_bundle = found_bundles[0]
+    validate_utm_template(clone_bundle)
+    return clone_uuid, clone_bundle
+
+
+def discover_host_blocked_cidrs() -> tuple[str, ...]:
+    """Discover non-loopback host IPv4 addresses and attached subnets to block from guest egress."""
+    cidrs: set[str] = set(DEFAULT_PRIVATE_IPV4_CIDRS)
+    for cmd in (["/sbin/ifconfig"], ["ip", "-4", "-o", "addr", "show"]):
+        try:
+            out = subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for m in re.finditer(
+            r"\binet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)(?:/([0-9]{1,2})|\s+netmask\s+(0x[0-9a-fA-F]{8}|[0-9.]+))?",
+            out,
+        ):
+            ip_s, plen_s, mask_s = m.group(1), m.group(2), m.group(3)
+            with contextlib.suppress(ValueError):
+                addr = ipaddress.IPv4Address(ip_s)
+                if addr.is_loopback:
+                    continue
+                cidrs.add(f"{addr}/32")
+                if plen_s is not None:
+                    iface = ipaddress.IPv4Interface(f"{ip_s}/{int(plen_s)}")
+                elif mask_s and mask_s.lower().startswith("0x"):
+                    mask_int = int(mask_s, 16)
+                    mask_ip = ipaddress.IPv4Address(mask_int)
+                    iface = ipaddress.IPv4Interface(f"{ip_s}/{mask_ip}")
+                elif mask_s:
+                    iface = ipaddress.IPv4Interface(f"{ip_s}/{mask_s}")
+                else:
+                    continue
+                if iface.network.prefixlen >= 8:
+                    cidrs.add(str(iface.network))
+        break
+    return tuple(sorted(cidrs))
+
+
+def build_guest_pf_conf(
+    *,
+    extra_blocked_cidrs: tuple[str, ...] = (),
+    dns_servers: tuple[str, ...] = (),
+) -> str:
+    """Build a macOS pf firewall ruleset isolating the host and LAN from guest-originated traffic."""
+    merged_nets: list[str] = []
+    for raw in (*DEFAULT_PRIVATE_IPV4_CIDRS, *extra_blocked_cidrs):
+        net = ipaddress.IPv4Network(raw.strip(), strict=False)
+        s = str(net)
+        if s not in merged_nets:
+            merged_nets.append(s)
+    valid_dns: list[str] = []
+    for raw_dns in dns_servers:
+        addr = ipaddress.IPv4Address(raw_dns.strip())
+        s = str(addr)
+        if s not in valid_dns:
+            valid_dns.append(s)
+
+    lines = [
+        f"table <livestage_private> const {{ {', '.join(merged_nets)} }}",
+    ]
+    if valid_dns:
+        lines.append(f"table <livestage_dns> const {{ {', '.join(valid_dns)} }}")
+    lines.extend(
+        [
+            "pass quick on lo0 all",
+            "block return out quick inet6 all",
+            "pass in quick inet proto tcp from any to any port { 22, 5000, 9222 } flags S/SA keep state",
+            "pass out quick inet proto udp from any port 68 to any port 67 keep state",
+        ]
+    )
+    if valid_dns:
+        lines.append(
+            "pass out quick inet proto { tcp, udp } from any to <livestage_dns> port 53 keep state"
+        )
+    lines.extend(
+        [
+            "block return out quick inet from any to <livestage_private>",
+            "pass out quick inet proto { tcp, udp } from any to any keep state",
+            "block return out quick all",
+        ]
+    )
+    return "\n".join(lines) + "\n"
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -547,10 +828,11 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
     )
     grader_key.chmod(0o600)
     pub_line = (grader_dir / "grader_root_ed25519.pub").read_text(encoding="utf-8").strip()
+    blocked_cidrs = ", ".join(discover_host_blocked_cidrs())
     lockdown_script = (
         "set -eu\n"
         "umask 077\n"
-        "mkdir -p /var/root/.ssh /etc/ssh/sshd_config.d\n"
+        "mkdir -p /var/root/.ssh /etc/ssh/sshd_config.d /etc/pf.anchors\n"
         "cat > /var/root/.ssh/authorized_keys <<'EOF_KEY'\n"
         f"{pub_line}\n"
         "EOF_KEY\n"
@@ -562,6 +844,32 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
         "  chmod 644 /etc/ssh/sshd_config.d/99-livestage-grader.conf\n"
         "  launchctl kickstart -k system/com.openssh.sshd 2>/dev/null || true\n"
         "fi\n"
+        "DNS_LIST=$(awk '/^nameserver[[:space:]]+[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/ {print $2}' /etc/resolv.conf 2>/dev/null | paste -sd ',' - | sed 's/,/, /g' || true)\n"
+        "{\n"
+        f"  printf 'table <livestage_private> const {{ {blocked_cidrs} }}\\n'\n"
+        '  if [ -n "$DNS_LIST" ]; then\n'
+        '    printf "table <livestage_dns> const { %s }\\n" "$DNS_LIST"\n'
+        "  fi\n"
+        "  printf 'pass quick on lo0 all\\n'\n"
+        "  printf 'block return out quick inet6 all\\n'\n"
+        "  printf 'pass in quick inet proto tcp from any to any port { 22, 5000, 9222 } flags S/SA keep state\\n'\n"
+        "  printf 'pass out quick inet proto udp from any port 68 to any port 67 keep state\\n'\n"
+        '  if [ -n "$DNS_LIST" ]; then\n'
+        "    printf 'pass out quick inet proto { tcp, udp } from any to <livestage_dns> port 53 keep state\\n'\n"
+        "  fi\n"
+        "  printf 'block return out quick inet from any to <livestage_private>\\n'\n"
+        "  printf 'pass out quick inet proto { tcp, udp } from any to any keep state\\n'\n"
+        "  printf 'block return out quick all\\n'\n"
+        "} > /etc/pf.anchors/com.livestage.isolation\n"
+        "chown root:wheel /etc/pf.anchors/com.livestage.isolation\n"
+        "chmod 600 /etc/pf.anchors/com.livestage.isolation\n"
+        "/sbin/pfctl -nf /etc/pf.anchors/com.livestage.isolation\n"
+        "/sbin/pfctl -Ef /etc/pf.anchors/com.livestage.isolation >/dev/null 2>&1 || (\n"
+        "  /sbin/pfctl -f /etc/pf.anchors/com.livestage.isolation >/dev/null 2>&1\n"
+        "  /sbin/pfctl -e >/dev/null 2>&1 || true\n"
+        ")\n"
+        "/sbin/pfctl -s info 2>/dev/null | grep -qi 'Status: Enabled'\n"
+        "/sbin/pfctl -s rules 2>/dev/null | grep -q 'livestage_private'\n"
         "chown -R root:wheel /opt/homebrew /usr/local 2>/dev/null || true\n"
         "chmod -R go-w /opt/homebrew /usr/local 2>/dev/null || true\n"
         f"mkdir -p {GRADER_WORK_DIR} {GRADER_BIN_DIR}\n"
@@ -610,7 +918,12 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
             "-T",
             *_ssh_base_opts(grader_key),
             f"root@{ip}",
-            'test "$(/usr/bin/id -u)" = 0 && ! /usr/bin/sudo -n -u admin /usr/bin/sudo -n true 2>/dev/null',
+            (
+                'test "$(/usr/bin/id -u)" = 0 '
+                "&& ! /usr/bin/sudo -n -u admin /usr/bin/sudo -n true 2>/dev/null "
+                "&& /sbin/pfctl -s info 2>/dev/null | /usr/bin/grep -qi 'Status: Enabled' "
+                "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'livestage_private'"
+            ),
         ],
         capture_output=True,
         text=True,
@@ -1661,11 +1974,15 @@ def invoke_adapter(
 
 
 def utmctl(*args: str) -> str:
+    default_bin = Path("/Applications/UTM.app/Contents/MacOS/utmctl")
+    exe = str(default_bin) if default_bin.is_file() else (shutil.which("utmctl") or "utmctl")
+    cur_path = os.environ.get("PATH") or ""
+    base_path = "/Applications/UTM.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin"
     env = {
         "HOME": str(Path.home()),
-        "PATH": "/Applications/UTM.app/Contents/MacOS:/usr/bin:/bin:/usr/sbin:/sbin",
+        "PATH": f"{base_path}:{cur_path}" if cur_path else base_path,
     }
-    return subprocess.check_output(["utmctl", *args], env=env, text=True, timeout=60).strip()
+    return subprocess.check_output([exe, *args], env=env, text=True, timeout=60).strip()
 
 
 def run_single_trial(
@@ -1697,7 +2014,7 @@ def run_single_trial(
         raise FileNotFoundError(
             f"Prepared guest_key and template {template_plist} are required; see scripts/macarena/README.md"
         )
-    validate_utm_template(template_bundle)
+    tpl_uuid, _ = resolve_registered_vm(template_bundle, require_stopped=True)
 
     folder = runs_root / product / uid
     folder.mkdir(parents=True, exist_ok=True)
@@ -1711,6 +2028,8 @@ def run_single_trial(
     trace_dir = folder / stamp
     trace_dir.mkdir(parents=True, exist_ok=True)
     clone_name = f"livestage-{uid[:8]}-{os.getpid()}"
+    clone_uuid = ""
+    clone_bundle: Path | None = None
     ip = ""
     attempt_established = False
 
@@ -1718,11 +2037,15 @@ def run_single_trial(
         with tempfile.TemporaryDirectory(prefix="livestage-macarena-grader-") as raw_grader:
             grader_dir = Path(raw_grader).resolve()
             with file_lock(work / "utm_clone.lock"):
-                utmctl("clone", template_name, "--name", clone_name)
-                utmctl("start", clone_name)
+                ensure_utm_name_available(clone_name)
+                utmctl("clone", tpl_uuid, "--name", clone_name)
+                clone_uuid, clone_bundle = locate_and_validate_clone(
+                    template_bundle, clone_name, tpl_uuid
+                )
+                utmctl("start", clone_uuid)
 
             for _ in range(60):
-                candidate = utmctl("ip-address", clone_name).splitlines()
+                candidate = utmctl("ip-address", clone_uuid).splitlines()
                 if candidate and re.fullmatch(
                     r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", candidate[0].strip()
                 ):
@@ -1730,7 +2053,9 @@ def run_single_trial(
                     break
                 time.sleep(3)
             if not ip:
-                raise RuntimeError(f"Timed out waiting for UTM clone IP ({clone_name})")
+                raise RuntimeError(
+                    f"Timed out waiting for UTM clone IP ({clone_name} / {clone_uuid})"
+                )
 
             # Stage and start official MacArena :5000 server inside the disposable guest.
             stage = trace_dir / "vm_stage"
@@ -1927,10 +2252,14 @@ def run_single_trial(
             )
         raise
     finally:
+        target_vm = clone_uuid or clone_name
         with contextlib.suppress(Exception), file_lock(work / "utm_clone.lock"):
-            utmctl("stop", clone_name)
+            utmctl("stop", target_vm)
         with contextlib.suppress(Exception), file_lock(work / "utm_clone.lock"):
-            utmctl("delete", clone_name)
+            utmctl("delete", target_vm)
+        if clone_bundle is not None and clone_bundle.exists():
+            with contextlib.suppress(OSError):
+                shutil.rmtree(clone_bundle)
 
 
 def resolve_profile(
