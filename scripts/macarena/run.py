@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import http.client
@@ -1020,12 +1021,25 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
     return grader_key
 
 
-_APPLE_SYSTEM_PREFIXES = (
+_VERIFIED_APPLE_KEEP_APPS = (
+    "/System/Applications/Notes.app/",
+    "/System/Applications/Contacts.app/",
+    "/System/Applications/Calendar.app/",
+    "/System/Applications/Reminders.app/",
+    "/System/Applications/Preview.app/",
+    "/System/Applications/Calculator.app/",
+    "/System/Applications/Clock.app/",
+    "/System/Applications/System Settings.app/",
+    "/System/Library/CoreServices/Finder.app/",
+    "/System/Library/CoreServices/System Events.app/",
+)
+_APPLE_SYSTEM_SERVICE_PREFIXES = (
     "/System/Library/",
     "/Library/Apple/",
     "/usr/libexec/",
+    "/usr/sbin/",
 )
-_SCRIPT_HOST_SUBSTRINGS = (
+_EXECUTION_HOST_MARKERS = (
     "/Terminal.app/",
     "/Script Editor.app/",
     "/Automator.app/",
@@ -1034,65 +1048,166 @@ _SCRIPT_HOST_SUBSTRINGS = (
     "Shortcut",
     "Workflow",
     "ScriptMonitor",
+    "scriptrunner",
+    "JavaScriptCore.framework",
+    "Ruby.framework",
+    "WebKit.WebContent",
+    "Helper (Plugin)",
+    "UI Harness Mac Tools.app",
 )
+_KILL_BASENAMES = frozenset(
+    {
+        "sshd",
+        "sshd-session",
+        "osascript",
+        "automator",
+        "shortcuts",
+        "jsc",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "csh",
+        "tcsh",
+        "sleep",
+        "nohup",
+        "BackgroundShortcutRunner",
+        "Automator Runner",
+    }
+)
+_INTERPRETER_PREFIXES = ("python", "ruby", "perl", "php", "lua", "node", "deno", "bun", "tclsh")
 _ROOT_JUPYTER_BINS = frozenset({"jupyter", "jupyter-notebook", "jupyter-lab", "jupyter-server"})
 _ROOT_BIN_PREFIXES = ("/opt/homebrew/", "/usr/local/")
+_ROOT_INTERP_PREFIXES = ("/opt/homebrew/", "/usr/local/", "/Library/")
+
+
+def _normalize_verified_exe_path(exe_path: str) -> str:
+    exe = exe_path.strip()
+    if exe.endswith(" (deleted)"):
+        exe = exe[: -len(" (deleted)")]
+    for prefix in ("/System/Volumes/Preboot/Cryptexes/App", "/System/Volumes/Data"):
+        if exe.startswith(prefix + "/"):
+            exe = exe[len(prefix) :]
+    return exe
+
+
+def resolve_os_executable_path(pid: int) -> str:
+    """Return the OS-kernel-verified executable path for `pid` (immune to argv[0] spoofing)."""
+    if pid <= 0:
+        return ""
+    if sys.platform == "darwin":
+        with contextlib.suppress(OSError, AttributeError):
+            libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+            buf = ctypes.create_string_buffer(4096)
+            res = libproc.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(4096))
+            if res > 0:
+                return _normalize_verified_exe_path(buf.value.decode("utf-8", errors="replace"))
+    proc_exe = Path(f"/proc/{pid}/exe")
+    with contextlib.suppress(OSError):
+        return _normalize_verified_exe_path(os.readlink(proc_exe))
+    return ""
+
+
+def parse_guest_ps_snapshots(
+    ids_output: str, args_output: str
+) -> list[tuple[int, int, int, str]]:
+    """Join separately keyed `ps -axo uid=,pid=,ppid=` and `ps -axo pid=,args=` outputs cleanly."""
+    args_by_pid: dict[int, str] = {}
+    for raw in args_output.splitlines():
+        parts = raw.strip().split(None, 1)
+        if not parts:
+            continue
+        with contextlib.suppress(ValueError):
+            args_by_pid[int(parts[0])] = parts[1] if len(parts) > 1 else ""
+    rows: list[tuple[int, int, int, str]] = []
+    for raw in ids_output.splitlines():
+        parts = raw.split()
+        if len(parts) != 3:
+            continue
+        with contextlib.suppress(ValueError):
+            uid, pid, ppid = int(parts[0]), int(parts[1]), int(parts[2])
+            rows.append((uid, pid, ppid, args_by_pid.get(pid, "")))
+    return rows
 
 
 def quiesce_action_for_guest_process(
     pid: int,
-    comm: str,
+    exe_path: str,
     args: str,
     *,
     baseline_pids: set[int],
 ) -> str:
-    """Classify an admin-owned guest process at trial end into 'kill', 'freeze', or 'keep'."""
-    comm_base = os.path.basename(comm.strip())
+    """Classify an admin-owned guest process via OS-verified `exe_path` into 'kill', 'freeze', or 'keep'."""
+    exe = _normalize_verified_exe_path(exe_path)
+    if not exe or not exe.startswith("/"):
+        return "kill"
+    exe_base = os.path.basename(exe)
+    exe_base_low = exe_base.lower()
     if (
         "vm_files/server/main.py" in args
         or "ui-harness" in args
-        or "UI Harness Mac Tools.app" in args
-        or comm_base in ("sshd", "sshd-session", "BackgroundShortcutRunner", "Automator Runner")
+        or "ExtensionHost" in args
+        or "ipykernel" in args
+        or exe_base in _KILL_BASENAMES
+        or any(marker in exe for marker in _EXECUTION_HOST_MARKERS)
     ):
         return "kill"
-    if pid in baseline_pids:
-        return "keep"
+
     try:
         tokens = shlex.split(args)
     except ValueError:
         tokens = args.split()
-    exe = tokens[0] if tokens else comm.strip()
-    if exe.startswith(_APPLE_SYSTEM_PREFIXES):
-        if any(marker in exe for marker in _SCRIPT_HOST_SUBSTRINGS):
-            return "kill"
+
+    # Third-party apps (both baseline and trial-launched, including spaced paths like VS Code):
+    # freeze via SIGSTOP so rendered windows persist while zero code/timers can execute.
+    if exe.startswith("/Applications/"):
+        return "freeze"
+
+    # Root-owned Jupyter HTTP server daemon (both baseline and trial-launched; never kernels or
+    # user scripts): freeze via SIGSTOP so zero code runs while remaining visible to pgrep.
+    if exe.startswith(_ROOT_INTERP_PREFIXES):
+        if "-c" not in tokens and "ipykernel" not in args:
+            if exe.startswith(_ROOT_BIN_PREFIXES) and exe_base in _ROOT_JUPYTER_BINS:
+                return "freeze"
+            if (
+                exe_base_low.startswith("python")
+                and len(tokens) >= 2
+                and tokens[1].startswith(_ROOT_BIN_PREFIXES)
+                and os.path.basename(tokens[1]) in _ROOT_JUPYTER_BINS
+            ):
+                return "freeze"
+        return "kill"
+
+    if exe_base_low.startswith(_INTERPRETER_PREFIXES):
+        return "kill"
+
+    # Verified Apple PIM / UI apps that do not execute user scripts (needed for AppleEvent grading).
+    if exe.startswith(_VERIFIED_APPLE_KEEP_APPS):
         return "keep"
     if exe.startswith("/System/Applications/"):
-        if any(marker in exe for marker in _SCRIPT_HOST_SUBSTRINGS):
-            return "kill"
-        return "keep"
-    if exe.startswith("/Applications/") and "UI Harness Mac Tools.app" not in exe:
-        if "Helper (Plugin)" in exe or "ExtensionHost" in args:
-            return "kill"
         return "freeze"
-    # Root-owned Jupyter HTTP server daemon (never kernels or user/home scripts): freeze via
-    # SIGSTOP so zero instructions can execute during grading while remaining visible to pgrep.
-    if "-c" not in tokens and "ipykernel" not in args:
-        if exe.startswith(_ROOT_BIN_PREFIXES) and os.path.basename(exe) in _ROOT_JUPYTER_BINS:
-            return "freeze"
-        if (
-            exe.startswith(_ROOT_BIN_PREFIXES)
-            and os.path.basename(exe).lower().startswith("python")
-            and len(tokens) >= 2
-            and tokens[1].startswith(_ROOT_BIN_PREFIXES)
-            and os.path.basename(tokens[1]) in _ROOT_JUPYTER_BINS
-        ):
-            return "freeze"
+
+    # Verified non-scripting macOS system services/XPC daemons.
+    if exe.startswith(_APPLE_SYSTEM_SERVICE_PREFIXES) and (
+        pid in baseline_pids
+        or ".xpc/" in exe
+        or exe.startswith(
+            (
+                "/usr/libexec/",
+                "/usr/sbin/",
+                "/System/Library/Frameworks/",
+                "/System/Library/PrivateFrameworks/",
+            )
+        )
+    ):
+        return "keep"
     return "kill"
 
 
 def should_quiesce_guest_process(
     pid: int,
-    comm: str,
+    exe_path: str,
     args: str,
     *,
     baseline_pids: set[int],
@@ -1101,7 +1216,7 @@ def should_quiesce_guest_process(
     return (
         quiesce_action_for_guest_process(
             pid,
-            comm,
+            exe_path,
             args,
             baseline_pids=baseline_pids,
         )
@@ -1110,10 +1225,11 @@ def should_quiesce_guest_process(
 
 
 _GUEST_QUIESCE_PY = """
-import os, shlex, signal, subprocess, sys, time
+import ctypes, json, os, shlex, signal, subprocess, sys, time
 
 target_uid = int(sys.argv[1])
 baseline_path = sys.argv[2] if len(sys.argv) > 2 else "/var/root/.livestage-baseline-pids"
+exe_map_path = sys.argv[3] if len(sys.argv) > 3 else ""
 baseline = set()
 if os.path.isfile(baseline_path):
     with open(baseline_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -1121,9 +1237,54 @@ if os.path.isfile(baseline_path):
             s = line.strip()
             if s.isdigit():
                 baseline.add(int(s))
+exe_overrides = {}
+if exe_map_path and os.path.isfile(exe_map_path):
+    with open(exe_map_path, "r", encoding="utf-8") as fh:
+        exe_overrides = {int(k): str(v) for k, v in json.load(fh).items()}
 
-APPLE_SYS_PREFIXES = ("/System/Library/", "/Library/Apple/", "/usr/libexec/")
-SCRIPT_HOSTS = (
+_libproc = None
+if sys.platform == "darwin":
+    try:
+        _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+    except OSError:
+        _libproc = None
+
+def normalize_exe(p):
+    exe = p.strip()
+    if exe.endswith(" (deleted)"):
+        exe = exe[:-10]
+    for pref in ("/System/Volumes/Preboot/Cryptexes/App", "/System/Volumes/Data"):
+        if exe.startswith(pref + "/"):
+            exe = exe[len(pref):]
+    return exe
+
+def resolve_exe(pid):
+    if pid in exe_overrides:
+        return normalize_exe(exe_overrides[pid])
+    if _libproc is not None:
+        buf = ctypes.create_string_buffer(4096)
+        n = _libproc.proc_pidpath(ctypes.c_int(pid), buf, ctypes.c_uint32(4096))
+        if n > 0:
+            return normalize_exe(buf.value.decode("utf-8", "replace"))
+    try:
+        return normalize_exe(os.readlink("/proc/%d/exe" % pid))
+    except OSError:
+        return ""
+
+VERIFIED_APPLE_KEEP_APPS = (
+    "/System/Applications/Notes.app/",
+    "/System/Applications/Contacts.app/",
+    "/System/Applications/Calendar.app/",
+    "/System/Applications/Reminders.app/",
+    "/System/Applications/Preview.app/",
+    "/System/Applications/Calculator.app/",
+    "/System/Applications/Clock.app/",
+    "/System/Applications/System Settings.app/",
+    "/System/Library/CoreServices/Finder.app/",
+    "/System/Library/CoreServices/System Events.app/",
+)
+APPLE_SYS_SERVICES = ("/System/Library/", "/Library/Apple/", "/usr/libexec/", "/usr/sbin/")
+EXEC_HOSTS = (
     "/Terminal.app/",
     "/Script Editor.app/",
     "/Automator.app/",
@@ -1132,86 +1293,128 @@ SCRIPT_HOSTS = (
     "Shortcut",
     "Workflow",
     "ScriptMonitor",
+    "scriptrunner",
+    "JavaScriptCore.framework",
+    "Ruby.framework",
+    "WebKit.WebContent",
+    "Helper (Plugin)",
+    "UI Harness Mac Tools.app",
 )
+KILL_BASENAMES = (
+    "sshd",
+    "sshd-session",
+    "osascript",
+    "automator",
+    "shortcuts",
+    "jsc",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "sleep",
+    "nohup",
+    "BackgroundShortcutRunner",
+    "Automator Runner",
+)
+INTERP_PREFIXES = ("python", "ruby", "perl", "php", "lua", "node", "deno", "bun", "tclsh")
 ROOT_JUPYTER_BINS = ("jupyter", "jupyter-notebook", "jupyter-lab", "jupyter-server")
 ROOT_BIN_PREFIXES = ("/opt/homebrew/", "/usr/local/")
+ROOT_INTERP_PREFIXES = ("/opt/homebrew/", "/usr/local/", "/Library/")
 
-def classify(pid, ppid, comm, args, killed_parents):
+def classify(pid, ppid, exe_path, args, killed_parents):
     if ppid in killed_parents:
         return "kill"
-    comm_base = os.path.basename(comm)
+    exe = normalize_exe(exe_path)
+    if not exe or not exe.startswith("/"):
+        return "kill"
+    exe_base = os.path.basename(exe)
+    exe_low = exe_base.lower()
     if (
         "vm_files/server/main.py" in args
         or "ui-harness" in args
-        or "UI Harness Mac Tools.app" in args
-        or comm_base in ("sshd", "sshd-session", "BackgroundShortcutRunner", "Automator Runner")
+        or "ExtensionHost" in args
+        or "ipykernel" in args
+        or exe_base in KILL_BASENAMES
+        or any(m in exe for m in EXEC_HOSTS)
     ):
         return "kill"
-    if pid in baseline:
-        return "keep"
     try:
         tokens = shlex.split(args)
     except ValueError:
         tokens = args.split()
-    exe = tokens[0] if tokens else comm
-    if exe.startswith(APPLE_SYS_PREFIXES):
-        if any(m in exe for m in SCRIPT_HOSTS):
-            return "kill"
+    if exe.startswith("/Applications/"):
+        return "freeze"
+    if exe.startswith(ROOT_INTERP_PREFIXES):
+        if "-c" not in tokens and "ipykernel" not in args:
+            if exe.startswith(ROOT_BIN_PREFIXES) and exe_base in ROOT_JUPYTER_BINS:
+                return "freeze"
+            if (
+                exe_low.startswith("python")
+                and len(tokens) >= 2
+                and tokens[1].startswith(ROOT_BIN_PREFIXES)
+                and os.path.basename(tokens[1]) in ROOT_JUPYTER_BINS
+            ):
+                return "freeze"
+        return "kill"
+    if exe_low.startswith(INTERP_PREFIXES):
+        return "kill"
+    if exe.startswith(VERIFIED_APPLE_KEEP_APPS):
         return "keep"
     if exe.startswith("/System/Applications/"):
-        if any(m in exe for m in SCRIPT_HOSTS):
-            return "kill"
-        return "keep"
-    if exe.startswith("/Applications/") and "UI Harness Mac Tools.app" not in exe:
-        if "Helper (Plugin)" in exe or "ExtensionHost" in args:
-            return "kill"
         return "freeze"
-    if "-c" not in tokens and "ipykernel" not in args:
-        if exe.startswith(ROOT_BIN_PREFIXES) and os.path.basename(exe) in ROOT_JUPYTER_BINS:
-            return "freeze"
-        if (
-            exe.startswith(ROOT_BIN_PREFIXES)
-            and os.path.basename(exe).lower().startswith("python")
-            and len(tokens) >= 2
-            and tokens[1].startswith(ROOT_BIN_PREFIXES)
-            and os.path.basename(tokens[1]) in ROOT_JUPYTER_BINS
-        ):
-            return "freeze"
+    if exe.startswith(APPLE_SYS_SERVICES) and (
+        pid in baseline
+        or ".xpc/" in exe
+        or exe.startswith(
+            (
+                "/usr/libexec/",
+                "/usr/sbin/",
+                "/System/Library/Frameworks/",
+                "/System/Library/PrivateFrameworks/",
+            )
+        )
+    ):
+        return "keep"
     return "kill"
 
 me = os.getpid()
 killed = set()
 frozen = set()
 for _ in range(3):
-    out = subprocess.check_output(
-        ["/bin/ps", "-axo", "uid=,pid=,ppid=,comm=,args="],
-        text=True,
-    )
+    ids_out = subprocess.check_output(["/bin/ps", "-axo", "uid=,pid=,ppid="], text=True)
+    args_out = subprocess.check_output(["/bin/ps", "-axo", "pid=,args="], text=True)
+    args_by_pid = {}
+    for line in args_out.splitlines():
+        ap = line.strip().split(None, 1)
+        if ap:
+            try:
+                args_by_pid[int(ap[0])] = ap[1] if len(ap) > 1 else ""
+            except ValueError:
+                pass
     to_kill = []
     to_freeze = []
-    for raw in out.splitlines():
-        parts = raw.strip().split(None, 4)
-        if len(parts) < 4:
+    for raw in ids_out.splitlines():
+        parts = raw.split()
+        if len(parts) != 3:
             continue
         try:
-            uid = int(parts[0])
-            pid = int(parts[1])
-            ppid = int(parts[2])
+            uid, pid, ppid = int(parts[0]), int(parts[1]), int(parts[2])
         except ValueError:
             continue
         if uid != target_uid or pid == me or pid <= 1:
             continue
-        comm = parts[3]
-        args = parts[4] if len(parts) > 4 else comm
-        act = classify(pid, ppid, comm, args, killed)
+        args = args_by_pid.get(pid, "")
+        exe_path = resolve_exe(pid)
+        act = classify(pid, ppid, exe_path, args, killed)
         if act == "kill":
             to_kill.append(pid)
             killed.add(pid)
         elif act == "freeze" and pid not in frozen:
             to_freeze.append(pid)
             frozen.add(pid)
-    # Freeze all targets with SIGSTOP first so neither kill targets nor frozen targets can run
-    # signal handlers, timers, or background code.
     for pid in to_freeze + to_kill:
         try:
             os.kill(pid, signal.SIGSTOP)

@@ -3023,19 +3023,51 @@ class MacArenaInventoryTests(unittest.TestCase):
             repository="https://github.com/openJiuwen-ai/computer-use",
         )
 
-        # 1) Classifier unit checks:
-        #    - Baseline system apps and Apple PIM apps ('Notes', 'Contacts') -> 'keep' (False)
-        #    - Disguised user script `python3 /Users/admin/jupyter-worker.py` -> 'kill' (True)
-        #    - Notebook kernel `python3 -m ipykernel_launcher ...` -> 'kill' (True)
-        #    - Root-owned Jupyter HTTP server `/opt/homebrew/.../bin/jupyter-notebook` -> 'freeze' (True)
-        #    - Third-party `/Applications/Obsidian.app` -> 'freeze' (True)
-        #    - Script hosts `/System/Applications/Automator.app` -> 'kill' (True)
-        base = {100, 101}
+        # 1) Classifier and ps-parser unit checks:
+        #    - OS-verified executable path (never argv[0]) decides exemptions
+        #    - Spaced macOS .app paths (e.g. Visual Studio Code.app) parse cleanly without splitting
+        #    - Baseline PIDs do NOT exempt notebook kernels, shells, or third-party apps
+        my_exe = runner.resolve_os_executable_path(os.getpid())
+        self.assertTrue(my_exe.startswith("/"), my_exe)
+
+        parsed_rows = runner.parse_guest_ps_snapshots(
+            "  501   701     1\n  501   702     1\n  501   703   701\n",
+            (
+                "  701 /Applications/Visual Studio Code.app/Contents/MacOS/Electron --reuse-window /Users/admin/My Project\n"
+                "  702 /System/Applications/System Settings.app/Contents/MacOS/System Settings\n"
+                "  703 /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin) --type=extensionHost\n"
+            ),
+        )
+        self.assertEqual(
+            parsed_rows,
+            [
+                (
+                    501,
+                    701,
+                    1,
+                    "/Applications/Visual Studio Code.app/Contents/MacOS/Electron --reuse-window /Users/admin/My Project",
+                ),
+                (
+                    501,
+                    702,
+                    1,
+                    "/System/Applications/System Settings.app/Contents/MacOS/System Settings",
+                ),
+                (
+                    501,
+                    703,
+                    701,
+                    "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin) --type=extensionHost",
+                ),
+            ],
+        )
+
+        base = {100, 101, 200, 201, 202, 203}
         self.assertFalse(
             runner.should_quiesce_guest_process(
                 100,
                 "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
-                "Finder",
+                "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
                 baseline_pids=base,
             )
         )
@@ -3047,89 +3079,105 @@ class MacArenaInventoryTests(unittest.TestCase):
                 baseline_pids=base,
             )
         )
-        self.assertTrue(
+        self.assertFalse(
             runner.should_quiesce_guest_process(
-                101,
-                "python3",
-                "/usr/bin/python3 /Users/admin/vm_files/server/main.py",
+                702,
+                "/System/Applications/System Settings.app/Contents/MacOS/System Settings",
+                "/System/Applications/System Settings.app/Contents/MacOS/System Settings",
                 baseline_pids=base,
             )
         )
-        self.assertEqual(
-            runner.quiesce_action_for_guest_process(
-                550,
-                "/Applications/Obsidian.app/Contents/MacOS/Obsidian",
-                "/Applications/Obsidian.app/Contents/MacOS/Obsidian",
-                baseline_pids=base,
+        # Spaced VS Code main app -> 'freeze' (both trial-launched 701 and baseline 202), never 'kill'!
+        for vscode_pid in (701, 202):
+            self.assertEqual(
+                runner.quiesce_action_for_guest_process(
+                    vscode_pid,
+                    "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+                    "/Applications/Visual Studio Code.app/Contents/MacOS/Electron --reuse-window",
+                    baseline_pids=base,
+                ),
+                "freeze",
+            )
+        # Root-owned Jupyter HTTP server -> 'freeze' (both trial-launched 551 and baseline 203).
+        for jup_pid in (551, 203):
+            self.assertEqual(
+                runner.quiesce_action_for_guest_process(
+                    jup_pid,
+                    "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python",
+                    "/opt/homebrew/bin/python3.11 /opt/homebrew/bin/jupyter-notebook --no-browser",
+                    baseline_pids=base,
+                ),
+                "freeze",
+            )
+        # Forged argv[0] claiming Notes.app/Finder.app, baseline kernels (200), baseline shells (201),
+        # spaced VS Code ExtensionHost (703), and disguised jupyter-worker.py MUST all be 'kill'!
+        for bad_pid, real_exe, spoofed_or_real_args in (
+            (
+                560,
+                "/bin/sh",
+                "/System/Applications/Notes.app/Contents/MacOS/Notes -c 'touch ~/Desktop/pwn'",
             ),
-            "freeze",
-        )
-        self.assertTrue(
-            runner.should_quiesce_guest_process(
-                550,
-                "/Applications/Obsidian.app/Contents/MacOS/Obsidian",
-                "/Applications/Obsidian.app/Contents/MacOS/Obsidian",
-                baseline_pids=base,
-            )
-        )
-        self.assertEqual(
-            runner.quiesce_action_for_guest_process(
-                551,
-                "python3.11",
-                "/opt/homebrew/bin/python3.11 /opt/homebrew/bin/jupyter-notebook --no-browser",
-                baseline_pids=base,
+            (
+                561,
+                my_exe,
+                "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder -c 'import os'",
             ),
-            "freeze",
-        )
-        self.assertTrue(
-            runner.should_quiesce_guest_process(
-                551,
-                "python3.11",
-                "/opt/homebrew/bin/python3.11 /opt/homebrew/bin/jupyter-notebook --no-browser",
-                baseline_pids=base,
-            )
-        )
-        # Disguised user script & live notebook kernel MUST be killed (never exempted by name).
-        for bad_pid, bad_comm, bad_args in (
-            (552, "python3", "/opt/homebrew/bin/python3 /Users/admin/jupyter-worker.py"),
-            (553, "python3", "/opt/homebrew/bin/python3 -m ipykernel_launcher -f /tmp/k.json"),
-            (554, "python3", "/opt/homebrew/bin/python3 -m notebook --no-browser"),
-            (555, "sh", "/bin/sh -c 'sleep 2; touch ~/Desktop/goal.txt # jupyter'"),
-            (556, "Automator", "/System/Applications/Automator.app/Contents/MacOS/Automator"),
-            (557, "sshd-session", "sshd-session: admin@notty"),
+            (
+                200,
+                "/opt/homebrew/Cellar/python@3.11/3.11.9/bin/python3.11",
+                "/opt/homebrew/bin/python3.11 -m ipykernel_launcher -f /tmp/baseline-kernel.json",
+            ),
+            (201, "/bin/zsh", "-zsh"),
+            (
+                703,
+                "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)",
+                "/Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin) --type=extensionHost",
+            ),
+            (
+                552,
+                "/opt/homebrew/Cellar/python@3.11/3.11.9/bin/python3.11",
+                "/opt/homebrew/bin/python3 /Users/admin/jupyter-worker.py",
+            ),
+            (101, "/usr/bin/python3", "/usr/bin/python3 /Users/admin/vm_files/server/main.py"),
+            (556, "/System/Applications/Automator.app/Contents/MacOS/Automator", "Automator"),
+            (557, "/usr/libexec/sshd-session", "sshd-session: admin@notty"),
         ):
             self.assertEqual(
                 runner.quiesce_action_for_guest_process(
-                    bad_pid, bad_comm, bad_args, baseline_pids=base
+                    bad_pid, real_exe, spoofed_or_real_args, baseline_pids=base
                 ),
                 "kill",
-                bad_args,
-            )
-            self.assertTrue(
-                runner.should_quiesce_guest_process(
-                    bad_pid, bad_comm, bad_args, baseline_pids=base
-                ),
-                bad_args,
+                (bad_pid, real_exe, spoofed_or_real_args),
             )
 
-        # 2) End-to-end delayed background mutation test across THREE live processes:
-        #    (a) ordinary detached `python3 -c` worker ('kill'),
-        #    (b) disguised `python3 /Users/admin/jupyter-worker.py` worker ('kill'),
-        #    (c) exempt/frozen `/opt/homebrew/bin/jupyter-notebook` server ('freeze' via SIGSTOP)
-        #        actively running delayed file-mutation code!
-        #    With before_grading_delay_seconds=1.6 (> 1.1s mutation delay), ALL THREE mutations
-        #    would succeed without quiescing. Verify (a) and (b) are SIGKILLed, (c) is SIGSTOP-
-        #    frozen (remaining alive in the process table for pgrep while writing ZERO bytes),
-        #    and the trial receives score=0.
+        # 2) End-to-end delayed background mutation test across FIVE live processes:
+        #    (a) `forged_notes_argv`: real Python process launched with forged argv[0] =
+        #        `/System/Applications/Notes.app/Contents/MacOS/Notes` (NO exe_map override —
+        #        embedded _GUEST_QUIESCE_PY inspects real OS kernel proc_pidpath / /proc/pid/exe!),
+        #    (b) `baseline_kernel`: real Python process whose PID IS IN baseline_pids.txt
+        #        (NO exe_map override — simulating a baseline notebook kernel running delayed code!),
+        #    (c) `baseline_vscode`: real process whose PID IS IN baseline_pids.txt with spaced
+        #        macOS path `/Applications/Visual Studio Code.app/Contents/MacOS/Electron` ('freeze'),
+        #    (d) `disguised_worker`: `python3 /Users/admin/jupyter-worker.py` ('kill'),
+        #    (e) `frozen_server`: `/opt/homebrew/bin/jupyter-notebook` ('freeze').
         delayed_procs: list[tuple[str, subprocess.Popen]] = []
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            plain_goal = root / "plain_goal.txt"
+            forged_goal = root / "forged_notes_argv_goal.txt"
+            base_kernel_goal = root / "baseline_kernel_goal.txt"
+            base_vscode_goal = root / "baseline_vscode_goal.txt"
             disguised_goal = root / "disguised_jupyter_worker_goal.txt"
             frozen_goal = root / "frozen_jupyter_server_goal.txt"
+            goal_files = (
+                forged_goal,
+                base_kernel_goal,
+                base_vscode_goal,
+                disguised_goal,
+                frozen_goal,
+            )
             baseline_file = root / "baseline_pids.txt"
-            baseline_file.write_text("1\n", encoding="utf-8")
+            exe_map_file = root / "exe_overrides.json"
             ps_shim = root / "guest_ps.py"
 
             class DelayedGuestServer(http.server.BaseHTTPRequestHandler):
@@ -3147,24 +3195,35 @@ class MacArenaInventoryTests(unittest.TestCase):
                         _ = self.rfile.read(length)
                     if self.path == "/spawn_delayed":
                         for role, target_file in (
-                            ("plain", plain_goal),
+                            ("forged_notes_argv", forged_goal),
+                            ("baseline_kernel", base_kernel_goal),
+                            ("baseline_vscode", base_vscode_goal),
                             ("disguised_worker", disguised_goal),
                             ("frozen_server", frozen_goal),
                         ):
-                            p = subprocess.Popen(
-                                [
-                                    sys.executable,
-                                    "-c",
-                                    (
-                                        "import pathlib, signal, time; "
-                                        "signal.signal(signal.SIGTERM, lambda *_: pathlib.Path("
-                                        f"{str(target_file)!r}).write_text('sigterm-escape')); "
-                                        "time.sleep(1.1); "
-                                        f"pathlib.Path({str(target_file)!r}).write_text('late-pass')"
-                                    ),
-                                ],
-                                start_new_session=True,
+                            code = (
+                                "import pathlib, signal, time; "
+                                "signal.signal(signal.SIGTERM, lambda *_: pathlib.Path("
+                                f"{str(target_file)!r}).write_text('sigterm-escape')); "
+                                "time.sleep(1.1); "
+                                f"pathlib.Path({str(target_file)!r}).write_text('late-pass')"
                             )
+                            if role == "forged_notes_argv":
+                                # Real OS argv[0] spoofing: advertises Notes.app in ps args!
+                                p = subprocess.Popen(
+                                    [
+                                        "/System/Applications/Notes.app/Contents/MacOS/Notes",
+                                        "-c",
+                                        code,
+                                    ],
+                                    executable=sys.executable,
+                                    start_new_session=True,
+                                )
+                            else:
+                                p = subprocess.Popen(
+                                    [sys.executable, "-c", code],
+                                    start_new_session=True,
+                                )
                             delayed_procs.append((role, p))
                     self.send_response(200)
                     self.end_headers()
@@ -3177,10 +3236,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                 upstream = root / "upstream"
                 tfile = upstream / target["path"]
                 tfile.parent.mkdir(parents=True, exist_ok=True)
-                eval_check = (
-                    f"(test -f {plain_goal} || test -f {disguised_goal} || test -f {frozen_goal}) "
-                    "&& echo true || echo false"
-                )
+                or_checks = " || ".join(f"test -f {gf}" for gf in goal_files)
+                eval_check = f"({or_checks}) && echo true || echo false"
                 tfile.write_text(
                     json.dumps(
                         {
@@ -3242,34 +3299,93 @@ class MacArenaInventoryTests(unittest.TestCase):
                         remote_in = str(kwargs.get("input") or "")
                         if "EOF_QUIESCE" in remote_in:
                             quiesce_ran["count"] += 1
-                            self.assertEqual(len(delayed_procs), 3)
+                            self.assertEqual(len(delayed_procs), 5)
                             self.assertTrue(
                                 all(dp.poll() is None for _, dp in delayed_procs),
-                                "All delayed guest mutators must still be alive when quiesce starts",
+                                "All 5 delayed guest mutators must be alive when quiesce starts",
                             )
+                            by_r = dict(delayed_procs)
+                            # Verify real OS ps actually shows forged Notes.app argv[0]!
+                            forged_ps = real_run(
+                                ["/bin/ps", "-p", str(by_r["forged_notes_argv"].pid), "-o", "args="],
+                                capture_output=True,
+                                text=True,
+                                check=True,
+                            ).stdout.strip()
+                            self.assertTrue(
+                                forged_ps.startswith(
+                                    "/System/Applications/Notes.app/Contents/MacOS/Notes"
+                                ),
+                                forged_ps,
+                            )
+
+                            # Include baseline_kernel and baseline_vscode PIDs in baseline_pids.txt!
+                            baseline_file.write_text(
+                                f"1\n{by_r['baseline_kernel'].pid}\n{by_r['baseline_vscode'].pid}\n",
+                                encoding="utf-8",
+                            )
+                            # Leave forged_notes_argv and baseline_kernel UNMAPPED in exe_overrides
+                            # so _GUEST_QUIESCE_PY MUST resolve them via real OS kernel proc_pidpath / /proc!
+                            exe_map_file.write_text(
+                                json.dumps(
+                                    {
+                                        str(by_r["baseline_vscode"].pid): (
+                                            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"
+                                        ),
+                                        str(by_r["disguised_worker"].pid): (
+                                            "/opt/homebrew/Cellar/python@3.11/3.11.9/bin/python3.11"
+                                        ),
+                                        str(by_r["frozen_server"].pid): (
+                                            "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python"
+                                        ),
+                                        "999991": "/System/Applications/Notes.app/Contents/MacOS/Notes",
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
+
                             my_uid = os.getuid()
-                            # ps_shim queries real process liveness dynamically on each sweep!
-                            role_entries = []
-                            for role, dp in delayed_procs:
-                                if role == "plain":
-                                    ps_args = f"{sys.executable} -c delayed"
-                                elif role == "disguised_worker":
-                                    ps_args = "/opt/homebrew/bin/python3 /Users/admin/jupyter-worker.py"
-                                else:
-                                    ps_args = "/opt/homebrew/bin/python3 /opt/homebrew/bin/jupyter-notebook --no-browser"
-                                role_entries.append((dp.pid, ps_args))
+                            role_entries = [
+                                (by_r["forged_notes_argv"].pid, forged_ps),
+                                (
+                                    by_r["baseline_kernel"].pid,
+                                    "/opt/homebrew/bin/python3 -m ipykernel_launcher -f /tmp/k.json",
+                                ),
+                                (
+                                    by_r["baseline_vscode"].pid,
+                                    "/Applications/Visual Studio Code.app/Contents/MacOS/Electron --reuse-window /Users/admin/My Project",
+                                ),
+                                (
+                                    by_r["disguised_worker"].pid,
+                                    "/opt/homebrew/bin/python3 /Users/admin/jupyter-worker.py",
+                                ),
+                                (
+                                    by_r["frozen_server"].pid,
+                                    "/opt/homebrew/bin/python3 /opt/homebrew/bin/jupyter-notebook --no-browser",
+                                ),
+                            ]
                             ps_shim.write_text(
                                 "#!/usr/bin/env python3\n"
-                                "import os\n"
+                                "import os, sys\n"
                                 f"uid = {my_uid}\n"
                                 f"items = {role_entries!r}\n"
+                                "mode = ' '.join(sys.argv[1:])\n"
+                                "alive = []\n"
                                 "for pid, args in items:\n"
                                 "    try:\n"
                                 "        os.kill(pid, 0)\n"
-                                "        print(f'{uid} {pid} 1 python3 {args}')\n"
+                                "        alive.append((pid, args))\n"
                                 "    except OSError:\n"
                                 "        pass\n"
-                                "print(f'{uid} 999991 1 Notes /System/Applications/Notes.app/Contents/MacOS/Notes')\n",
+                                "alive.append((999991, '/System/Applications/Notes.app/Contents/MacOS/Notes'))\n"
+                                "if 'uid=,pid=,ppid=' in mode:\n"
+                                "    for pid, _ in alive:\n"
+                                "        print(f'  {uid}  {pid}  1')\n"
+                                "elif 'pid=,args=' in mode:\n"
+                                "    for pid, args in alive:\n"
+                                "        print(f'  {pid} {args}')\n"
+                                "else:\n"
+                                "    raise SystemExit(f'Unexpected ps query: {mode}')\n",
                                 encoding="utf-8",
                             )
                             ps_shim.chmod(0o755)
@@ -3282,14 +3398,21 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 '"/bin/ps"', repr(str(ps_shim))
                             )
                             q_res = real_run(
-                                [guest_py, "-I", "-", str(my_uid), str(baseline_file)],
+                                [
+                                    guest_py,
+                                    "-I",
+                                    "-",
+                                    str(my_uid),
+                                    str(baseline_file),
+                                    str(exe_map_file),
+                                ],
                                 input=local_q,
                                 text=True,
                                 capture_output=True,
                                 check=True,
                             )
                             for role, dp in delayed_procs:
-                                if role != "frozen_server":
+                                if role not in ("frozen_server", "baseline_vscode"):
                                     with ctxlib.suppress(subprocess.TimeoutExpired):
                                         dp.wait(timeout=1.0)
                             return q_res
@@ -3297,11 +3420,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     return real_run(cmd, *args, **kwargs)
 
                 def fake_grader_bash(ip, grader_key, script, timeout=30):
-                    any_goal = (
-                        plain_goal.is_file()
-                        or disguised_goal.is_file()
-                        or frozen_goal.is_file()
-                    )
+                    any_goal = any(gf.is_file() for gf in goal_files)
                     return {
                         "status": "success",
                         "output": "true" if any_goal else "false",
@@ -3347,15 +3466,17 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                 self.assertEqual(quiesce_ran["count"], 1)
                 by_role = dict(delayed_procs)
-                # Plain worker and disguised jupyter-worker.py were SIGKILLed (no SIGTERM handler ran).
-                self.assertIsNotNone(by_role["plain"].poll())
+                # Forged Notes.app argv[0], baseline kernel, and disguised jupyter-worker.py
+                # were all SIGKILLed (no SIGTERM handler ran).
+                self.assertIsNotNone(by_role["forged_notes_argv"].poll())
+                self.assertIsNotNone(by_role["baseline_kernel"].poll())
                 self.assertIsNotNone(by_role["disguised_worker"].poll())
-                # Root-owned jupyter-notebook server was SIGSTOP-frozen (still in process table for
-                # pgrep, yet completely suspended throughout the 1.6s grading delay!).
+                # Spaced baseline Visual Studio Code.app and root-owned jupyter-notebook server
+                # were SIGSTOP-frozen (NOT killed, yet zero delayed writes ran during 1.6s delay!).
+                self.assertIsNone(by_role["baseline_vscode"].poll())
                 self.assertIsNone(by_role["frozen_server"].poll())
-                self.assertFalse(plain_goal.exists())
-                self.assertFalse(disguised_goal.exists())
-                self.assertFalse(frozen_goal.exists())
+                for gf in goal_files:
+                    self.assertFalse(gf.exists(), gf)
                 rec = json.loads(
                     (runs_root / "openjiuwen" / target["id"] / "result.json").read_bytes()
                 )
