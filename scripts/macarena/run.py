@@ -5098,6 +5098,7 @@ def invoke_adapter(
             env = {
                 "HOME": str(sbox_home),
                 "TMPDIR": str(sbox_tmp),
+                "PYTHONDONTWRITEBYTECODE": "1",
                 "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                 "LANG": "en_US.UTF-8",
                 "LIVESTAGE_ADAPTER_REQUEST": str(staged_req),
@@ -5164,6 +5165,8 @@ def invoke_adapter(
             finally:
                 _terminate_process_group(proc.pid, proc, trial_token)
                 log_thread.join(timeout=2.0)
+                if not log_thread.is_alive():
+                    proc.stdout.close()
                 if quota_error is None:
                     quota_error = _staging_usage_exceeded(
                         sbox, MAX_STAGE_TOTAL_BYTES, MAX_STAGE_FILES
