@@ -721,10 +721,6 @@ def edition(output, language, other, study, sample):
         from . import games
 
         names = tuple(games.LABELS[p] for p in games.products(study.rows))
-    elif study.kind == "macarena":
-        from . import macarena_results
-
-        names = tuple(macarena_results.product_names(study.rows).values())
 
     links = [
         (page.route, t(page.title, label))

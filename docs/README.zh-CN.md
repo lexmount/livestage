@@ -75,7 +75,7 @@ uv pip install --python .venv/controller/bin/python -r workflow.txt .
 
 | 方向 | 考什么 | 题库 | 运行指南 |
 | --- | --- | --- | --- |
-| 用电脑 | 事情能不能做完？ | [MacArena](https://github.com/MacPaw/MacArena)（[49 题](../scripts/macarena/tasks.csv)）、[macOSWorld](https://github.com/showlab/macosworld)、[MiniWoB++](https://github.com/Farama-Foundation/miniwob-plusplus)、[OSWorld v2.1](https://github.com/xlang-ai/OSWorld-V2) | [MacArena](../scripts/macarena/README.md) · [Mac](../scripts/desktop/README.md) · [网页](running.md#run-a-paired-browser-evaluation) · [Ubuntu](osworld.md) |
+| 用电脑 | 事情能不能做完？ | [macOSWorld](https://github.com/showlab/macosworld)、[MiniWoB++](https://github.com/Farama-Foundation/miniwob-plusplus)、[OSWorld v2.1](https://github.com/xlang-ai/OSWorld-V2) | [Mac](../scripts/desktop/README.md) · [网页](running.md#run-a-paired-browser-evaluation) · [Ubuntu](osworld.md) |
 | 玩游戏 | 画面一直在变，跟不跟得上？ | [Game Bench](https://yours.lexmount.com/artifact-site/s/ALJn_HAWlm4P) | [指南](running.md#run-game-bench) |
 | 插话 | 听到“等一下”会停，听到“嗯”会继续吗？ | [Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench)、[Cekura](https://huggingface.co/datasets/cekura/turn-taking-bench) | [Full-Duplex-Bench](running.md#full-duplex-bench-caller-events) · [Cekura](running.md#action-interruption) |
 

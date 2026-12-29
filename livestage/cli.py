@@ -11,8 +11,6 @@ from .catalog import EDITIONS
 
 # Only load a product adapter when its command is requested.
 COMMANDS = {
-    "macarena-plan": ("macarena", "Verify the pinned 49-task MacArena inventory"),
-    "macarena-export": ("macarena_results", "Export a complete MacArena cohort"),
     "osworld-plan": ("osworld", "Verify the pinned OSWorld v2.1 task inventory"),
     "osworld-compare": ("osworld_compare", "Compare synchronized private OSWorld recordings"),
     "osworld-export": ("osworld_results", "Export a complete paired OSWorld v2.1 cohort"),

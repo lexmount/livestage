@@ -75,13 +75,6 @@ https://github.com/showlab/macosworld/tree/e2ca8334b3765537e5c1c428ce57990248a1b
 Creative Commons Attribution-NonCommercial 4.0 International
 https://creativecommons.org/licenses/by-nc/4.0/
 
-MacArena
-Copyright 2026 MacPaw Way Ltd.
-https://github.com/MacPaw/MacArena/tree/dcdc7d366da12641578ab90f085d69db91651c58
-The 49 native MacArena tasks (evaluation_examples/macarena/) and benchmark
-framework schemas are licensed under the MIT License. The MIT permission and
-warranty terms above apply to MacPaw's original MacArena components.
-
 LiveStage selects English tasks and adapts their setup, remote controls and
-checks for local Tart and UTM guests. The LiveStage license does not relicense
+checks for local Tart guests. The LiveStage license does not relicense
 upstream material, macOS or third-party applications.

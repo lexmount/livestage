@@ -121,16 +121,5 @@
       "en": "Skydive and Freefall on 108 Ubuntu tasks · LiveStage",
       "zh": "Skydive 与 Freefall 的 108 道 Ubuntu 任务对比 · LiveStage"
     }
-  },
-  "macarena-1": {
-    "kind": "macarena",
-    "suite": "MacArena",
-    "benchmark": "macarena",
-    "key": "macarena",
-    "summary": "Compare four computer-use agent harnesses on 49 native macOS tasks.",
-    "titles": {
-      "en": "Four computer-use harnesses on 49 MacArena tasks · LiveStage",
-      "zh": "四套桌面智能体框架的 MacArena 49 题实测对比 · LiveStage"
-    }
   }
 }

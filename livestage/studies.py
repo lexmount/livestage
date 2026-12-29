@@ -15,7 +15,6 @@ from . import (
     desktop_overview,
     desktop_report,
     games,
-    macarena_results,
     osworld_report,
     paired,
     performance,
@@ -35,7 +34,6 @@ class Adapter:
 
 ADAPTERS = {
     "games": Adapter("games", games, games.read, ("Seed 1", "局面编号 1"), timing=False),
-    "macarena": Adapter("desktop", macarena_results, macarena_results.read, ("dcdc7d3", "dcdc7d3")),
     "ubuntu": Adapter("desktop", osworld_report, osworld_report.rows, ("Ubuntu", "Ubuntu")),
     "legacy": Adapter("computer-use", paired, paired.validate, ("Legacy", "早期版"), timing=False),
     "browser": Adapter(
@@ -89,12 +87,6 @@ class Study:
             group = row["arm"]
             if self.kind == "games":
                 yield dict(group=group, **{p: run["passed"] for p, run in row["runs"].items()})
-                continue
-            if self.kind == "macarena":
-                yield dict(
-                    group=group,
-                    **{p: run["score"] == 1 for p, run in row["runs"].items()},
-                )
                 continue
             if self.kind == "ubuntu":
                 yield dict(group=group, skydive=row["skydive"]["score"], freefall=row["freefall"]["score"])
