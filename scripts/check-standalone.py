@@ -85,6 +85,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "desktop/coverage.py",
         "desktop/inputs.py",
         "macarena/run.py",
+        "macarena/lex-adapter.py",
         "check-voice.py",
         "record-example.py",
         "render-comparisons.py",

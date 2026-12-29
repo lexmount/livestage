@@ -282,6 +282,161 @@ def _write_completed_trial(
 
 
 class MacArenaInventoryTests(unittest.TestCase):
+    def test_lex_pilot_never_schedules_the_entire_inventory(self):
+        from argparse import Namespace
+
+        configure = _load_runner().configure_lex_pilot
+        args = Namespace(
+            ids=None,
+            model=None,
+            reasoning_effort=None,
+            timeout_s=None,
+            max_turns=None,
+            product_revision=None,
+            product_name=None,
+        )
+        configure(args)
+        self.assertEqual(len(args.ids), 3)
+        self.assertEqual(args.timeout_s, 1800)
+        self.assertEqual(args.model, macarena.LEX_PLANNER)
+        with self.assertRaises(ValueError):
+            configure(Namespace(**{**vars(args), "ids": [x["id"] for x in macarena.inventory()]}))
+        with self.assertRaises(ValueError):
+            configure(Namespace(**{**vars(args), "model": "deepseek-flash"}))
+
+    def test_lex_coordinates_and_multiline_input(self):
+        import runpy
+
+        command = runpy.run_path(str(MACARENA_SCRIPTS / "lex-adapter.py"))["guest_command"]
+        self.assertEqual(command("click 500 500"), "click 750 750")
+        self.assertEqual(command("move 500 300"), "move 750 450")
+        self.assertEqual(command("click 640 400"), "click 960 600")
+        self.assertEqual(command("drag 0 0 1279 799"), "drag 0 0 1919 1199")
+        self.assertEqual(command("wheel 640 400 0 -7"), "wheel 960 600 0 -7")
+        for raw in ("click 1280 1", "click 1 800", "drag 0 -1 5 5", "text hello\nclick 1 1"):
+            with self.assertRaises(ValueError):
+                command(raw)
+
+    def test_lex_evidence_rejects_wrong_routes_and_unfinished_output(self):
+        runner = _load_runner()
+        usage = runner.lex_usage
+        for stream in (
+            b"data: [DONE]",
+            b'data: {"type":"response.incomplete"}',
+            b'data: {"type":"response.completed","response":{"model":"other"}}',
+        ):
+            with self.assertRaises(ValueError):
+                usage(stream, "/responses", {})
+        req = {"questions": [{"name": "ready"}]}
+        with self.assertRaises(ValueError):
+            usage(b'{"answers":[{"name":"other"}]}', "/decisions", req)
+        profile = dict(
+            model=macarena.LEX_PLANNER,
+            reasoning_effort=macarena.LEX_EFFORT,
+            max_turns=60,
+            timeout_s=1800,
+        )
+        with self.assertRaises(ValueError):
+            runner._TrialGateway(
+                "192.0.2.10",
+                allow_cdp=False,
+                provider_url="https://example.invalid/v1",
+                api_key="fixture",
+                profile=profile,
+            )
+        doc = dict(
+            product="lex-freefall",
+            task_id="test",
+            trial_token="trial",
+            expected_model=profile["model"],
+            expected_reasoning_effort=profile["reasoning_effort"],
+            base_path="/v1",
+            proxy_configured=True,
+            accepted_count=2,
+            rejected_count=0,
+            unauthenticated_count=0,
+            requests=[
+                dict(
+                    seq=i,
+                    method="POST",
+                    path=path,
+                    model=mod,
+                    reasoning_effort=profile["reasoning_effort"],
+                    body_sha256="a" * 64,
+                    response_sha256="b" * 64,
+                    status_code=200,
+                    accepted=True,
+                    response_valid=True,
+                )
+                for i, (path, mod) in enumerate(
+                    [
+                        ("/v1/responses", macarena.LEX_PLANNER),
+                        ("/v1/decisions", macarena.LEX_DECIDER),
+                    ],
+                    1,
+                )
+            ],
+        )
+
+        def verify():
+            macarena.reconcile_provider_evidence(
+                doc,
+                dict(provider_requests_sha256="c" * 64),
+                dict(status="completed", score=1, turns=1),
+                provider_sha256="c" * 64,
+                product="lex-freefall",
+                task_id="test",
+                trial_token="trial",
+                profile=profile,
+                require_proxy=True,
+            )
+
+        verify()
+        doc["requests"][1]["path"] = "/v1/responses"
+        with self.assertRaises(ValueError):
+            verify()
+
+    def test_lex_pilot_routes_are_separate_and_deny_other_models(self):
+        runner = _load_runner()
+        planner = "lex-openai/gpt-6.1-terra"
+        decision = "lex-openai/gpt-6-luna"
+        args = dict(expected_model=planner, expected_reasoning_effort="provider-default")
+        plan = dict(
+            model=planner,
+            input=[{"role": "user", "content": "hello"}],
+            max_output_tokens=4096,
+            stream=True,
+            store=False,
+        )
+        check = dict(
+            model="gpt-6-luna",
+            questions=[{"name": "ready", "type": "predicate"}],
+            input=[{"role": "user", "content": "ready"}],
+        )
+        validate = runner.validate_provider_inference_payload
+        for endpoint, body, actual in [
+            ("/responses", plan, planner),
+            ("/decisions", check, decision),
+        ]:
+            self.assertEqual(
+                validate(body, endpoint_kind=endpoint, **args),
+                (True, "", actual, "provider-default"),
+            )
+            for change in [
+                dict(model="other"),
+                dict(reasoning_effort="low"),
+                dict(tools=[{"type": "web_search"}]),
+                dict(input=[]),
+            ]:
+                self.assertFalse(validate({**body, **change}, endpoint_kind=endpoint, **args)[0])
+        self.assertFalse(validate(plan, endpoint_kind="/decisions", **args)[0])
+        self.assertFalse(validate(check, endpoint_kind="/responses", **args)[0])
+        self.assertIsNone(macarena.classify_inference_endpoint("/v1/decisions"))
+        self.assertIsNone(macarena.lex_route("/v1/decisions?debug=true"))
+        self.assertIsNone(macarena.lex_route("/v1/chat/completions"))
+        self.assertEqual(macarena.lex_route("/v1/decisions"), decision)
+        self.assertEqual(macarena.lex_route("/v1/responses"), planner)
+
     def test_new_profiles_and_documented_smoke_tasks(self):
         runner = _load_runner()
         defaults = dict(model=None, reasoning_effort=None, max_turns=None, timeout_s=None)
@@ -294,8 +449,16 @@ class MacArenaInventoryTests(unittest.TestCase):
             (root / "profile.json").write_text(json.dumps(legacy))
             self.assertEqual(runner.resolve_profile(root, **defaults), legacy)
         inventory = {item["id"] for item in macarena.inventory()}
-        pilot = json.loads((ROOT / "docs/next-run.json").read_bytes())["benchmarks"]["macarena"]
-        self.assertTrue(set(pilot["pilot"]) <= inventory)
+        manifest = json.loads((ROOT / "docs/next-run.json").read_bytes())
+        pilot = manifest["benchmarks"]["macarena"]
+        method = manifest["methods"]["lex-freefall"]
+        self.assertEqual(pilot["revision"], macarena.REVISION)
+        self.assertEqual(pilot["seconds_per_task"], 1800)
+        self.assertEqual(len(set(pilot["pilot"])), 3)
+        self.assertTrue(set(pilot["pilot"]) < inventory)
+        chosen = method["candidates"][method["selected"]]
+        self.assertEqual(chosen["model"], "lex-openai/gpt-6.1-terra")
+        self.assertEqual(manifest["routes"]["decider"]["model"], "lex-openai/gpt-6-luna")
         readme = (MACARENA_SCRIPTS / "README.md").read_text()
         self.assertIn(readme.split("--ids ", 1)[1].split()[0], pilot["pilot"])
 

@@ -1,19 +1,31 @@
 # Lex-Freefall evaluation settings
 
-LiveStage lists Skydive, Lex-Freefall and Glide. Lexmount tunes Lex-Freefall
+The Freefall comparison includes Skydive, Lex-Freefall and Glide. Lexmount tunes Lex-Freefall
 (`lex-freefall`) from [Freefall 0.4.0](https://github.com/walidboulanouar/freefall/tree/e2644207c196d70f737a4a4260e30a34baefe470).
 The legacy key `freefall` identifies historical evidence. Its version and
 model settings stay with each result. The [pilot manifest](next-run.json)
-defines two configurations of the same participant.
+records both configurations of the same participant. The selected planner
+is GPT-6.1 Terra with GPT-6 Luna for Decisions. DeepSeek Flash remains in
+the manifest to reproduce the selection comparison.
+
+## MacArena pilot
+
+Use the three MacPaw task IDs in `benchmarks.macarena.pilot` for archive
+extraction, a Notes checklist and a Contacts entry. Each task gets a fresh
+isolated macOS guest and 1,800 seconds. The 49-task inventory is for input
+verification. Its four published harness results keep their original models.
+Build the [Lex-Freefall adapter](../scripts/macarena/README.md#lex-freefall-pilot)
+for the 1920 × 1200 guest. It uses the selected planner and decider, with
+60 turns and up to 4,096 output tokens per planning request.
 
 ## OSWorld v2.1 selection
 
 Start with 013. The 12 locked tasks cover earlier successes, partial scores,
 timeouts and empty replies. Tasks 009, 033 and 095 use the online policy.
 The other nine use only local services during the trial. Each trial boots a
-new KVM guest from the read-only image. Task 048 applies guest egress restrictions before setup removes sudo access.
-Other tasks finish provisioning before applying these
-restrictions. The agent receives screenshots, the instruction and replies
+new KVM guest from the read-only image. Task 048 applies guest egress
+restrictions before setup removes sudo access. Other tasks finish provisioning
+before applying these restrictions. The agent receives screenshots, the instruction and replies
 to its own questions. It controls only the guest GUI.
 
 | Role | B | A |

@@ -302,3 +302,83 @@ class SelectionTests(unittest.TestCase):
         for row in rows:
             row["score"] = 0
         self.assertIsNone(report(rows)["winner"])
+
+
+class MacPilotWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_mac_guest_center_click_and_model_routes(self):
+        try:
+            from freefall import __version__
+        except ImportError:
+            self.skipTest("Requires the Freefall 0.4.0 worker")
+        if __version__ != "0.4.0":
+            self.skipTest("Requires the Freefall 0.4.0 worker")
+        from contextlib import asynccontextmanager
+
+        from freefall.decide.base import Answer
+        from freefall.providers.base import StreamTiming
+        from freefall.providers.openai_responses import OpenAIResponses
+        from PIL import Image
+
+        from livestage import macarena
+        from livestage.lex_pilot import REVISION
+
+        sent = []
+        endpoint = "http://127.0.0.1:12345/v1"
+        adapter = runpy.run_path(str(ROOT / "scripts/macarena/lex-adapter.py"))
+        req = dict(
+            product="lex-freefall",
+            product_revision=REVISION,
+            model=macarena.LEX_PLANNER,
+            reasoning_effort=macarena.LEX_EFFORT,
+            instruction="Click the center and finish",
+            max_turns=60,
+            timeout_s=1800,
+            guest_ip="127.0.0.1",
+        )
+
+        @asynccontextmanager
+        async def guest(req):
+            async def call(cmd):
+                if cmd == "screen":
+                    buf = io.BytesIO()
+                    Image.new("RGB", (1280, 800), "green" if sent else "white").save(buf, "JPEG")
+                    return base64.b64encode(buf.getvalue()).decode()
+                if cmd == "focus":
+                    return "com.apple.finder AXDesktop"
+                sent.append(cmd)
+                return "ok"
+
+            yield call
+
+        observed = []
+
+        async def stream(self, messages, **kwargs):
+            observed.append((self.base_url, self.model, kwargs["max_tokens"]))
+            self.timing = StreamTiming()
+            self.timing.output_tokens = 1
+            yield 'done "Complete"\n' if sent else "click 640 400\n"
+
+        async def decide(self, questions, **kw):
+            if self.base_url != endpoint:
+                raise AssertionError("Wrong decision route")
+            return [
+                Answer(q.name, q.kind, probability=float(q.name == "step_done"), score=0)
+                for q in questions
+            ]
+
+        run = adapter["run"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(run.__globals__, channel=guest),
+            patch.dict(os.environ, OPENAI_BASE_URL=endpoint, OPENAI_API_KEY="fixture", HOME=tmp),
+            patch.object(OpenAIResponses, "stream", stream),
+            patch("freefall.decide.openai_decisions.OpenAIDecisions.decide", decide),
+            patch("freefall.brain.loop.DECIDE_TIMEOUT_S", 30),
+        ):
+            with self.assertRaises(ValueError):
+                await run(dict(req, guest_ip="192.0.2.10"))
+            result = await run(req)
+            self.assertEqual(sent, ["click 960 600"])
+            self.assertEqual(result["actions"], 1)
+            self.assertGreaterEqual(result["capture"]["changes"], 1)
+            self.assertEqual(set(observed), {(endpoint, macarena.LEX_PLANNER, 4096)})

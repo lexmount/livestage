@@ -55,6 +55,35 @@ sh scripts/macarena/make_template.sh finish out/macarena-work
 
 `make_template.sh` creates an APFS copy at `out/macarena-work/templates/LiveStageMacArena.utm` with a fresh UUID and MAC address, `ClipboardSharing=false`, `DynamicResolution=false` (`1920 × 1200`), and a dedicated `out/macarena-work/guest_key`. Keep the sealed template stopped during evaluation.
 
+## Lex-Freefall pilot
+
+Use a clean Freefall checkout at `e2644207c196d70f737a4a4260e30a34baefe470`.
+Keep the adapter runtime, runner checkout, MacArena checkout, template and results
+in separate directories. The runtime contains a 1920 × 1200 guest helper and
+an isolated Python 3.13 environment. Only the guest runs the Swift helper.
+
+```sh
+bash scripts/macarena/setup-lex.sh "$FREEFALL" "$RUNTIME"
+export LEX_MAC_GUEST="$RUNTIME/livestage-macarena-guest"
+sh scripts/macarena/make_template.sh "$SOURCE_VM" "$WORK"
+```
+
+Authorize the guest key and grant Accessibility and Screen Recording to
+`~/livestage-macarena-guest` inside the guest. Seal the template as above.
+Set `TOKEN_VA_BASE_URL` and `TOKEN_VA_API_KEY` on the controller only. The
+sandbox receives a temporary loopback token. The controller accepts only
+GPT-6.1 Terra Responses and GPT-6 Luna Decisions at the pinned TLS service.
+
+```sh
+.venv/bin/python -I scripts/macarena/run.py "$MACARENA" "$WORK" "$RESULTS" \
+  --product lex-freefall --adapter-cmd "$RUNTIME/adapter" \
+  --ids dcd13aac-8c9a-4bff-b182-b5e2045b4d39
+```
+
+Start with the archive task. After verifying the first trial, omit `--ids`
+to resume the three-task pilot. This product accepts only the three IDs
+in `docs/next-run.json`. Each trial has 60 turns and 1,800 seconds.
+
 ## Tested harness configurations
 
 In the published `macarena-1` comparison, all four harnesses used `deepseek-v4.1-flash-1214` (`reasoning_effort="high"`), up to `60` model turns and `1800` seconds per task:

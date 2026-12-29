@@ -60,6 +60,7 @@
     },
     "lex-freefall": {
       "tuned_by": "Lexmount",
+      "selected": "A",
       "overrides": {
         "dry_run": false,
         "confirmations": false,
