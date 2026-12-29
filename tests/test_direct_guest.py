@@ -298,7 +298,7 @@ class DesktopControls(unittest.TestCase):
         action = runpy.run_path(
             str(Path(__file__).resolve().parents[1] / "scripts/osworld-guest.py")
         )["action"]
-        for delta in (-50, -12, -1, 1, 12, 21, 78):
+        for delta in (-200, -166, -50, -12, -1, 1, 12, 21, 78, 101, 125, 199, 200):
             result = Obj(command=Obj(verb="scroll"), events=[Obj(x=400, y=360, dx=0, dy=delta)])
             gui = Mock()
             exec(action(wire(result, [], [])), {"g": gui})
@@ -306,6 +306,14 @@ class DesktopControls(unittest.TestCase):
             self.assertLessEqual(abs(sum(parts) * 120 - delta * 40 * 1.5), 60)
             self.assertGreater(sum(parts) * delta, 0)
             self.assertLessEqual(max(map(abs, parts)), 20)
+        for dx, dy in ((201, -1000), (-600, 500)):
+            result = Obj(command=Obj(verb="scroll"), events=[Obj(x=400, y=360, dx=dx, dy=dy)])
+            gui = Mock()
+            exec(action(wire(result, [], [])), {"g": gui})
+            for method, delta in ((gui.hscroll, -dx), (gui.scroll, dy)):
+                parts = [call.args[0] for call in method.call_args_list]
+                self.assertEqual(sum(parts), 100 if delta > 0 else -100)
+                self.assertLessEqual(max(map(abs, parts)), 20)
         with self.assertRaises(ValueError):
             action("wheel-lines 100 100 0 1000000")
 
@@ -329,6 +337,7 @@ class DesktopControls(unittest.TestCase):
         ]:
             self.assertIsNone(target(xml.replace('name="Home"', link), 120, 150))
         self.assertIsNone(target(xml, 489, 719))
+
 
 class TaskBudget(unittest.TestCase):
     def test_model_turns_are_shared_across_phases_not_counted_as_clicks(self):

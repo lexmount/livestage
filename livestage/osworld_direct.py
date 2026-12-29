@@ -28,7 +28,9 @@ def point(event):
 def wheel_ticks(lines):
     # 40 screenshot pixels per Freefall line, 1.5x guest scale and
     # 120 desktop pixels per X11 wheel notch in Chromium.
-    return (1 if lines > 0 else -1) * ((abs(lines) + 1) // 2)
+    # Bound the converted guest notches, not the input lines. A page jump
+    # larger than the guest limit travels at most 100 notches per action.
+    return (1 if lines > 0 else -1) * min(100, (abs(lines) + 1) // 2)
 
 
 def wire(result, allowed, held):
@@ -41,9 +43,7 @@ def wire(result, allowed, held):
         dx, dy = wheel_ticks(e.dx), wheel_ticks(e.dy)
         if max(abs(dx), abs(dy)) <= 20:
             return f"wheel {point(e)} {dx} {dy}"
-        if max(abs(e.dx), abs(e.dy)) <= 100:
-            return f"wheel-lines {point(e)} {dx} {dy}"
-        return None
+        return f"wheel-lines {point(e)} {dx} {dy}"
     if cmd.verb == "move" and not keys:
         return "hover " + point(result.events[0])
     prefix = "with " + "+".join(keys) + " " if keys else ""
@@ -357,10 +357,16 @@ async def drive(
                             "\nQuestion: " + result.summary + "\nUser reply: " + answer["answer"]
                         )
                         continue
-                    if result.status == "stopped" and any(
-                        " (denied: " in msg for msg in brain.confirmed
+                    if (
+                        result.status == "stopped"
+                        and brain.confirmed
+                        and " (denied: " in brain.confirmed[-1]
                     ):
-                        return "unconfirmed" if approvals and not approvals[-1][2] else "denied"
+                        return (
+                            "unconfirmed"
+                            if approvals and approvals[-1][0] == len(steps) and not approvals[-1][2]
+                            else "denied"
+                        )
                     return result.status
         except TimeoutError:
             if time.monotonic() - start < seconds:
