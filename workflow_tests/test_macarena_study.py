@@ -31,7 +31,7 @@ def sample_study():
                 id=item["id"],
                 category=item["category"],
                 task_sha256=item["sha256"],
-                prompt=f"Complete MacArena task {idx + 1}",
+                prompt=item["prompt"],
                 runs={
                     "lexmount-cua": dict(
                         score=1 if idx < 46 else 0,
@@ -120,6 +120,7 @@ class MacArenaStudyTests(unittest.TestCase):
             lambda d: first_run(d).update(score=True),
             lambda d: first_run(d).update(turns=61),
             lambda d: first_run(d).update(cache_read_tokens=999999),
+            lambda d: d["rows"][0].update(prompt="Tampered task instruction"),
             lambda d: d["rows"][1]["runs"]["lexmount-cua"].update(
                 trace=first_run(d)["trace"]
             ),
@@ -158,7 +159,7 @@ class MacArenaStudyTests(unittest.TestCase):
                     id=item["id"],
                     category=item["category"],
                     task_sha256=item["sha256"],
-                    prompt=f"Task {idx + 1}",
+                    prompt=item["prompt"],
                     runs={
                         "custom-agent": dict(
                             score=0,

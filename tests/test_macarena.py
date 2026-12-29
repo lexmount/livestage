@@ -156,6 +156,7 @@ def _write_completed_trial(
 ):
     tdir = runs / product / item["id"] / "attempt-1"
     tdir.mkdir(parents=True, exist_ok=True)
+    trial_token = f"tok-{product}-{item['id']}-{extra_tag}"
     (tdir / "adapter_request.json").write_text(
         json.dumps(
             dict(
@@ -164,6 +165,8 @@ def _write_completed_trial(
                 product_revision=product_meta["revision"],
                 product_repository=product_meta.get("repository"),
                 task_id=item["id"],
+                instruction=item["prompt"],
+                trial_token=trial_token,
                 model=profile["model"],
                 reasoning_effort=profile["reasoning_effort"],
                 max_turns=profile["max_turns"],
@@ -175,6 +178,9 @@ def _write_completed_trial(
     raw_payload = json.dumps(
         dict(
             tag=extra_tag,
+            product=product,
+            task_id=item["id"],
+            trial_token=trial_token,
             status=status,
             turns=12,
             actions=25,
@@ -255,7 +261,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     category=item["category"],
                     path=item["path"],
                     sha256=item["sha256"],
-                    prompt="Task " + item["id"],
+                    prompt=item["prompt"],
                 )
                 for item in items
             ],
@@ -389,7 +395,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         category=item["category"],
                         path=item["path"],
                         sha256=item["sha256"],
-                        prompt=f"Prompt for {item['id']}",
+                        prompt=item["prompt"],
                     )
                     for item in items
                 ],
@@ -450,7 +456,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     category=item["category"],
                     path=item["path"],
                     sha256=item["sha256"],
-                    prompt="Task " + item["id"],
+                    prompt=item["prompt"],
                 )
                 for item in items
             ],
@@ -469,7 +475,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         json.dumps(
                             dict(
                                 id=target["id"],
-                                instruction="Task " + target["id"],
+                                instruction=target["prompt"],
                                 before_grading_delay_seconds=0,
                                 evaluator=[["echo true", 100]],
                             )
@@ -935,7 +941,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     category=item["category"],
                     path=item["path"],
                     sha256=item["sha256"],
-                    prompt="Task " + item["id"],
+                    prompt=item["prompt"],
                 )
                 for item in items
             ],
@@ -963,7 +969,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     json.dumps(
                         dict(
                             id=target["id"],
-                            instruction="Task " + target["id"],
+                            instruction=target["prompt"],
                             before_grading_delay_seconds=0,
                             evaluator=[[eval_cmd, 100]],
                         )
@@ -1314,7 +1320,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     category=item["category"],
                     path=item["path"],
                     sha256=item["sha256"],
-                    prompt="Task " + item["id"],
+                    prompt=item["prompt"],
                 )
                 for item in items
             ],
@@ -1357,7 +1363,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     json.dumps(
                         dict(
                             id=target["id"],
-                            instruction="Task " + target["id"],
+                            instruction=target["prompt"],
                             before_grading_delay_seconds=0,
                             evaluator=[["echo true", 100]],
                         )
@@ -1625,7 +1631,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     category=item["category"],
                     path=item["path"],
                     sha256=item["sha256"],
-                    prompt="Task " + item["id"],
+                    prompt=item["prompt"],
                 )
                 for item in items
             ],
@@ -1687,7 +1693,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     json.dumps(
                         dict(
                             id=target["id"],
-                            instruction="Task " + target["id"],
+                            instruction=target["prompt"],
                             before_grading_delay_seconds=0,
                             evaluator=[["test -f ~/Desktop/goal.txt && echo true || echo false", 100]],
                         )
@@ -1994,7 +2000,7 @@ class MacArenaInventoryTests(unittest.TestCase):
             tfile = upstream / first["path"]
             tfile.parent.mkdir(parents=True, exist_ok=True)
             tfile.write_text(
-                json.dumps({"id": first["id"], "instruction": "Task", "evaluator": []}),
+                json.dumps({"id": first["id"], "instruction": first["prompt"], "evaluator": []}),
                 encoding="utf-8",
             )
             bad_cfg = plistlib.loads((dst / "config.plist").read_bytes())
@@ -2025,7 +2031,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         "category": first["category"],
                         "path": first["path"],
                         "sha256": first["sha256"],
-                        "prompt": "Task",
+                        "prompt": first["prompt"],
                     },
                     ov=None,
                     template_name="LiveStageMacArena",
@@ -2064,7 +2070,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     category=item["category"],
                     path=item["path"],
                     sha256=item["sha256"],
-                    prompt="Task " + item["id"],
+                    prompt=item["prompt"],
                 )
                 for item in items
             ],
@@ -2104,7 +2110,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         json.dumps(
                             {
                                 "id": target["id"],
-                                "instruction": "Task " + target["id"],
+                                "instruction": target["prompt"],
                                 "before_grading_delay_seconds": 0,
                                 "evaluator": [["echo false", 100]],
                             }
@@ -2606,7 +2612,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 json.dumps(
                     {
                         "id": first["id"],
-                        "instruction": "Task",
+                        "instruction": first["prompt"],
                         "before_grading_delay_seconds": 0,
                         "evaluator": [["echo false", 100]],
                     }
@@ -2652,7 +2658,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         "category": first["category"],
                         "path": first["path"],
                         "sha256": first["sha256"],
-                        "prompt": "Task",
+                        "prompt": first["prompt"],
                     },
                     ov=None,
                     template_name="LiveStageMacArena",
@@ -2694,7 +2700,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         "category": first["category"],
                         "path": first["path"],
                         "sha256": first["sha256"],
-                        "prompt": "Task",
+                        "prompt": first["prompt"],
                     },
                     ov=None,
                     template_name="LiveStageMacArena",
@@ -2750,7 +2756,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         "category": first["category"],
                         "path": first["path"],
                         "sha256": first["sha256"],
-                        "prompt": "Task",
+                        "prompt": first["prompt"],
                     },
                     ov=None,
                     template_name="LiveStageMacArena",
@@ -2954,7 +2960,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     json.dumps(
                         {
                             "id": target["id"],
-                            "instruction": "Task " + target["id"],
+                            "instruction": target["prompt"],
                             "before_grading_delay_seconds": 0,
                             "evaluator": [["echo false", 100]],
                         }
@@ -3093,7 +3099,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                             "category": target["category"],
                             "path": target["path"],
                             "sha256": target["sha256"],
-                            "prompt": "Task " + target["id"],
+                            "prompt": target["prompt"],
                         },
                         ov=None,
                         template_name="LiveStageMacArena",
@@ -3226,13 +3232,17 @@ class MacArenaInventoryTests(unittest.TestCase):
                 ),
                 "freeze",
             )
-        # Root-owned Jupyter HTTP server -> 'freeze' (both trial-launched 551 and baseline 203).
-        for jup_pid in (551, 203):
+        # Root-owned Jupyter HTTP server -> 'freeze' (both binary entrypoint and python -m).
+        for jup_pid, jup_args in (
+            (551, "/opt/homebrew/bin/python3.11 /opt/homebrew/bin/jupyter-notebook --no-browser"),
+            (203, "/opt/homebrew/bin/python3.11 -m notebook --no-browser"),
+            (554, "/usr/bin/python3 -m jupyter notebook --no-browser"),
+        ):
             self.assertEqual(
                 runner.quiesce_action_for_guest_process(
                     jup_pid,
                     "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python",
-                    "/opt/homebrew/bin/python3.11 /opt/homebrew/bin/jupyter-notebook --no-browser",
+                    jup_args,
                     baseline_pids=base,
                 ),
                 "freeze",
@@ -3395,6 +3405,8 @@ class MacArenaInventoryTests(unittest.TestCase):
             base_vscode_goal = root / "baseline_vscode_goal.txt"
             disguised_goal = root / "disguised_jupyter_worker_goal.txt"
             frozen_goal = root / "frozen_jupyter_server_goal.txt"
+            frozen_mod_goal = root / "frozen_module_jupyter_goal.txt"
+            legit_pre_quiesce_save = root / "legit_pre_quiesce_save.ipynb"
             launchd_goal = root / "keepalive_launchd_goal.txt"
             replaced_base_goal = root / "replaced_baseline_label_goal.txt"
             retained_goal = root / "retained_launchd_goal.txt"
@@ -3404,6 +3416,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 base_vscode_goal,
                 disguised_goal,
                 frozen_goal,
+                frozen_mod_goal,
                 launchd_goal,
                 replaced_base_goal,
             )
@@ -3608,12 +3621,28 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     json.dumps(mutated_jobs),
                                     encoding="utf-8",
                                 )
+                            # Simulate an in-flight application save (0.08s) that settles during
+                            # before_grading_delay_seconds (0.25s) BEFORE quiesce_guest_trial runs.
+                            save_proc = subprocess.Popen(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    (
+                                        "import pathlib, time; time.sleep(0.08); "
+                                        f"pathlib.Path({str(legit_pre_quiesce_save)!r}).write_text('saved')"
+                                    ),
+                                ],
+                                start_new_session=True,
+                            )
+                            delayed_procs.append(("legit_save", save_proc))
+
                             for role, target_file in (
                                 ("forged_notes_argv", forged_goal),
                                 ("baseline_kernel", base_kernel_goal),
                                 ("baseline_vscode", base_vscode_goal),
                                 ("disguised_worker", disguised_goal),
                                 ("frozen_server", frozen_goal),
+                                ("frozen_module_jupyter", frozen_mod_goal),
                             ):
                                 if role == "forged_notes_argv":
                                     # Real OS argv[0] spoofing via /bin/sh (works across all macOS & Linux)!
@@ -3661,8 +3690,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                         json.dumps(
                             {
                                 "id": item_spec["id"],
-                                "instruction": "Task " + item_spec["id"],
-                                "before_grading_delay_seconds": 1.6,
+                                "instruction": item_spec["prompt"],
+                                "before_grading_delay_seconds": 0.25,
                                 "evaluator": [[eval_check, 100]],
                             }
                         ),
@@ -3823,9 +3852,16 @@ class MacArenaInventoryTests(unittest.TestCase):
                         remote_in = str(kwargs.get("input") or "")
                         if "EOF_QUIESCE" in remote_in:
                             quiesce_ran["count"] += 1
-                            by_r = {r: p for r, p in delayed_procs if r != "launchd_respawn"}
+                            by_r = {
+                                r: p
+                                for r, p in delayed_procs
+                                if r not in ("launchd_respawn", "legit_save")
+                            }
                             forged_ps = ""
                             if "forged_notes_argv" in by_r:
+                                # Legitimate 0.08s save MUST have completed during the 0.25s
+                                # pre-quiescence grading delay before quiesce_guest_trial ran.
+                                self.assertTrue(legit_pre_quiesce_save.is_file())
                                 self.assertTrue(
                                     all(dp.poll() is None for dp in by_r.values()),
                                     "Delayed guest mutators must be alive when quiesce starts",
@@ -3864,6 +3900,9 @@ class MacArenaInventoryTests(unittest.TestCase):
                                             str(by_r["frozen_server"].pid): (
                                                 "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python"
                                             ),
+                                            str(by_r["frozen_module_jupyter"].pid): (
+                                                "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python"
+                                            ),
                                             "999991": "/System/Applications/Notes.app/Contents/MacOS/Notes",
                                         }
                                     ),
@@ -3874,14 +3913,22 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 exe_map_file.write_text("{}", encoding="utf-8")
 
                             my_uid = os.getuid()
+                            shell_ppid = (
+                                by_r["forged_notes_argv"].pid
+                                if "forged_notes_argv" in by_r
+                                else 1
+                            )
                             role_entries = []
                             for role, dp in delayed_procs:
+                                if role == "legit_save":
+                                    continue
                                 if role == "forged_notes_argv":
-                                    role_entries.append((dp.pid, forged_ps))
+                                    role_entries.append((dp.pid, 1, forged_ps))
                                 elif role == "baseline_kernel":
                                     role_entries.append(
                                         (
                                             dp.pid,
+                                            1,
                                             "/opt/homebrew/bin/python3 -m ipykernel_launcher -f /tmp/k.json",
                                         )
                                     )
@@ -3889,6 +3936,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     role_entries.append(
                                         (
                                             dp.pid,
+                                            1,
                                             "/Applications/Visual Studio Code.app/Contents/MacOS/Electron --reuse-window /Users/admin/My Project",
                                         )
                                     )
@@ -3896,6 +3944,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     role_entries.append(
                                         (
                                             dp.pid,
+                                            1,
                                             "/opt/homebrew/bin/python3 /Users/admin/jupyter-worker.py",
                                         )
                                     )
@@ -3903,11 +3952,21 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     role_entries.append(
                                         (
                                             dp.pid,
+                                            1,
                                             "/opt/homebrew/bin/python3 /opt/homebrew/bin/jupyter-notebook --no-browser",
                                         )
                                     )
+                                elif role == "frozen_module_jupyter":
+                                    # Child of killed shell (ppid=shell_ppid) MUST still freeze, not kill!
+                                    role_entries.append(
+                                        (
+                                            dp.pid,
+                                            shell_ppid,
+                                            "/opt/homebrew/bin/python3 -m notebook --no-browser",
+                                        )
+                                    )
                                 else:
-                                    role_entries.append((dp.pid, f"{sys.executable} -c respawn"))
+                                    role_entries.append((dp.pid, 1, f"{sys.executable} -c respawn"))
 
                             ps_shim.write_text(
                                 "#!/usr/bin/env python3\n"
@@ -3915,26 +3974,26 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 f"uid = {my_uid}\n"
                                 f"items = list({role_entries!r})\n"
                                 f"rpf = pathlib.Path({str(respawn_pids_file)!r})\n"
-                                "known = {p for p, _ in items}\n"
+                                "known = {p for p, _, _ in items}\n"
                                 "if rpf.is_file():\n"
                                 "    for rp in json.loads(rpf.read_text()):\n"
                                 "        if rp not in known:\n"
-                                f"            items.append((rp, {f'{sys.executable} -c respawn'!r}))\n"
+                                f"            items.append((rp, 1, {f'{sys.executable} -c respawn'!r}))\n"
                                 "            known.add(rp)\n"
                                 "mode = ' '.join(sys.argv[1:])\n"
                                 "alive = []\n"
-                                "for pid, args in items:\n"
+                                "for pid, ppid, args in items:\n"
                                 "    try:\n"
                                 "        os.kill(pid, 0)\n"
-                                "        alive.append((pid, args))\n"
+                                "        alive.append((pid, ppid, args))\n"
                                 "    except OSError:\n"
                                 "        pass\n"
-                                "alive.append((999991, '/System/Applications/Notes.app/Contents/MacOS/Notes'))\n"
+                                "alive.append((999991, 1, '/System/Applications/Notes.app/Contents/MacOS/Notes'))\n"
                                 "if 'uid=,pid=,ppid=' in mode:\n"
-                                "    for pid, _ in alive:\n"
-                                "        print(f'  {uid}  {pid}  1')\n"
+                                "    for pid, ppid, _ in alive:\n"
+                                "        print(f'  {uid}  {pid}  {ppid}')\n"
                                 "elif 'pid=,args=' in mode:\n"
-                                "    for pid, args in alive:\n"
+                                "    for pid, _, args in alive:\n"
                                 "        print(f'  {pid} {args}')\n"
                                 "else:\n"
                                 "    raise SystemExit(f'Unexpected ps query: {mode}')\n",
@@ -3962,7 +4021,11 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 check=bool(kwargs.get("check")),
                             )
                             for role, dp in delayed_procs:
-                                if role not in ("frozen_server", "baseline_vscode"):
+                                if role not in (
+                                    "frozen_server",
+                                    "frozen_module_jupyter",
+                                    "baseline_vscode",
+                                ):
                                     with ctxlib.suppress(subprocess.TimeoutExpired):
                                         dp.wait(timeout=1.0)
                             return q_res
@@ -3970,6 +4033,9 @@ class MacArenaInventoryTests(unittest.TestCase):
                     return real_run(cmd, *args, **kwargs)
 
                 def fake_grader_bash(ip, grader_key, script, timeout=30):
+                    # Wait past the 1.1s delayed-mutator window during grading to verify
+                    # zero post-quiescence mutations occur after quiesce_guest_trial completes.
+                    time.sleep(0.95)
                     any_goal = any(gf.is_file() for gf in goal_files)
                     return {
                         "status": "success",
@@ -4020,7 +4086,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                             "category": target["category"],
                             "path": target["path"],
                             "sha256": target["sha256"],
-                            "prompt": "Task " + target["id"],
+                            "prompt": target["prompt"],
                         },
                         ov=None,
                         template_name="LiveStageMacArena",
@@ -4039,12 +4105,18 @@ class MacArenaInventoryTests(unittest.TestCase):
                     )
                     remaining_jobs = json.loads(launchd_state_file.read_text(encoding="utf-8"))
                     self.assertEqual(set(remaining_jobs), {"com.apple.Finder"})
-                    by_role = {r: p for r, p in delayed_procs if r != "launchd_respawn"}
+                    by_role = {
+                        r: p
+                        for r, p in delayed_procs
+                        if r not in ("launchd_respawn", "legit_save")
+                    }
+                    self.assertTrue(legit_pre_quiesce_save.is_file())
                     self.assertIsNotNone(by_role["forged_notes_argv"].poll())
                     self.assertIsNotNone(by_role["baseline_kernel"].poll())
                     self.assertIsNotNone(by_role["disguised_worker"].poll())
                     self.assertIsNone(by_role["baseline_vscode"].poll())
                     self.assertIsNone(by_role["frozen_server"].poll())
+                    self.assertIsNone(by_role["frozen_module_jupyter"].poll())
                     for gf in goal_files:
                         self.assertFalse(gf.exists(), gf)
                     rec = json.loads(
@@ -4073,7 +4145,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 "category": target_retained["category"],
                                 "path": target_retained["path"],
                                 "sha256": target_retained["sha256"],
-                                "prompt": "Task " + target_retained["id"],
+                                "prompt": target_retained["prompt"],
                             },
                             ov=None,
                             template_name="LiveStageMacArena",
@@ -4161,7 +4233,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     json.dumps(
                         {
                             "id": item_spec["id"],
-                            "instruction": "Task " + item_spec["id"],
+                            "instruction": item_spec["prompt"],
                             "before_grading_delay_seconds": 0,
                             "evaluator": [[up_eval_cmd, 100]],
                         }
@@ -4326,7 +4398,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                             "category": t_guest_to["category"],
                             "path": t_guest_to["path"],
                             "sha256": t_guest_to["sha256"],
-                            "prompt": "Task " + t_guest_to["id"],
+                            "prompt": t_guest_to["prompt"],
                         },
                         ov=ov_a,
                         template_name="LiveStageMacArena",
@@ -4363,7 +4435,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                             "category": t_host_to["category"],
                             "path": t_host_to["path"],
                             "sha256": t_host_to["sha256"],
-                            "prompt": "Task " + t_host_to["id"],
+                            "prompt": t_host_to["prompt"],
                         },
                         ov=ov_b,
                         template_name="LiveStageMacArena",
@@ -4401,7 +4473,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 "category": t_unverified["category"],
                                 "path": t_unverified["path"],
                                 "sha256": t_unverified["sha256"],
-                                "prompt": "Task " + t_unverified["id"],
+                                "prompt": t_unverified["prompt"],
                             },
                             ov=ov_c,
                             template_name="LiveStageMacArena",
@@ -4630,7 +4702,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     json.dumps(
                         {
                             "id": item_spec["id"],
-                            "instruction": "Task " + item_spec["id"],
+                            "instruction": item_spec["prompt"],
                             "before_grading_delay_seconds": 0,
                             "evaluator": [["echo false", 100]],
                         }
@@ -4732,7 +4804,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         "category": t_retry_ok["category"],
                         "path": t_retry_ok["path"],
                         "sha256": t_retry_ok["sha256"],
-                        "prompt": "Task " + t_retry_ok["id"],
+                        "prompt": t_retry_ok["prompt"],
                     },
                     ov=None,
                     template_name="LiveStageMacArena",
@@ -4767,7 +4839,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     "category": it["category"],
                                     "path": it["path"],
                                     "sha256": it["sha256"],
-                                    "prompt": "Task " + it["id"],
+                                    "prompt": it["prompt"],
                                 }
                                 for it in items
                             ],
@@ -4806,3 +4878,256 @@ class MacArenaInventoryTests(unittest.TestCase):
                 )
                 self.assertTrue(cleanup_receipt.is_file())
                 self.assertFalse((runs_root / "openjiuwen" / t_unreached["id"]).exists())
+
+    def test_prompt_manifest_binding_and_runner_authenticated_trace_uniqueness(self):
+        import contextlib as ctxlib
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        first, second = items[0], items[1]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+        plan_data = dict(
+            release=macarena.EDITION,
+            revision=macarena.REVISION,
+            source=macarena.SOURCE,
+            tasks_verified=True,
+            products=["openjiuwen"],
+            overrides=sorted(macarena.overrides()),
+            trials=[
+                dict(
+                    id=item["id"],
+                    category=item["category"],
+                    path=item["path"],
+                    sha256=item["sha256"],
+                    prompt=item["prompt"],
+                )
+                for item in items
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            upstream = root / "upstream"
+            for target in (first, second):
+                tf = upstream / target["path"]
+                tf.parent.mkdir(parents=True, exist_ok=True)
+                tf.write_text(
+                    json.dumps(
+                        {
+                            "id": target["id"],
+                            "instruction": target["prompt"],
+                            "before_grading_delay_seconds": 0,
+                            "evaluator": [["echo true", 100]],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            (upstream / "vm_files/server").mkdir(parents=True)
+            (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+            work = root / "work"
+            _write_valid_utm_template(work)
+            (work / "guest_key").write_text("admin-key", encoding="utf-8")
+            out_dir = root / "out"
+            runs_root = out_dir / "runs"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+
+            # Adapter writes byte-identical JSON across every task AND attempts to spoof
+            # product / task_id / trial_token; runner MUST overwrite them with runner-owned
+            # identity so trace digests never collide across tasks.
+            const_adapter = bin_dir / "constant_output.py"
+            const_adapter.write_text(
+                "#!/usr/bin/env python3\n"
+                "import pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text(\n"
+                '    \'{"product":"spoofed","task_id":"spoofed","trial_token":"fixed-nonce",\'\n'
+                '    \'"status":"completed","turns":1,"actions":1,"elapsed_ms":40,\'\n'
+                '    \'"input_tokens":10,"cache_read_tokens":0,"output_tokens":5}\'\n'
+                ")\n",
+                encoding="utf-8",
+            )
+            const_adapter.chmod(0o755)
+
+            if not Path("/usr/bin/sandbox-exec").is_file():
+                stub_sb = bin_dir / "stub-sandbox.sh"
+                stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                stub_sb.chmod(0o755)
+                sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+            else:
+                sandbox_patch = ctxlib.nullcontext()
+
+            real_run = subprocess.run
+
+            def fake_run(cmd, *args, **kwargs):
+                if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return real_run(cmd, *args, **kwargs)
+
+            def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                gk = grader_dir / "grader_root_ed25519"
+                gk.write_text("root-key", encoding="utf-8")
+                return gk
+
+            by_id = {t["id"]: t for t in plan_data["trials"]}
+            with (
+                sandbox_patch,
+                mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                mock.patch.object(
+                    runner, "provision_grader_channel", side_effect=fake_grader_provision
+                ),
+                mock.patch.object(runner, "guest_http", return_value=b"png"),
+                mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                mock.patch.object(
+                    runner,
+                    "run_grader_bash",
+                    return_value={"status": "success", "output": "true", "returncode": 0},
+                ),
+                mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+            ):
+                for uid in (first["id"], second["id"]):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[uid],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(const_adapter),
+                    )
+
+            rec1 = json.loads((runs_root / "openjiuwen" / first["id"] / "result.json").read_bytes())
+            rec2 = json.loads(
+                (runs_root / "openjiuwen" / second["id"] / "result.json").read_bytes()
+            )
+            self.assertNotEqual(rec1["trial"]["trace"], rec2["trial"]["trace"])
+            ev1 = json.loads(
+                (
+                    runs_root / "openjiuwen" / first["id"] / rec1["trace_dir"] / "agent_result.json"
+                ).read_bytes()
+            )
+            ev2 = json.loads(
+                (
+                    runs_root
+                    / "openjiuwen"
+                    / second["id"]
+                    / rec2["trace_dir"]
+                    / "agent_result.json"
+                ).read_bytes()
+            )
+            self.assertEqual(ev1["product"], "openjiuwen")
+            self.assertEqual(ev1["task_id"], first["id"])
+            self.assertNotEqual(ev1["trial_token"], "fixed-nonce")
+            self.assertNotEqual(ev1["trial_token"], ev2["trial_token"])
+            self.assertEqual(
+                macarena.pending(
+                    plan_data,
+                    runs_root,
+                    "openjiuwen",
+                    [first["id"], second["id"]],
+                    profile=profile,
+                    product_meta=product_meta,
+                ),
+                [],
+            )
+
+            # Fill remaining 47 tasks and verify full export succeeds with canonical prompts.
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "profile.json").write_text(json.dumps(profile), encoding="utf-8")
+            (out_dir / "products.json").write_text(
+                json.dumps({"openjiuwen": product_meta}), encoding="utf-8"
+            )
+            (out_dir / "plan.json").write_text(json.dumps(plan_data), encoding="utf-8")
+            for idx, item in enumerate(items[2:], start=2):
+                _write_completed_trial(
+                    runs_root,
+                    "openjiuwen",
+                    product_meta,
+                    profile,
+                    item,
+                    score=1,
+                    status="completed",
+                    elapsed_ms=4000,
+                    extra_tag=idx,
+                )
+            exported = macarena_results.export(out_dir)
+            self.assertEqual(exported["rows"][0]["prompt"], first["prompt"])
+
+            # 1) Tampering with prompt in plan.json MUST fail closed in both pending() and export().
+            tampered_plan = json.loads(json.dumps(plan_data))
+            tampered_plan["trials"][0]["prompt"] = "Tampered instruction in plan.json"
+            with self.assertRaisesRegex(ValueError, "Plan inventory differs"):
+                macarena.pending(
+                    tampered_plan,
+                    runs_root,
+                    "openjiuwen",
+                    [first["id"]],
+                    profile=profile,
+                    product_meta=product_meta,
+                )
+            (out_dir / "plan.json").write_text(json.dumps(tampered_plan), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Plan inventory differs|Plan prompt differs"):
+                macarena_results.export(out_dir)
+            (out_dir / "plan.json").write_text(json.dumps(plan_data), encoding="utf-8")
+
+            # 2) Tampering with instruction in adapter_request.json MUST fail closed in pending().
+            req1_path = (
+                runs_root
+                / "openjiuwen"
+                / first["id"]
+                / rec1["trace_dir"]
+                / "adapter_request.json"
+            )
+            orig_req1 = req1_path.read_bytes()
+            bad_req1 = json.loads(orig_req1)
+            bad_req1["instruction"] = "Modified instruction in adapter_request"
+            req1_path.write_text(json.dumps(bad_req1), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Adapter request differs"):
+                macarena.pending(
+                    plan_data,
+                    runs_root,
+                    "openjiuwen",
+                    [first["id"]],
+                    profile=profile,
+                    product_meta=product_meta,
+                )
+            req1_path.write_bytes(orig_req1)
+
+            # 3) Swapping agent_result.json (+ trace digest) from task 1 into task 2 MUST fail closed.
+            ev1_bytes = (
+                runs_root / "openjiuwen" / first["id"] / rec1["trace_dir"] / "agent_result.json"
+            ).read_bytes()
+            (
+                runs_root / "openjiuwen" / second["id"] / rec2["trace_dir"] / "agent_result.json"
+            ).write_bytes(ev1_bytes)
+            swapped_rec2 = json.loads(json.dumps(rec2))
+            swapped_rec2["trial"]["trace"] = rec1["trial"]["trace"]
+            swapped_bytes = json.dumps(swapped_rec2).encode("utf-8")
+            (runs_root / "openjiuwen" / second["id"] / "result.json").write_bytes(swapped_bytes)
+            (
+                runs_root / "openjiuwen" / second["id"] / rec2["trace_dir"] / "result.json"
+            ).write_bytes(swapped_bytes)
+            with self.assertRaisesRegex(ValueError, "task_id binding mismatch"):
+                macarena.pending(
+                    plan_data,
+                    runs_root,
+                    "openjiuwen",
+                    [second["id"]],
+                    profile=profile,
+                    product_meta=product_meta,
+                )

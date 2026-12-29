@@ -71,8 +71,7 @@ def read(data):
             or row["id"] != item["id"]
             or row["category"] != item["category"]
             or row["task_sha256"] != item["sha256"]
-            or not isinstance(row["prompt"], str)
-            or not row["prompt"].strip()
+            or row["prompt"] != item["prompt"]
         ):
             raise ValueError(f"Mismatched MacArena task row for {item['id']}")
         runs = row["runs"]
@@ -161,9 +160,13 @@ def export(
         ):
             raise ValueError(f"Incomplete MacArena cohort for {pid}")
 
+    expected_by_id = {item["id"]: item for item in inventory()}
     study_rows = []
     for trial_spec in plan_data["trials"]:
         uid = trial_spec["id"]
+        pinned = expected_by_id.get(uid)
+        if pinned is None or trial_spec.get("prompt") != pinned["prompt"]:
+            raise ValueError(f"Plan prompt differs from pinned task {uid}")
         runs_entry = {}
         for pid in prods:
             saved = json.loads((runs_root / pid / uid / "result.json").read_bytes())
@@ -171,9 +174,9 @@ def export(
         study_rows.append(
             dict(
                 id=uid,
-                category=trial_spec["category"],
-                task_sha256=trial_spec["sha256"],
-                prompt=trial_spec["prompt"],
+                category=pinned["category"],
+                task_sha256=pinned["sha256"],
+                prompt=pinned["prompt"],
                 runs=runs_entry,
             )
         )

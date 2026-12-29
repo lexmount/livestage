@@ -269,7 +269,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 category=item["category"],
                 path=item["path"],
                 sha256=item["sha256"],
-                prompt="Complete task " + item["id"],
+                prompt=item["prompt"],
             )
             for item in items
         ],
@@ -280,6 +280,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for idx, item in enumerate(items):
         trace = base / "runs/openjiuwen" / item["id"] / "attempt-1"
         trace.mkdir(parents=True)
+        tok = f"tok-{idx:04d}"
         (trace / "adapter_request.json").write_text(
             json.dumps(
                 dict(
@@ -288,6 +289,8 @@ with tempfile.TemporaryDirectory() as tmp:
                     product_revision=prod_meta["revision"],
                     product_repository=prod_meta["repository"],
                     task_id=item["id"],
+                    instruction=item["prompt"],
+                    trial_token=tok,
                     model=profile["model"],
                     reasoning_effort=profile["reasoning_effort"],
                     max_turns=profile["max_turns"],
@@ -297,7 +300,9 @@ with tempfile.TemporaryDirectory() as tmp:
         )
         agent_payload = json.dumps(
             {
-                "idx": idx,
+                "product": "openjiuwen",
+                "task_id": item["id"],
+                "trial_token": tok,
                 "status": "completed",
                 "turns": 12,
                 "actions": 20,

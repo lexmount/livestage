@@ -36,7 +36,14 @@ def inventory():
     items = []
     seen = set()
     for line in raw.splitlines():
-        path, sha, label = line.split("\t")
+        cols = line.split("\t", 3)
+        if len(cols) != 4:
+            raise ValueError(f"Invalid macarena.tsv row: {line}")
+        path, sha, label, raw_prompt = cols
+        try:
+            prompt = json.loads(raw_prompt)
+        except ValueError as exc:
+            raise ValueError(f"Invalid prompt encoding in macarena.tsv: {path}") from exc
         parts = path.split("/")
         if (
             len(parts) != 4
@@ -44,6 +51,8 @@ def inventory():
             or parts[2] not in FAMILIES
             or not parts[3].endswith(".json")
             or not _HEX64.fullmatch(sha)
+            or not isinstance(prompt, str)
+            or not prompt.strip()
         ):
             raise ValueError(f"Invalid macarena.tsv row: {line}")
         uid = parts[3][:-5]
@@ -57,6 +66,7 @@ def inventory():
                 path=path,
                 sha256=sha,
                 label=label,
+                prompt=prompt,
                 url=BLOB + path,
             )
         )
@@ -102,9 +112,12 @@ def check_checkout(root):
         if hashlib.sha256(raw).hexdigest() != item["sha256"]:
             raise ValueError(f"Task digest mismatch: {item['path']}")
         spec = json.loads(raw)
-        if spec.get("id") != item["id"] or not str(spec.get("instruction") or "").strip():
+        prompt_text = str(spec.get("instruction") or "").strip()
+        if spec.get("id") != item["id"] or not prompt_text:
             raise ValueError(f"Malformed task definition: {item['path']}")
-        prompts[item["id"]] = str(spec["instruction"]).strip()
+        if prompt_text != item["prompt"]:
+            raise ValueError(f"Task prompt mismatch: {item['path']}")
+        prompts[item["id"]] = prompt_text
     return prompts
 
 
@@ -202,10 +215,28 @@ def check_trial(record, *, max_turns=60, timeout_s=1800):
         raise ValueError("Missing 64-character SHA-256 trace digest")
 
 
-def reconcile_agent_evidence(agent_data, trial, *, max_turns=60, timeout_s=1800):
-    """Reconcile authenticated agent_result.json fields with the recorded trial."""
+def reconcile_agent_evidence(
+    agent_data,
+    trial,
+    *,
+    product=None,
+    task_id=None,
+    trial_token=None,
+    max_turns=60,
+    timeout_s=1800,
+):
+    """Reconcile authenticated agent_result.json fields and trial identity with recorded trial."""
     if not isinstance(agent_data, dict):
         raise ValueError("Agent evidence must be a JSON object")
+    if product is not None and agent_data.get("product") != product:
+        raise ValueError("Agent evidence product identity mismatch")
+    if task_id is not None and agent_data.get("task_id") != task_id:
+        raise ValueError("Agent evidence task_id binding mismatch")
+    rec_tok = agent_data.get("trial_token")
+    if trial_token is not None and (
+        not isinstance(rec_tok, str) or not rec_tok.strip() or rec_tok != trial_token
+    ):
+        raise ValueError("Agent evidence trial_token binding mismatch")
     for field in (
         "turns",
         "actions",
@@ -334,6 +365,7 @@ def pending(
             or trial.get("id") != item["id"]
             or trial.get("category") != item["category"]
             or trial.get("sha256") != item["sha256"]
+            or trial.get("prompt") != item["prompt"]
         ):
             raise ValueError("Plan inventory differs from pinned MacArena manifest")
         by_id[item["id"]] = trial
@@ -345,6 +377,7 @@ def pending(
     runs_root = Path(runs_root)
     todo = []
     seen_traces = set()
+    seen_tokens = set()
     for uid in selected:
         folder = runs_root / product / uid
         attempt_file = folder / "attempt.json"
@@ -408,10 +441,14 @@ def pending(
         ):
             raise ValueError(f"Incomplete trial evidence for {product} {uid}")
         req = json.loads(req_file.read_bytes())
+        req_token = req.get("trial_token") if isinstance(req, dict) else None
         if (
             not isinstance(req, dict)
             or req.get("product") != product
             or req.get("task_id") != uid
+            or not isinstance(req_token, str)
+            or not req_token.strip()
+            or req.get("instruction") != by_id[uid]["prompt"]
             or req.get("product_name") != saved_meta["name"]
             or req.get("product_revision") != saved_meta["revision"]
             or req.get("product_repository") != saved_meta.get("repository")
@@ -436,12 +473,16 @@ def pending(
         reconcile_agent_evidence(
             json.loads(agent_bytes),
             trial,
+            product=product,
+            task_id=uid,
+            trial_token=req_token,
             max_turns=saved_profile["max_turns"],
             timeout_s=saved_profile["timeout_s"],
         )
-        if digest in seen_traces:
+        if digest in seen_traces or req_token in seen_tokens:
             raise ValueError(f"Reused trace evidence in {product}")
         seen_traces.add(digest)
+        seen_tokens.add(req_token)
     return todo
 
 

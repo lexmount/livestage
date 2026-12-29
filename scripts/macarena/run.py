@@ -1155,8 +1155,14 @@ _KILL_BASENAMES = frozenset(
 )
 _INTERPRETER_PREFIXES = ("python", "ruby", "perl", "php", "lua", "node", "deno", "bun", "tclsh")
 _ROOT_JUPYTER_BINS = frozenset({"jupyter", "jupyter-notebook", "jupyter-lab", "jupyter-server"})
-_ROOT_BIN_PREFIXES = ("/opt/homebrew/", "/usr/local/")
-_ROOT_INTERP_PREFIXES = ("/opt/homebrew/", "/usr/local/", "/Library/")
+_ROOT_BIN_PREFIXES = ("/opt/homebrew/", "/usr/local/", "/Library/")
+_ROOT_INTERP_PREFIXES = (
+    "/opt/homebrew/",
+    "/usr/local/",
+    "/Library/",
+    "/usr/bin/",
+    "/Applications/Xcode.app/",
+)
 
 
 def _normalize_verified_exe_path(exe_path: str) -> str:
@@ -1252,6 +1258,13 @@ def quiesce_action_for_guest_process(
                 and len(tokens) >= 2
                 and tokens[1].startswith(_ROOT_BIN_PREFIXES)
                 and os.path.basename(tokens[1]) in _ROOT_JUPYTER_BINS
+            ):
+                return "freeze"
+            if (
+                exe_base_low.startswith("python")
+                and len(tokens) >= 3
+                and tokens[1] == "-m"
+                and tokens[2] in ("jupyter", "notebook", "jupyterlab", "jupyter_server")
             ):
                 return "freeze"
         return "kill"
@@ -1610,8 +1623,14 @@ KILL_BASENAMES = (
 )
 INTERP_PREFIXES = ("python", "ruby", "perl", "php", "lua", "node", "deno", "bun", "tclsh")
 ROOT_JUPYTER_BINS = ("jupyter", "jupyter-notebook", "jupyter-lab", "jupyter-server")
-ROOT_BIN_PREFIXES = ("/opt/homebrew/", "/usr/local/")
-ROOT_INTERP_PREFIXES = ("/opt/homebrew/", "/usr/local/", "/Library/")
+ROOT_BIN_PREFIXES = ("/opt/homebrew/", "/usr/local/", "/Library/")
+ROOT_INTERP_PREFIXES = (
+    "/opt/homebrew/",
+    "/usr/local/",
+    "/Library/",
+    "/usr/bin/",
+    "/Applications/Xcode.app/",
+)
 TRUSTED_PLIST_PREFIXES = (
     "/System/",
     "/Library/LaunchAgents/",
@@ -1858,8 +1877,6 @@ def resolve_exe(pid):
         return ""
 
 def classify(pid, ppid, exe_path, args, killed_parents):
-    if ppid in killed_parents:
-        return "kill"
     exe = normalize_exe(exe_path)
     if not exe or not exe.startswith("/"):
         return "kill"
@@ -1891,6 +1908,13 @@ def classify(pid, ppid, exe_path, args, killed_parents):
                 and os.path.basename(tokens[1]) in ROOT_JUPYTER_BINS
             ):
                 return "freeze"
+            if (
+                exe_low.startswith("python")
+                and len(tokens) >= 3
+                and tokens[1] == "-m"
+                and tokens[2] in ("jupyter", "notebook", "jupyterlab", "jupyter_server")
+            ):
+                return "freeze"
         return "kill"
     if exe_low.startswith(INTERP_PREFIXES):
         return "kill"
@@ -1898,15 +1922,19 @@ def classify(pid, ppid, exe_path, args, killed_parents):
         return "keep"
     if exe.startswith("/System/Applications/"):
         return "freeze"
-    if exe.startswith(APPLE_SYS_SERVICES) and (
-        pid in baseline
-        or ".xpc/" in exe
-        or exe.startswith(
-            (
-                "/usr/libexec/",
-                "/usr/sbin/",
-                "/System/Library/Frameworks/",
-                "/System/Library/PrivateFrameworks/",
+    if (
+        ppid not in killed_parents
+        and exe.startswith(APPLE_SYS_SERVICES)
+        and (
+            pid in baseline
+            or ".xpc/" in exe
+            or exe.startswith(
+                (
+                    "/usr/libexec/",
+                    "/usr/sbin/",
+                    "/System/Library/Frameworks/",
+                    "/System/Library/PrivateFrameworks/",
+                )
             )
         )
     ):
@@ -3274,36 +3302,40 @@ def invoke_adapter(
             staged_req = sbox / "request.json"
             staged_out = sbox / "result.json"
 
-            req_payload = (
+            req_obj = dict(
+                product=product,
+                product_name=product_meta["name"],
+                product_revision=product_meta["revision"],
+                product_repository=product_meta.get("repository"),
+                task_id=task_id,
+                instruction=instruction,
+                guest_ip="127.0.0.1",
+                guest_ssh_port=gateway.ssh_port,
+                guest_server_url=f"http://127.0.0.1:{gateway.http_port}",
+                guest_user="admin",
+                guest_ssh_key=str(staged_key),
+                guest_cdp_url=(
+                    f"http://127.0.0.1:{gateway.cdp_port}" if gateway.cdp_port else None
+                ),
+                model=model,
+                reasoning_effort=reasoning_effort,
+                max_turns=max_turns,
+                timeout_s=timeout_s,
+                output_path=str(staged_out),
+            )
+            staged_req.write_text(
+                json.dumps(req_obj, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            request_copy.write_text(
                 json.dumps(
-                    dict(
-                        product=product,
-                        product_name=product_meta["name"],
-                        product_revision=product_meta["revision"],
-                        product_repository=product_meta.get("repository"),
-                        task_id=task_id,
-                        instruction=instruction,
-                        guest_ip="127.0.0.1",
-                        guest_ssh_port=gateway.ssh_port,
-                        guest_server_url=f"http://127.0.0.1:{gateway.http_port}",
-                        guest_user="admin",
-                        guest_ssh_key=str(staged_key),
-                        guest_cdp_url=(
-                            f"http://127.0.0.1:{gateway.cdp_port}" if gateway.cdp_port else None
-                        ),
-                        model=model,
-                        reasoning_effort=reasoning_effort,
-                        max_turns=max_turns,
-                        timeout_s=timeout_s,
-                        output_path=str(staged_out),
-                    ),
+                    {**req_obj, "trial_token": trial_token},
                     indent=2,
                     ensure_ascii=False,
                 )
-                + "\n"
+                + "\n",
+                encoding="utf-8",
             )
-            staged_req.write_text(req_payload, encoding="utf-8")
-            request_copy.write_text(req_payload, encoding="utf-8")
 
             policy_text = build_seatbelt_policy(
                 sandbox_dir=sbox,
@@ -3416,6 +3448,7 @@ def invoke_adapter(
         elapsed_ms = max(wall_ms, timeout_s * 1000 + 1)
         in_tok = _nonneg_int(salvaged.get("input_tokens"))
         timeout_payload = dict(
+            product=product,
             task_id=task_id,
             trial_token=trial_token,
             status="timeout",
@@ -3458,7 +3491,16 @@ def invoke_adapter(
             returncode=0 if returncode is None else returncode,
         )
     ):
-        output_file.write_bytes(staged_bytes)
+        authenticated_payload = {
+            **decoded_dict,
+            "product": product,
+            "task_id": task_id,
+            "trial_token": trial_token,
+        }
+        output_file.write_text(
+            json.dumps(authenticated_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
         reported_ms = decoded_dict.get("elapsed_ms")
         actual_ms = max(wall_ms, reported_ms) if reported_ms is not None else wall_ms
         over_time = (
@@ -3468,7 +3510,7 @@ def invoke_adapter(
         )
         over_turns = int(decoded_dict.get("turns") or 0) > max_turns
         return {
-            **decoded_dict,
+            **authenticated_payload,
             "elapsed_ms": actual_ms,
             "timed_out": over_time,
             "over_turns": over_turns,
@@ -3482,6 +3524,7 @@ def invoke_adapter(
     turns_val = _nonneg_int(salvaged.get("turns"))
     err_detail = size_error or _read_bounded_tail(log_file)
     crash_payload = dict(
+        product=product,
         task_id=task_id,
         trial_token=trial_token,
         status="timeout" if over_time else "failed",
@@ -3750,19 +3793,27 @@ def run_single_trial(
                     attempt_file.unlink()
                 raise
 
-            # Enforce an end-of-trial guest boundary (terminating detached trial commands,
-            # active admin SSH sessions, and the :5000 server while preserving evaluated apps),
-            # then capture final screenshot and grade strictly via the root SSH channel.
-            quiesce_guest_trial(ip, grader_key, timeout=30.0)
-            (trace_dir / "final.png").write_bytes(
-                capture_grader_screenshot(ip, grader_key, timeout=30.0)
-            )
-
             over_time = bool(agent_out.get("timed_out"))
             over_turns = bool(agent_out.get("over_turns")) or (
                 int(agent_out.get("turns") or 0) > max_turns
             )
             crashed = bool(agent_out.get("crashed"))
+            if not over_time and not over_turns and not crashed:
+                # Allow in-flight application saves to settle BEFORE quiescing guest processes,
+                # while adapter->guest tunnels are already closed.
+                raw_wait = task_def.get("before_grading_delay_seconds")
+                wait_s = float(5 if raw_wait is None else raw_wait)
+                if wait_s > 0:
+                    time.sleep(min(wait_s, 30.0))
+
+            # Enforce the final pre-grading guest boundary (unloading trial/replaced launchd jobs,
+            # SIGKILLing shells/kernels/scripts, and SIGSTOP-freezing apps/Jupyter servers so
+            # required daemons remain visible to pgrep without executing code during grading).
+            quiesce_guest_trial(ip, grader_key, timeout=30.0)
+            (trace_dir / "final.png").write_bytes(
+                capture_grader_screenshot(ip, grader_key, timeout=30.0)
+            )
+
             if over_time:
                 up_score = 0
                 ver_score = 0
@@ -3777,11 +3828,6 @@ def run_single_trial(
                 ver_score = 0
                 status = "failed"
             else:
-                raw_wait = task_def.get("before_grading_delay_seconds")
-                wait_s = float(5 if raw_wait is None else raw_wait)
-                if wait_s > 0:
-                    time.sleep(min(wait_s, 30.0))
-
                 up_score, _ = eval_bash_spec(ip, grader_key, task_def.get("evaluator") or [])
                 if ov and "evaluator" in ov:
                     ver_score, ver_err = eval_bash_spec(ip, grader_key, ov["evaluator"])
