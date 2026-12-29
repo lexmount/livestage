@@ -2367,10 +2367,42 @@ class MacArenaInventoryTests(unittest.TestCase):
                 )
                 try:
                     assert gw.api_port is not None
+                    auth_hdr = {"Authorization": f"Bearer {gw.proxy_auth_token}"}
+                    auth_line = f"Authorization: Bearer {gw.proxy_auth_token}\r\n".encode("ascii")
 
-                    # 1) Normal bounded request succeeds and injects upstream Authorization.
+                    # 0) Unauthenticated or wrong-token local probes are rejected with 401
+                    #    without forwarding upstream or contaminating recorded requests.
+                    for bad_hdrs in (
+                        {},
+                        {"Authorization": "Bearer wrong-local-scanner-token"},
+                        {"X-API-Key": "wrong-x-api-key"},
+                    ):
+                        unauth_conn = http.client.HTTPConnection("127.0.0.1", gw.api_port, timeout=5)
+                        unauth_conn.request(
+                            "POST", "/v1/chat/completions", body=valid_req_body, headers=bad_hdrs
+                        )
+                        unauth_resp = unauth_conn.getresponse()
+                        _ = unauth_resp.read()
+                        self.assertEqual(unauth_resp.status, 401)
+                        unauth_conn.close()
+                    self.assertEqual(seen_auth, [])
+                    pre_ev = gw.export_provider_evidence(
+                        product="openjiuwen",
+                        task_id="t0",
+                        trial_token="tok0",
+                        expected_model=gw_profile["model"],
+                        expected_reasoning_effort=gw_profile["reasoning_effort"],
+                    )
+                    self.assertEqual(pre_ev["accepted_count"], 0)
+                    self.assertEqual(pre_ev["rejected_count"], 0)
+                    self.assertEqual(pre_ev["unauthenticated_count"], 3)
+                    self.assertEqual(pre_ev["requests"], [])
+
+                    # 1) Normal bounded request succeeds, strips proxy token, and injects upstream Authorization.
                     conn = http.client.HTTPConnection("127.0.0.1", gw.api_port, timeout=5)
-                    conn.request("POST", "/v1/chat/completions", body=valid_req_body)
+                    conn.request(
+                        "POST", "/v1/chat/completions", body=valid_req_body, headers=auth_hdr
+                    )
                     resp = conn.getresponse()
                     self.assertEqual(resp.status, 200)
                     self.assertEqual(json.loads(resp.read())["len"], len(valid_req_body))
@@ -2382,7 +2414,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                         s.sendall(
                             b"POST /v1/chat/completions HTTP/1.1\r\n"
                             b"Host: 127.0.0.1\r\n"
-                            b"Content-Length: 1073741824\r\n\r\n"
+                            + auth_line
+                            + b"Content-Length: 1073741824\r\n\r\n"
                         )
                         head = s.recv(512).decode("latin-1", errors="replace")
                         self.assertIn("413", head)
@@ -2396,6 +2429,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         with socket.create_connection(("127.0.0.1", gw.api_port), timeout=3) as s:
                             s.sendall(
                                 b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                + auth_line
                                 + raw_hdr
                             )
                             head = s.recv(512).decode("latin-1", errors="replace")
@@ -2415,7 +2449,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 s.sendall(
                                     b"POST /v1/chat/completions HTTP/1.1\r\n"
                                     b"Host: 127.0.0.1\r\n"
-                                    b"Content-Length: 100\r\n\r\npartial"
+                                    + auth_line
+                                    + b"Content-Length: 100\r\n\r\npartial"
                                 )
                         for s in held:
                             s.settimeout(2.0)
@@ -2436,7 +2471,9 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                     # 5) Gateway recovers cleanly after slow/excess clients are dropped.
                     conn2 = http.client.HTTPConnection("127.0.0.1", gw.api_port, timeout=5)
-                    conn2.request("POST", "/v1/chat/completions", body=valid_req_body)
+                    conn2.request(
+                        "POST", "/v1/chat/completions", body=valid_req_body, headers=auth_hdr
+                    )
                     resp2 = conn2.getresponse()
                     self.assertEqual(resp2.status, 200)
                     conn2.close()
@@ -5436,7 +5473,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
                     "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
                     "body = json.dumps({'model': req['model'], 'reasoning_effort': req['reasoning_effort'], 'messages': []}).encode()\n"
-                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={'Content-Type': 'application/json'}, method='POST')\n"
+                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']}, method='POST')\n"
                     "assert opener.open(r, timeout=5).status == 200\n"
                     "pathlib.Path(sys.argv[2]).write_text(\n"
                     '    \'{"product":"spoofed","task_id":"spoofed","trial_token":"fixed-nonce",\'\n'
@@ -5746,7 +5783,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     "import json, os, pathlib, sys, urllib.error, urllib.request\n"
                     "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
                     "body = json.dumps({'model': 'gpt-4.1', 'reasoning_effort': 'high', 'messages': []}).encode()\n"
-                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={'Content-Type': 'application/json'}, method='POST')\n"
+                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']}, method='POST')\n"
                     "code = 0\n"
                     "try:\n"
                     "    opener.open(r, timeout=5)\n"
@@ -5774,7 +5811,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     "    {'model': 'deepseek-v4.1-flash-1214', 'reasoning_effort': 'high', 'thinking': {'type': 'disabled'}, 'messages': []},\n"
                     "]\n"
                     "for payload in bad_bodies:\n"
-                    "    r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'}, method='POST')\n"
+                    "    r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']}, method='POST')\n"
                     "    try:\n"
                     "        opener.open(r, timeout=5)\n"
                     "        raise AssertionError('Expected 422')\n"
@@ -5809,7 +5846,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
                     "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
                     "body = json.dumps({'model': req['model'], 'reasoning': {'effort': req['reasoning_effort']}, 'input': 'go'}).encode()\n"
-                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/responses', data=body, headers={'Content-Type': 'application/json'}, method='POST')\n"
+                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/responses', data=body, headers={'Content-Type': 'application/json', 'X-API-Key': os.environ['ANTHROPIC_API_KEY']}, method='POST')\n"
                     "assert opener.open(r, timeout=5).status == 200\n"
                     "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
                     "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
@@ -6011,7 +6048,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 data=json.dumps(
                                     {"model": huge_model, "reasoning_effort": "high"}
                                 ).encode("utf-8"),
-                                headers={"Content-Type": "application/json"},
+                                headers={
+                                    "Content-Type": "application/json",
+                                    "Authorization": f"Bearer {cap_gw.proxy_auth_token}",
+                                },
                                 method="POST",
                             )
                             with self.assertRaises(runner.urllib.error.HTTPError) as he:
@@ -6174,7 +6214,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
                         "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
                         "body = json.dumps({'model': req['model'], 'reasoning_effort': req['reasoning_effort'], 'messages': [{'role':'user','content':'hi'}]}).encode()\n"
-                        f"r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + {subpath!r}, data=body, headers={{'Content-Type': 'application/json'}}, method='POST')\n"
+                        f"r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + {subpath!r}, data=body, headers={{'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']}}, method='POST')\n"
                         "try:\n"
                         "    opener.open(r, timeout=5).read()\n"
                         "except urllib.error.HTTPError:\n"
@@ -6349,3 +6389,339 @@ class MacArenaInventoryTests(unittest.TestCase):
         finally:
             prov_srv.shutdown()
             prov_srv.server_close()
+
+    def test_concurrent_second_runner_cannot_delete_active_clone_or_corrupt_metadata(self):
+        import contextlib as ctxlib
+        import http.server
+        import io
+        import threading
+        import time
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        t_first, t_second = items[0], items[1]
+        rev_a = "41f28a14943074793dea3c267b9be704c22058ad"
+        rev_b = "351da92bc9ee8242a98d36f9aca8101055655d46"
+
+        class MockLLM(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    _ = self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    b'{"id":"cmpl-ok","choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+                )
+
+        llm_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockLLM)
+        llm_port = int(llm_srv.server_address[1])
+        threading.Thread(target=llm_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                upstream = root / "upstream"
+                for target in items:
+                    tf = upstream / target["path"]
+                    tf.parent.mkdir(parents=True, exist_ok=True)
+                    tf.write_text(
+                        json.dumps(
+                            {
+                                "id": target["id"],
+                                "instruction": target["prompt"],
+                                "before_grading_delay_seconds": 0,
+                                "evaluator": [["echo true", 100]],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                (upstream / "vm_files/server").mkdir(parents=True)
+                (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+                work = root / "work"
+                _write_valid_utm_template(work)
+                (work / "guest_key").write_text("admin-key", encoding="utf-8")
+                out_dir = root / "out"
+                runs_root = out_dir / "runs"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+
+                # Runner 1's adapter pauses on a host-unreachable barrier via a tiny loopback gate
+                # server (wait: Seatbelt blocks arbitrary localhost ports, so we test with stub
+                # sandbox or time-bounded pause so it works identically on macOS Seatbelt & Linux CI!).
+                # Using a 1.2s pause after making its authenticated LLM call gives Runner 2 ample
+                # deterministic time to probe once clone_in_progress.json + attempt.json appear!
+                slow_adapter = bin_dir / "slow_adapter.py"
+                slow_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, time, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "body = json.dumps({'model': req['model'], 'reasoning_effort': req['reasoning_effort'], 'messages': []}).encode()\n"
+                    "r = urllib.request.Request(\n"
+                    "    os.environ['OPENAI_BASE_URL'] + '/chat/completions',\n"
+                    "    data=body,\n"
+                    "    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']},\n"
+                    "    method='POST',\n"
+                    ")\n"
+                    "assert opener.open(r, timeout=5).status == 200\n"
+                    "time.sleep(1.5)\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 1500, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                slow_adapter.chmod(0o755)
+
+                fast_adapter = bin_dir / "fast_adapter.py"
+                fast_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "body = json.dumps({'model': req['model'], 'reasoning_effort': req['reasoning_effort'], 'messages': []}).encode()\n"
+                    "r = urllib.request.Request(\n"
+                    "    os.environ['OPENAI_BASE_URL'] + '/chat/completions',\n"
+                    "    data=body,\n"
+                    "    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']},\n"
+                    "    method='POST',\n"
+                    ")\n"
+                    "assert opener.open(r, timeout=5).status == 200\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 50, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                fast_adapter.chmod(0o755)
+
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = bin_dir / "stub-sandbox.sh"
+                    stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+                else:
+                    sandbox_patch = ctxlib.nullcontext()
+
+                real_run = subprocess.run
+
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_run(cmd, *args, **kwargs)
+
+                def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
+                    gk = grader_dir / "grader_root_ed25519"
+                    gk.write_text("root-key", encoding="utf-8")
+                    return gk
+
+                fake_utm = _make_fake_utmctl(work)
+                destroy_calls: list[str] = []
+                orig_destroy = runner._destroy_disposable_clone
+
+                def tracked_destroy(w, **kw):
+                    destroy_calls.append(str(kw.get("clone_name")))
+                    return orig_destroy(w, **kw)
+
+                def fake_plan(_checkout, products=tuple(macarena.LABELS)):
+                    return {
+                        "release": macarena.EDITION,
+                        "revision": macarena.REVISION,
+                        "source": macarena.SOURCE,
+                        "tasks_verified": True,
+                        "products": list(products),
+                        "overrides": sorted(macarena.overrides()),
+                        "trials": [
+                            {
+                                "id": it["id"],
+                                "category": it["category"],
+                                "path": it["path"],
+                                "sha256": it["sha256"],
+                                "prompt": it["prompt"],
+                            }
+                            for it in items
+                        ],
+                    }
+
+                r1_errors: list[BaseException] = []
+
+                with (
+                    sandbox_patch,
+                    mock.patch.dict(
+                        os.environ,
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{llm_port}/v1"},
+                    ),
+                    mock.patch.object(runner.macarena, "plan", side_effect=fake_plan),
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=fake_utm),
+                    mock.patch.object(
+                        runner, "_destroy_disposable_clone", side_effect=tracked_destroy
+                    ),
+                    mock.patch.object(
+                        runner, "provision_grader_channel", side_effect=fake_grader_provision
+                    ),
+                    mock.patch.object(runner, "guest_http", return_value=b"png"),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(
+                        runner,
+                        "run_grader_bash",
+                        return_value={"status": "success", "output": "true", "returncode": 0},
+                    ),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                ):
+
+                    def run_runner_1():
+                        try:
+                            with mock.patch.object(
+                                sys,
+                                "argv",
+                                [
+                                    "run.py",
+                                    str(upstream),
+                                    str(work),
+                                    str(out_dir),
+                                    "--product",
+                                    "openjiuwen",
+                                    "--product-name",
+                                    "openJiuwen",
+                                    "--product-revision",
+                                    rev_a,
+                                    "--adapter-cmd",
+                                    str(slow_adapter),
+                                    "--ids",
+                                    t_first["id"],
+                                    "--timeout-s",
+                                    "15",
+                                ],
+                            ):
+                                runner.main()
+                        except BaseException as exc:  # noqa: BLE001
+                            r1_errors.append(exc)
+
+                    t1 = threading.Thread(target=run_runner_1)
+                    t1.start()
+
+                    # Wait until Runner 1 has cloned & booted its VM and established attempt.json.
+                    attempt_1 = runs_root / "openjiuwen" / t_first["id"] / "attempt.json"
+                    in_prog_1 = runs_root / "openjiuwen" / t_first["id"] / "clone_in_progress.json"
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline and not attempt_1.is_file():
+                        time.sleep(0.03)
+                    self.assertTrue(attempt_1.is_file(), f"Runner 1 failed early: {r1_errors}")
+                    self.assertTrue(in_prog_1.is_file())
+                    self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 2)
+                    self.assertEqual(destroy_calls, [])
+
+                    # 1) Separate OS subprocess attempting reconcile_in_progress_clones or lock
+                    #    on the same runs_root MUST fail immediately via OS flock!
+                    sub_probe = real_run(
+                        [
+                            sys.executable,
+                            "-c",
+                            (
+                                "import importlib.util, pathlib, sys; "
+                                f"spec = importlib.util.spec_from_file_location('r', {str(MACARENA_SCRIPTS / 'run.py')!r}); "
+                                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                                f"m.reconcile_in_progress_clones(pathlib.Path({str(work)!r}), pathlib.Path({str(runs_root)!r}))"
+                            ),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(sub_probe.returncode, 0)
+                    self.assertIn("already locked by another active runner", sub_probe.stderr)
+
+                    # 2) Concurrent second runner invocation (even for another product and task!)
+                    #    against the same out_dir MUST fail closed before metadata updates or
+                    #    clone reconciliation, leaving Runner 1's active VM untouched!
+                    err_buf = io.StringIO()
+                    with (
+                        ctxlib.redirect_stderr(err_buf),
+                        mock.patch.object(
+                            sys,
+                            "argv",
+                            [
+                                "run.py",
+                                str(upstream),
+                                str(work),
+                                str(out_dir),
+                                "--product",
+                                "deepseek-harness",
+                                "--product-name",
+                                "deepseek-harness",
+                                "--product-revision",
+                                rev_b,
+                                "--adapter-cmd",
+                                str(fast_adapter),
+                                "--ids",
+                                t_second["id"],
+                            ],
+                        ),
+                        self.assertRaises(SystemExit) as r2_exit,
+                    ):
+                        runner.main()
+                    self.assertNotEqual(r2_exit.exception.code, 0)
+                    self.assertIn("already locked by another active runner", err_buf.getvalue())
+                    # Runner 1's live VM was NOT deleted by Runner 2, and products.json was untouched!
+                    self.assertEqual(destroy_calls, [])
+                    self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 2)
+                    self.assertEqual(
+                        list(json.loads((out_dir / "products.json").read_bytes())),
+                        ["openjiuwen"],
+                    )
+
+                    # Let Runner 1 complete normally.
+                    t1.join(timeout=15.0)
+                    self.assertFalse(t1.is_alive())
+                    self.assertEqual(r1_errors, [])
+                    self.assertEqual(len(destroy_calls), 1)
+                    self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 1)
+                    self.assertFalse(attempt_1.exists())
+                    self.assertFalse(in_prog_1.exists())
+                    rec1 = json.loads(
+                        (runs_root / "openjiuwen" / t_first["id"] / "result.json").read_bytes()
+                    )
+                    self.assertEqual(rec1["status"], "completed")
+                    self.assertEqual(rec1["trial"]["score"], 1)
+
+                    # 3) After Runner 1 finishes and releases the lock, Runner 2 succeeds cleanly.
+                    with mock.patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "run.py",
+                            str(upstream),
+                            str(work),
+                            str(out_dir),
+                            "--product",
+                            "deepseek-harness",
+                            "--product-name",
+                            "deepseek-harness",
+                            "--product-revision",
+                            rev_b,
+                            "--adapter-cmd",
+                            str(fast_adapter),
+                            "--ids",
+                            t_second["id"],
+                            "--timeout-s",
+                            "15",
+                        ],
+                    ):
+                        runner.main()
+                    rec2 = json.loads(
+                        (
+                            runs_root / "deepseek-harness" / t_second["id"] / "result.json"
+                        ).read_bytes()
+                    )
+                    self.assertEqual(rec2["status"], "completed")
+                    self.assertEqual(rec2["trial"]["score"], 1)
+        finally:
+            llm_srv.shutdown()
+            llm_srv.server_close()

@@ -7,6 +7,7 @@ import contextlib
 import ctypes
 import fcntl
 import hashlib
+import hmac
 import http.client
 import http.server
 import ipaddress
@@ -1107,6 +1108,72 @@ def file_lock(path: Path):
             yield
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+_RUN_LOCK_GUARD = threading.Lock()
+_ACTIVE_RUN_LOCKS: dict[Path, tuple[int, int, int]] = {}
+
+
+@contextlib.contextmanager
+def run_directory_lock(runs_root: Path):
+    """Acquire an exclusive lifetime lock on `runs_root` across threads and processes."""
+    raw_root = Path(runs_root)
+    if raw_root.is_symlink():
+        raise ValueError(f"Invalid symlinked runs directory: {raw_root}")
+    raw_root.mkdir(parents=True, exist_ok=True)
+    canon_root = raw_root.resolve()
+    lock_file = canon_root / ".runner.lock"
+    if lock_file.is_symlink():
+        raise ValueError(f"Invalid symlinked runner lock file: {lock_file}")
+
+    tid = threading.get_ident()
+    with _RUN_LOCK_GUARD:
+        existing = _ACTIVE_RUN_LOCKS.get(canon_root)
+        if existing is not None:
+            owner_tid, fd, depth = existing
+            if owner_tid != tid:
+                raise RuntimeError(
+                    f"Run directory {canon_root} is already locked by another active runner"
+                )
+            _ACTIVE_RUN_LOCKS[canon_root] = (owner_tid, fd, depth + 1)
+        else:
+            open_flags = (
+                os.O_CREAT
+                | os.O_RDWR
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            fd = os.open(str(lock_file), open_flags, 0o600)
+            try:
+                fd_flags = fcntl.fcntl(fd, fcntl.F_GETFD)
+                fcntl.fcntl(fd, fcntl.F_SETFD, fd_flags | fcntl.FD_CLOEXEC)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"Runner lock path is not a regular file: {lock_file}")
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError(
+                        f"Run directory {canon_root} is already locked by another active runner"
+                    ) from exc
+            except BaseException:
+                os.close(fd)
+                raise
+            _ACTIVE_RUN_LOCKS[canon_root] = (tid, fd, 1)
+
+    try:
+        yield
+    finally:
+        with _RUN_LOCK_GUARD:
+            owner_tid, fd, depth = _ACTIVE_RUN_LOCKS[canon_root]
+            if depth > 1:
+                _ACTIVE_RUN_LOCKS[canon_root] = (owner_tid, fd, depth - 1)
+            else:
+                del _ACTIVE_RUN_LOCKS[canon_root]
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
 
 _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -3461,6 +3528,30 @@ def validate_provider_inference_response(
     return False, f"Unexpected provider Content-Type {content_type!r}"
 
 
+def _verify_gateway_auth(headers, expected_token: str) -> bool:
+    """Verify per-trial proxy authentication via Bearer token or X-API-Key in constant time."""
+    if not expected_token:
+        return False
+    auth_vals = headers.get_all("Authorization") or []
+    xkey_vals = headers.get_all("X-API-Key") or []
+    if len(auth_vals) > 1 or len(xkey_vals) > 1:
+        return False
+    if not auth_vals and not xkey_vals:
+        return False
+    if auth_vals:
+        raw_auth = auth_vals[0].strip()
+        parts = raw_auth.split(None, 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+            return False
+        if not hmac.compare_digest(parts[1], expected_token):
+            return False
+    if xkey_vals:
+        raw_xkey = xkey_vals[0].strip()
+        if not raw_xkey or not hmac.compare_digest(raw_xkey, expected_token):
+            return False
+    return True
+
+
 class _TrialGateway:
     """Loopback-only TCP/HTTP forwarder binding a trial solely to its guest VM and provider."""
 
@@ -3486,11 +3577,13 @@ class _TrialGateway:
         self._servers: list[http.server.ThreadingHTTPServer] = []
         self._proxy_configured = bool(provider_url)
         self._provider_base_path = ""
+        self.proxy_auth_token = f"lsgw-{secrets.token_urlsafe(32)}" if provider_url else ""
         self._expected_model = ""
         self._expected_effort = ""
         self._accepted_count = 0
         self._rejected_count = 0
         self._overflow_rejected_count = 0
+        self._unauthenticated_count = 0
         self._in_flight_requests = 0
         self._provider_requests: list[dict] = []
         self.ssh_port = 0
@@ -3675,6 +3768,7 @@ class _TrialGateway:
             acc = self._accepted_count
             rej = self._rejected_count
             overflow = self._overflow_rejected_count
+            unauth = self._unauthenticated_count
             bpath = self._provider_base_path
         doc = dict(
             product=product,
@@ -3686,6 +3780,7 @@ class _TrialGateway:
             accepted_count=acc,
             rejected_count=rej,
             truncated_rejected_count=overflow,
+            unauthenticated_count=unauth,
             requests=reqs,
         )
         if self._proxy_configured:
@@ -3829,6 +3924,12 @@ class _TrialGateway:
 
             def _forward(self) -> None:
                 self.close_connection = True
+                if not _verify_gateway_auth(self.headers, gateway.proxy_auth_token):
+                    with gateway._lock:
+                        gateway._unauthenticated_count += 1
+                    with contextlib.suppress(OSError):
+                        self.send_error(401, "Missing or invalid gateway authentication token")
+                    return
                 req_path = self.path
                 body, ok = self._read_bounded_body()
                 if not ok:
@@ -3909,6 +4010,7 @@ class _TrialGateway:
                     not in (
                         "host",
                         "authorization",
+                        "x-api-key",
                         "connection",
                         "transfer-encoding",
                         "accept-encoding",
@@ -4340,8 +4442,9 @@ def invoke_adapter(
             if gateway.api_base_url:
                 env["LIVESTAGE_MODEL_BASE_URL"] = gateway.api_base_url
                 env["OPENAI_BASE_URL"] = gateway.api_base_url
-                env["LIVESTAGE_MODEL_API_KEY"] = "livestage-sandbox-proxy"
-                env["OPENAI_API_KEY"] = "livestage-sandbox-proxy"
+                env["LIVESTAGE_MODEL_API_KEY"] = gateway.proxy_auth_token
+                env["OPENAI_API_KEY"] = gateway.proxy_auth_token
+                env["ANTHROPIC_API_KEY"] = gateway.proxy_auth_token
 
             started = time.monotonic()
             deadline = started + timeout_s + grace_s
@@ -4435,6 +4538,7 @@ def invoke_adapter(
             expected_reasoning_effort=reasoning_effort,
             accepted_count=0,
             rejected_count=0,
+            unauthenticated_count=0,
             requests=[],
             **(
                 {"base_path": urllib.parse.urlparse(provider_url).path.rstrip("/") or ""}
@@ -4695,67 +4799,70 @@ def reconcile_in_progress_clones(work: Path, runs_root: Path) -> None:
         raise ValueError(f"Invalid symlinked runs directory: {root}")
     if not root.exists():
         return
-    canon_root = root.resolve()
-    for prod_dir in sorted(root.iterdir()):
-        if prod_dir.is_symlink():
-            raise ValueError(f"Invalid symlinked product directory: {prod_dir}")
-        if not prod_dir.is_dir():
-            continue
-        if prod_dir.resolve().parent != canon_root:
-            raise ValueError(f"Product directory escapes runs root: {prod_dir}")
-        canon_prod = prod_dir.resolve()
-        for task_dir in sorted(prod_dir.iterdir()):
-            if task_dir.is_symlink():
-                raise ValueError(f"Invalid symlinked task directory: {task_dir}")
-            if not task_dir.is_dir():
+    with run_directory_lock(root):
+        canon_root = root.resolve()
+        for prod_dir in sorted(root.iterdir()):
+            if prod_dir.is_symlink():
+                raise ValueError(f"Invalid symlinked product directory: {prod_dir}")
+            if not prod_dir.is_dir():
                 continue
-            if task_dir.resolve().parent != canon_prod:
-                raise ValueError(f"Task directory escapes product folder: {task_dir}")
-            cleanup_file = task_dir / "cleanup_failed.json"
-            in_prog_file = task_dir / "clone_in_progress.json"
-            if cleanup_file.exists() or cleanup_file.is_symlink():
-                continue
-            if not in_prog_file.exists() and not in_prog_file.is_symlink():
-                continue
-            if in_prog_file.is_symlink():
-                raise ValueError(f"Invalid symlinked clone_in_progress.json in {task_dir}")
-            try:
-                marker_doc = json.loads(in_prog_file.read_bytes())
-                if not isinstance(marker_doc, dict):
-                    raise ValueError("clone_in_progress.json must be a JSON object")
-                cname = str(marker_doc.get("clone_name") or "").strip()
-                cuuid = str(marker_doc.get("clone_uuid") or "").strip()
-                if not cname or not _CLONE_NAME_RE.fullmatch(cname):
-                    raise ValueError(f"Invalid clone_name in clone_in_progress.json: {cname!r}")
-                if cuuid:
-                    cuuid = str(uuid.UUID(cuuid)).upper()
-                _destroy_disposable_clone(
-                    work,
-                    clone_uuid=cuuid,
-                    clone_name=cname,
-                    clone_bundle=None,
-                    extra_bundle_dirs=(work / "templates", _utm_documents_dir()),
-                )
-            except Exception as exc:  # noqa: BLE001
-                cleanup_doc = dict(
-                    release=macarena.EDITION,
-                    product=prod_dir.name,
-                    id=task_dir.name,
-                    error=str(exc)[:500],
-                )
-                with contextlib.suppress(OSError):
-                    _atomic_write_bytes(
-                        cleanup_file,
-                        (json.dumps(cleanup_doc, indent=2, ensure_ascii=False) + "\n").encode(
-                            "utf-8"
-                        ),
+            if prod_dir.resolve().parent != canon_root:
+                raise ValueError(f"Product directory escapes runs root: {prod_dir}")
+            canon_prod = prod_dir.resolve()
+            for task_dir in sorted(prod_dir.iterdir()):
+                if task_dir.is_symlink():
+                    raise ValueError(f"Invalid symlinked task directory: {task_dir}")
+                if not task_dir.is_dir():
+                    continue
+                if task_dir.resolve().parent != canon_prod:
+                    raise ValueError(f"Task directory escapes product folder: {task_dir}")
+                cleanup_file = task_dir / "cleanup_failed.json"
+                in_prog_file = task_dir / "clone_in_progress.json"
+                if cleanup_file.exists() or cleanup_file.is_symlink():
+                    continue
+                if not in_prog_file.exists() and not in_prog_file.is_symlink():
+                    continue
+                if in_prog_file.is_symlink():
+                    raise ValueError(f"Invalid symlinked clone_in_progress.json in {task_dir}")
+                try:
+                    marker_doc = json.loads(in_prog_file.read_bytes())
+                    if not isinstance(marker_doc, dict):
+                        raise ValueError("clone_in_progress.json must be a JSON object")
+                    cname = str(marker_doc.get("clone_name") or "").strip()
+                    cuuid = str(marker_doc.get("clone_uuid") or "").strip()
+                    if not cname or not _CLONE_NAME_RE.fullmatch(cname):
+                        raise ValueError(
+                            f"Invalid clone_name in clone_in_progress.json: {cname!r}"
+                        )
+                    if cuuid:
+                        cuuid = str(uuid.UUID(cuuid)).upper()
+                    _destroy_disposable_clone(
+                        work,
+                        clone_uuid=cuuid,
+                        clone_name=cname,
+                        clone_bundle=None,
+                        extra_bundle_dirs=(work / "templates", _utm_documents_dir()),
                     )
-                if isinstance(exc, CloneCleanupError):
-                    raise
-                raise CloneCleanupError(
-                    f"Failed to reconcile interrupted clone for {prod_dir.name} {task_dir.name}: {exc}"
-                ) from exc
-            in_prog_file.unlink(missing_ok=True)
+                except Exception as exc:  # noqa: BLE001
+                    cleanup_doc = dict(
+                        release=macarena.EDITION,
+                        product=prod_dir.name,
+                        id=task_dir.name,
+                        error=str(exc)[:500],
+                    )
+                    with contextlib.suppress(OSError):
+                        _atomic_write_bytes(
+                            cleanup_file,
+                            (json.dumps(cleanup_doc, indent=2, ensure_ascii=False) + "\n").encode(
+                                "utf-8"
+                            ),
+                        )
+                    if isinstance(exc, CloneCleanupError):
+                        raise
+                    raise CloneCleanupError(
+                        f"Failed to reconcile interrupted clone for {prod_dir.name} {task_dir.name}: {exc}"
+                    ) from exc
+                in_prog_file.unlink(missing_ok=True)
 
 
 def utmctl(*args: str) -> str:
@@ -4771,6 +4878,38 @@ def utmctl(*args: str) -> str:
 
 
 def run_single_trial(
+    *,
+    upstream: Path,
+    work: Path,
+    runs_root: Path,
+    product: str,
+    product_meta: dict,
+    profile: dict,
+    trial_spec: dict,
+    ov: dict | None,
+    template_name: str,
+    adapter_cmd: str,
+    adapter_roots: tuple[Path, ...] = (),
+) -> None:
+    if Path(runs_root).is_symlink():
+        raise ValueError(f"Invalid symlinked runs directory: {runs_root}")
+    with run_directory_lock(Path(runs_root)):
+        _run_single_trial_locked(
+            upstream=upstream,
+            work=work,
+            runs_root=runs_root,
+            product=product,
+            product_meta=product_meta,
+            profile=profile,
+            trial_spec=trial_spec,
+            ov=ov,
+            template_name=template_name,
+            adapter_cmd=adapter_cmd,
+            adapter_roots=adapter_roots,
+        )
+
+
+def _run_single_trial_locked(
     *,
     upstream: Path,
     work: Path,
@@ -5181,9 +5320,9 @@ def resolve_profile(
             timeout_s=1800 if timeout_s is None else timeout_s,
         )
     )
-    profile_path.write_text(
-        json.dumps(created, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
+    _atomic_write_bytes(
+        profile_path,
+        (json.dumps(created, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
     )
     return created
 
@@ -5220,7 +5359,10 @@ def resolve_product(
         entry["repository"] = repository
     macarena.check_product_meta(product, entry)
     existing[product] = entry
-    meta_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write_bytes(
+        meta_path,
+        (json.dumps(existing, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+    )
     return entry
 
 
@@ -5289,72 +5431,76 @@ def main():
             parser.error(f"Adapter executable is unavailable: {args.adapter_cmd}")
         extra_roots = tuple(p.resolve() for p in args.adapter_root)
 
+        if output.is_symlink():
+            raise ValueError(f"Invalid symlinked output directory: {output}")
         output.mkdir(parents=True, exist_ok=True)
-        profile = resolve_profile(
-            output,
-            model=args.model,
-            reasoning_effort=args.reasoning_effort,
-            max_turns=args.max_turns,
-            timeout_s=args.timeout_s,
-        )
-        product_meta = resolve_product(
-            output,
-            args.product,
-            args.product_name,
-            args.product_revision,
-            args.product_repo,
-        )
-        plan_file = output / "plan.json"
-        if plan_file.is_file():
-            saved_plan = json.loads(plan_file.read_bytes())
-            prods = list(saved_plan.get("products") or [])
-            if args.product not in prods:
-                prods.append(args.product)
-        else:
-            prods = [args.product]
-
-        current_plan = macarena.plan(upstream, tuple(prods))
-        plan_file.write_text(
-            json.dumps(current_plan, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
-
         runs_root = output / "runs"
-        reconcile_in_progress_clones(work, runs_root)
-        todo = macarena.pending(
-            current_plan,
-            runs_root,
-            args.product,
-            args.ids,
-            profile=profile,
-            product_meta=product_meta,
-        )
-        ov_map = macarena.overrides()
-        by_id = {t["id"]: t for t in current_plan["trials"]}
-        infra_errors: list[str] = []
-        for uid in todo:
-            try:
-                run_single_trial(
-                    upstream=upstream,
-                    work=work,
-                    runs_root=runs_root,
-                    product=args.product,
-                    product_meta=product_meta,
-                    profile=profile,
-                    trial_spec=by_id[uid],
-                    ov=ov_map.get(uid),
-                    template_name=args.template,
-                    adapter_cmd=adapter_path,
-                    adapter_roots=extra_roots,
-                )
-            except CloneCleanupError:
-                raise
-            except Exception as trial_exc:  # noqa: BLE001
-                infra_errors.append(f"{uid}: {trial_exc}")
-                print(f"[infra_failed] {uid}: {trial_exc}", file=sys.stderr)
-        if infra_errors:
-            raise RuntimeError(
-                f"{len(infra_errors)} task(s) hit infrastructure errors; rerun to retry: {infra_errors[0]}"
+        with run_directory_lock(runs_root):
+            profile = resolve_profile(
+                output,
+                model=args.model,
+                reasoning_effort=args.reasoning_effort,
+                max_turns=args.max_turns,
+                timeout_s=args.timeout_s,
             )
+            product_meta = resolve_product(
+                output,
+                args.product,
+                args.product_name,
+                args.product_revision,
+                args.product_repo,
+            )
+            plan_file = output / "plan.json"
+            if plan_file.is_file():
+                saved_plan = json.loads(plan_file.read_bytes())
+                prods = list(saved_plan.get("products") or [])
+                if args.product not in prods:
+                    prods.append(args.product)
+            else:
+                prods = [args.product]
+
+            current_plan = macarena.plan(upstream, tuple(prods))
+            _atomic_write_bytes(
+                plan_file,
+                (json.dumps(current_plan, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            )
+
+            reconcile_in_progress_clones(work, runs_root)
+            todo = macarena.pending(
+                current_plan,
+                runs_root,
+                args.product,
+                args.ids,
+                profile=profile,
+                product_meta=product_meta,
+            )
+            ov_map = macarena.overrides()
+            by_id = {t["id"]: t for t in current_plan["trials"]}
+            infra_errors: list[str] = []
+            for uid in todo:
+                try:
+                    run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product=args.product,
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[uid],
+                        ov=ov_map.get(uid),
+                        template_name=args.template,
+                        adapter_cmd=adapter_path,
+                        adapter_roots=extra_roots,
+                    )
+                except CloneCleanupError:
+                    raise
+                except Exception as trial_exc:  # noqa: BLE001
+                    infra_errors.append(f"{uid}: {trial_exc}")
+                    print(f"[infra_failed] {uid}: {trial_exc}", file=sys.stderr)
+            if infra_errors:
+                raise RuntimeError(
+                    f"{len(infra_errors)} task(s) hit infrastructure errors; rerun to retry: {infra_errors[0]}"
+                )
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
 

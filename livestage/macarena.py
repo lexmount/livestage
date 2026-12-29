@@ -486,6 +486,7 @@ def reconcile_provider_evidence(
     acc_count = provider_data.get("accepted_count")
     rej_count = provider_data.get("rejected_count")
     trunc_rej = provider_data.get("truncated_rejected_count", 0)
+    unauth_count = provider_data.get("unauthenticated_count", 0)
     reqs = provider_data.get("requests")
     if (
         type(acc_count) is not int
@@ -495,6 +496,9 @@ def reconcile_provider_evidence(
         or type(trunc_rej) is not int
         or trunc_rej < 0
         or trunc_rej > rej_count
+        or type(unauth_count) is not int
+        or unauth_count < 0
+        or (not proxy_cfg and unauth_count > 0)
         or not isinstance(reqs, list)
         or len(reqs) != acc_count + (rej_count - trunc_rej)
     ):
