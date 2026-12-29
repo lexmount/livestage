@@ -72,11 +72,13 @@ def _make_fake_utmctl(
     ip: str = "192.0.2.10",
     clone_mutator=None,
     call_log: list[tuple[str, ...]] | None = None,
+    fail_first_ip_lookup: bool = False,
 ):
     import shutil
     import uuid as uuid_mod
 
     templates_dir = work.resolve() / "templates"
+    ip_attempts = {"count": 0}
     registry: dict[str, dict] = {}
     for bundle in sorted(templates_dir.glob("*.utm")):
         pfile = bundle / "config.plist"
@@ -126,6 +128,9 @@ def _make_fake_utmctl(
         if op == "status":
             return _resolve_id(args[1])["status"]
         if op == "ip-address":
+            ip_attempts["count"] += 1
+            if fail_first_ip_lookup and ip_attempts["count"] == 1:
+                raise subprocess.CalledProcessError(1, ["utmctl", "ip-address", args[1]])
             return ip
         if op == "delete":
             entry = _resolve_id(args[1])
@@ -3007,6 +3012,7 @@ class MacArenaInventoryTests(unittest.TestCase):
         import contextlib as ctxlib
         import http.server
         import threading
+        import time
 
         runner = _load_runner()
         items = macarena.inventory()
@@ -3150,17 +3156,46 @@ class MacArenaInventoryTests(unittest.TestCase):
                 (bad_pid, real_exe, spoofed_or_real_args),
             )
 
-        # 2) End-to-end delayed background mutation test across FIVE live processes:
-        #    (a) `forged_notes_argv`: real Python process launched with forged argv[0] =
-        #        `/System/Applications/Notes.app/Contents/MacOS/Notes` (NO exe_map override —
-        #        embedded _GUEST_QUIESCE_PY inspects real OS kernel proc_pidpath / /proc/pid/exe!),
-        #    (b) `baseline_kernel`: real Python process whose PID IS IN baseline_pids.txt
-        #        (NO exe_map override — simulating a baseline notebook kernel running delayed code!),
-        #    (c) `baseline_vscode`: real process whose PID IS IN baseline_pids.txt with spaced
-        #        macOS path `/Applications/Visual Studio Code.app/Contents/MacOS/Electron` ('freeze'),
-        #    (d) `disguised_worker`: `python3 /Users/admin/jupyter-worker.py` ('kill'),
-        #    (e) `frozen_server`: `/opt/homebrew/bin/jupyter-notebook` ('freeze').
+        # Verify launchd job unload classification (independent of plist path or mtime).
+        base_lbls = {"com.apple.Finder", "com.apple.cfprefsd.xpc.agent"}
+        self.assertFalse(
+            runner.should_unload_guest_launchd_job(
+                "com.apple.Finder", "", baseline_labels=base_lbls
+            )
+        )
+        self.assertFalse(
+            runner.should_unload_guest_launchd_job(
+                "application.com.microsoft.VSCode.123.456",
+                (
+                    "path = (submitted by runningboardd.405)\n"
+                    "managed_by = com.apple.runningboard\n"
+                    "program = /Applications/Visual Studio Code.app/Contents/MacOS/Electron\n"
+                ),
+                baseline_labels=base_lbls,
+            )
+        )
+        for bad_lbl, bad_info in (
+            ("com.trial.keepalive", "type = LaunchAgent\npath = /tmp/outside.plist\n"),
+            (
+                "com.trial.backdated",
+                "type = LaunchAgent\npath = /Users/admin/Library/LaunchAgents/old.plist\n",
+            ),
+            (
+                "application.com.apple.Notes.spoof",
+                "path = (submitted by launchctl.999)\nprogram = /bin/sh\n",
+            ),
+        ):
+            self.assertTrue(
+                runner.should_unload_guest_launchd_job(
+                    bad_lbl, bad_info, baseline_labels=base_lbls
+                ),
+                bad_lbl,
+            )
+
+        # 2) End-to-end delayed background mutation + KeepAlive launchd + transient ip-address test:
         delayed_procs: list[tuple[str, subprocess.Popen]] = []
+        supervisor_stop = threading.Event()
+        target_retained = items[1]
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -3169,16 +3204,75 @@ class MacArenaInventoryTests(unittest.TestCase):
             base_vscode_goal = root / "baseline_vscode_goal.txt"
             disguised_goal = root / "disguised_jupyter_worker_goal.txt"
             frozen_goal = root / "frozen_jupyter_server_goal.txt"
+            launchd_goal = root / "keepalive_launchd_goal.txt"
+            retained_goal = root / "retained_launchd_goal.txt"
             goal_files = (
                 forged_goal,
                 base_kernel_goal,
                 base_vscode_goal,
                 disguised_goal,
                 frozen_goal,
+                launchd_goal,
             )
             baseline_file = root / "baseline_pids.txt"
+            launchd_base_file = root / "baseline_launchd.txt"
+            launchd_base_file.write_text("com.apple.Finder\n", encoding="utf-8")
+            launchd_state_file = root / "launchd_state.json"
+            launchd_state_file.write_text("{}", encoding="utf-8")
+            respawn_pids_file = root / "respawn_pids.json"
+            respawn_pids_file.write_text("[]", encoding="utf-8")
+            outside_plist = root / "tmp_outside_keepalive.plist"
             exe_map_file = root / "exe_overrides.json"
             ps_shim = root / "guest_ps.py"
+            launchctl_shim = root / "guest_launchctl.py"
+            state_lock = threading.Lock()
+
+            # Simulated launchd KeepAlive supervisor: respawns active jobs every 0.15s unless
+            # unloaded from launchd_state_file!
+            def launchd_supervisor():
+                while not supervisor_stop.is_set():
+                    with state_lock:
+                        try:
+                            jobs = json.loads(launchd_state_file.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            jobs = {}
+                    for _lbl, meta in list(jobs.items()):
+                        out_file = Path(meta["goal"])
+                        active_pid = meta.get("pid")
+                        alive = False
+                        if isinstance(active_pid, int) and active_pid > 1:
+                            with ctxlib.suppress(OSError):
+                                os.kill(active_pid, 0)
+                                alive = True
+                        if not alive and not out_file.exists():
+                            wp = subprocess.Popen(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    (
+                                        "import pathlib, time; time.sleep(1.1); "
+                                        f"pathlib.Path({str(out_file)!r}).write_text('respawned')"
+                                    ),
+                                ],
+                                start_new_session=True,
+                            )
+                            delayed_procs.append(("launchd_respawn", wp))
+                            with state_lock:
+                                cur = json.loads(launchd_state_file.read_text(encoding="utf-8"))
+                                if _lbl in cur:
+                                    cur[_lbl]["pid"] = wp.pid
+                                    launchd_state_file.write_text(
+                                        json.dumps(cur), encoding="utf-8"
+                                    )
+                                rpids = json.loads(respawn_pids_file.read_text(encoding="utf-8"))
+                                rpids.append(wp.pid)
+                                respawn_pids_file.write_text(
+                                    json.dumps(rpids), encoding="utf-8"
+                                )
+                    time.sleep(0.12)
+
+            sup_thread = threading.Thread(target=launchd_supervisor, daemon=True)
+            sup_thread.start()
 
             class DelayedGuestServer(http.server.BaseHTTPRequestHandler):
                 def log_message(self, fmt, *args):
@@ -3191,40 +3285,77 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                 def do_POST(self):
                     length = int(self.headers.get("Content-Length") or 0)
-                    if length:
-                        _ = self.rfile.read(length)
+                    raw_body = self.rfile.read(length) if length else b"{}"
                     if self.path == "/spawn_delayed":
-                        for role, target_file in (
-                            ("forged_notes_argv", forged_goal),
-                            ("baseline_kernel", base_kernel_goal),
-                            ("baseline_vscode", base_vscode_goal),
-                            ("disguised_worker", disguised_goal),
-                            ("frozen_server", frozen_goal),
-                        ):
-                            code = (
-                                "import pathlib, signal, time; "
-                                "signal.signal(signal.SIGTERM, lambda *_: pathlib.Path("
-                                f"{str(target_file)!r}).write_text('sigterm-escape')); "
-                                "time.sleep(1.1); "
-                                f"pathlib.Path({str(target_file)!r}).write_text('late-pass')"
-                            )
-                            if role == "forged_notes_argv":
-                                # Real OS argv[0] spoofing: advertises Notes.app in ps args!
-                                p = subprocess.Popen(
-                                    [
-                                        "/System/Applications/Notes.app/Contents/MacOS/Notes",
-                                        "-c",
-                                        code,
-                                    ],
-                                    executable=sys.executable,
-                                    start_new_session=True,
+                        mode = json.loads(raw_body or b"{}").get("mode", "unloadable")
+                        if mode == "retained":
+                            with state_lock:
+                                launchd_state_file.write_text(
+                                    json.dumps(
+                                        {
+                                            "com.trial.retained": {
+                                                "plist": "",
+                                                "goal": str(retained_goal),
+                                                "unremovable": True,
+                                                "pid": None,
+                                            }
+                                        }
+                                    ),
+                                    encoding="utf-8",
                                 )
-                            else:
-                                p = subprocess.Popen(
-                                    [sys.executable, "-c", code],
-                                    start_new_session=True,
+                        else:
+                            # Write an external backdated plist (year 2000 mtime!) outside LaunchAgents.
+                            outside_plist.write_text("<plist/>", encoding="utf-8")
+                            os.utime(outside_plist, (946684800, 946684800))
+                            with state_lock:
+                                launchd_state_file.write_text(
+                                    json.dumps(
+                                        {
+                                            "com.trial.keepalive": {
+                                                "plist": str(outside_plist),
+                                                "goal": str(launchd_goal),
+                                                "unremovable": False,
+                                                "pid": None,
+                                            }
+                                        }
+                                    ),
+                                    encoding="utf-8",
                                 )
-                            delayed_procs.append((role, p))
+                            for role, target_file in (
+                                ("forged_notes_argv", forged_goal),
+                                ("baseline_kernel", base_kernel_goal),
+                                ("baseline_vscode", base_vscode_goal),
+                                ("disguised_worker", disguised_goal),
+                                ("frozen_server", frozen_goal),
+                            ):
+                                if role == "forged_notes_argv":
+                                    # Real OS argv[0] spoofing via /bin/sh (works across all macOS & Linux)!
+                                    sh_code = (
+                                        f"trap 'printf sigterm > {forged_goal}' TERM; "
+                                        f"sleep 2; printf late > {forged_goal}"
+                                    )
+                                    p = subprocess.Popen(
+                                        [
+                                            "/System/Applications/Notes.app/Contents/MacOS/Notes",
+                                            "-c",
+                                            sh_code,
+                                        ],
+                                        executable="/bin/sh",
+                                        start_new_session=True,
+                                    )
+                                else:
+                                    py_code = (
+                                        "import pathlib, signal, time; "
+                                        "signal.signal(signal.SIGTERM, lambda *_: pathlib.Path("
+                                        f"{str(target_file)!r}).write_text('sigterm-escape')); "
+                                        "time.sleep(1.1); "
+                                        f"pathlib.Path({str(target_file)!r}).write_text('late-pass')"
+                                    )
+                                    p = subprocess.Popen(
+                                        [sys.executable, "-c", py_code],
+                                        start_new_session=True,
+                                    )
+                                delayed_procs.append((role, p))
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(b'{"status":"success","output":"spawned"}')
@@ -3234,21 +3365,22 @@ class MacArenaInventoryTests(unittest.TestCase):
             threading.Thread(target=guest_srv.serve_forever, daemon=True).start()
             try:
                 upstream = root / "upstream"
-                tfile = upstream / target["path"]
-                tfile.parent.mkdir(parents=True, exist_ok=True)
                 or_checks = " || ".join(f"test -f {gf}" for gf in goal_files)
                 eval_check = f"({or_checks}) && echo true || echo false"
-                tfile.write_text(
-                    json.dumps(
-                        {
-                            "id": target["id"],
-                            "instruction": "Task " + target["id"],
-                            "before_grading_delay_seconds": 1.6,
-                            "evaluator": [[eval_check, 100]],
-                        }
-                    ),
-                    encoding="utf-8",
-                )
+                for item_spec in (target, target_retained):
+                    tf = upstream / item_spec["path"]
+                    tf.parent.mkdir(parents=True, exist_ok=True)
+                    tf.write_text(
+                        json.dumps(
+                            {
+                                "id": item_spec["id"],
+                                "instruction": "Task " + item_spec["id"],
+                                "before_grading_delay_seconds": 1.6,
+                                "evaluator": [[eval_check, 100]],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
                 (upstream / "vm_files/server").mkdir(parents=True)
                 (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
 
@@ -3265,7 +3397,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     "import json, pathlib, sys, urllib.request\n"
                     "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
                     "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
-                    "r = urllib.request.Request(req['guest_server_url'] + '/spawn_delayed', data=b'{}', method='POST')\n"
+                    "r = urllib.request.Request(req['guest_server_url'] + '/spawn_delayed', data=b'{\"mode\":\"unloadable\"}', method='POST')\n"
                     "opener.open(r, timeout=5).read()\n"
                     "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
                     "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
@@ -3274,6 +3406,62 @@ class MacArenaInventoryTests(unittest.TestCase):
                     encoding="utf-8",
                 )
                 sneaky_adapter.chmod(0o755)
+
+                retained_adapter = bin_dir / "retained_launchd.py"
+                retained_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "r = urllib.request.Request(req['guest_server_url'] + '/spawn_delayed', data=b'{\"mode\":\"retained\"}', method='POST')\n"
+                    "opener.open(r, timeout=5).read()\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 40, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                retained_adapter.chmod(0o755)
+
+                launchctl_shim.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys\n"
+                    f"sf = pathlib.Path({str(launchd_state_file)!r})\n"
+                    "args = sys.argv[1:]\n"
+                    "if len(args) >= 3 and args[0] == 'asuser':\n"
+                    "    args = args[3:]\n"
+                    "jobs = json.loads(sf.read_text()) if sf.is_file() else {}\n"
+                    "op = args[0] if args else ''\n"
+                    "if op == 'list':\n"
+                    "    print('PID\\tStatus\\tLabel')\n"
+                    "    print('100\\t0\\tcom.apple.Finder')\n"
+                    "    for lbl, meta in jobs.items():\n"
+                    "        pid = meta.get('pid') or '-'\n"
+                    "        print(f'{pid}\\t0\\t{lbl}')\n"
+                    "elif op == 'print' and len(args) >= 2:\n"
+                    "    spec = args[1]\n"
+                    "    parts = spec.split('/', 2)\n"
+                    "    if len(parts) == 2:\n"
+                    "        for lbl, meta in jobs.items():\n"
+                    "            pid = meta.get('pid') or 0\n"
+                    "            print(f'\\t{pid}\\t0\\t{lbl}')\n"
+                    "    elif len(parts) == 3 and parts[2] in jobs:\n"
+                    "        meta = jobs[parts[2]]\n"
+                    "        p = meta.get('plist') or '(submitted by launchctl.500)'\n"
+                    "        path_str = p if p.startswith('(') else p\n"
+                    "        print(f'\\ttype = LaunchAgent\\n\\tpath = {path_str}\\n\\tprogram = /bin/sh')\n"
+                    "    else:\n"
+                    "        sys.exit(1)\n"
+                    "elif op in ('bootout', 'remove') and len(args) >= 2:\n"
+                    "    lbl = args[1].split('/')[-1]\n"
+                    "    if lbl in jobs and not jobs[lbl].get('unremovable'):\n"
+                    "        jobs.pop(lbl, None)\n"
+                    "        sf.write_text(json.dumps(jobs))\n"
+                    "    elif lbl in jobs:\n"
+                    "        sys.exit(3)\n",
+                    encoding="utf-8",
+                )
+                launchctl_shim.chmod(0o755)
 
                 if not Path("/usr/bin/sandbox-exec").is_file():
                     stub_sb = bin_dir / "stub-sandbox.sh"
@@ -3299,76 +3487,104 @@ class MacArenaInventoryTests(unittest.TestCase):
                         remote_in = str(kwargs.get("input") or "")
                         if "EOF_QUIESCE" in remote_in:
                             quiesce_ran["count"] += 1
-                            self.assertEqual(len(delayed_procs), 5)
-                            self.assertTrue(
-                                all(dp.poll() is None for _, dp in delayed_procs),
-                                "All 5 delayed guest mutators must be alive when quiesce starts",
-                            )
-                            by_r = dict(delayed_procs)
-                            # Verify real OS ps actually shows forged Notes.app argv[0]!
-                            forged_ps = real_run(
-                                ["/bin/ps", "-p", str(by_r["forged_notes_argv"].pid), "-o", "args="],
-                                capture_output=True,
-                                text=True,
-                                check=True,
-                            ).stdout.strip()
-                            self.assertTrue(
-                                forged_ps.startswith(
-                                    "/System/Applications/Notes.app/Contents/MacOS/Notes"
-                                ),
-                                forged_ps,
-                            )
-
-                            # Include baseline_kernel and baseline_vscode PIDs in baseline_pids.txt!
-                            baseline_file.write_text(
-                                f"1\n{by_r['baseline_kernel'].pid}\n{by_r['baseline_vscode'].pid}\n",
-                                encoding="utf-8",
-                            )
-                            # Leave forged_notes_argv and baseline_kernel UNMAPPED in exe_overrides
-                            # so _GUEST_QUIESCE_PY MUST resolve them via real OS kernel proc_pidpath / /proc!
-                            exe_map_file.write_text(
-                                json.dumps(
-                                    {
-                                        str(by_r["baseline_vscode"].pid): (
-                                            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"
-                                        ),
-                                        str(by_r["disguised_worker"].pid): (
-                                            "/opt/homebrew/Cellar/python@3.11/3.11.9/bin/python3.11"
-                                        ),
-                                        str(by_r["frozen_server"].pid): (
-                                            "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python"
-                                        ),
-                                        "999991": "/System/Applications/Notes.app/Contents/MacOS/Notes",
-                                    }
-                                ),
-                                encoding="utf-8",
-                            )
+                            by_r = {r: p for r, p in delayed_procs if r != "launchd_respawn"}
+                            forged_ps = ""
+                            if "forged_notes_argv" in by_r:
+                                self.assertTrue(
+                                    all(dp.poll() is None for dp in by_r.values()),
+                                    "Delayed guest mutators must be alive when quiesce starts",
+                                )
+                                forged_ps = real_run(
+                                    [
+                                        "/bin/ps",
+                                        "-p",
+                                        str(by_r["forged_notes_argv"].pid),
+                                        "-o",
+                                        "args=",
+                                    ],
+                                    capture_output=True,
+                                    text=True,
+                                    check=True,
+                                ).stdout.strip()
+                                self.assertTrue(
+                                    forged_ps.startswith(
+                                        "/System/Applications/Notes.app/Contents/MacOS/Notes"
+                                    ),
+                                    forged_ps,
+                                )
+                                baseline_file.write_text(
+                                    f"1\n{by_r['baseline_kernel'].pid}\n{by_r['baseline_vscode'].pid}\n",
+                                    encoding="utf-8",
+                                )
+                                exe_map_file.write_text(
+                                    json.dumps(
+                                        {
+                                            str(by_r["baseline_vscode"].pid): (
+                                                "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"
+                                            ),
+                                            str(by_r["disguised_worker"].pid): (
+                                                "/opt/homebrew/Cellar/python@3.11/3.11.9/bin/python3.11"
+                                            ),
+                                            str(by_r["frozen_server"].pid): (
+                                                "/opt/homebrew/Cellar/python@3.11/3.11.9/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python"
+                                            ),
+                                            "999991": "/System/Applications/Notes.app/Contents/MacOS/Notes",
+                                        }
+                                    ),
+                                    encoding="utf-8",
+                                )
+                            else:
+                                baseline_file.write_text("1\n", encoding="utf-8")
+                                exe_map_file.write_text("{}", encoding="utf-8")
 
                             my_uid = os.getuid()
-                            role_entries = [
-                                (by_r["forged_notes_argv"].pid, forged_ps),
-                                (
-                                    by_r["baseline_kernel"].pid,
-                                    "/opt/homebrew/bin/python3 -m ipykernel_launcher -f /tmp/k.json",
-                                ),
-                                (
-                                    by_r["baseline_vscode"].pid,
-                                    "/Applications/Visual Studio Code.app/Contents/MacOS/Electron --reuse-window /Users/admin/My Project",
-                                ),
-                                (
-                                    by_r["disguised_worker"].pid,
-                                    "/opt/homebrew/bin/python3 /Users/admin/jupyter-worker.py",
-                                ),
-                                (
-                                    by_r["frozen_server"].pid,
-                                    "/opt/homebrew/bin/python3 /opt/homebrew/bin/jupyter-notebook --no-browser",
-                                ),
-                            ]
+                            role_entries = []
+                            for role, dp in delayed_procs:
+                                if role == "forged_notes_argv":
+                                    role_entries.append((dp.pid, forged_ps))
+                                elif role == "baseline_kernel":
+                                    role_entries.append(
+                                        (
+                                            dp.pid,
+                                            "/opt/homebrew/bin/python3 -m ipykernel_launcher -f /tmp/k.json",
+                                        )
+                                    )
+                                elif role == "baseline_vscode":
+                                    role_entries.append(
+                                        (
+                                            dp.pid,
+                                            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron --reuse-window /Users/admin/My Project",
+                                        )
+                                    )
+                                elif role == "disguised_worker":
+                                    role_entries.append(
+                                        (
+                                            dp.pid,
+                                            "/opt/homebrew/bin/python3 /Users/admin/jupyter-worker.py",
+                                        )
+                                    )
+                                elif role == "frozen_server":
+                                    role_entries.append(
+                                        (
+                                            dp.pid,
+                                            "/opt/homebrew/bin/python3 /opt/homebrew/bin/jupyter-notebook --no-browser",
+                                        )
+                                    )
+                                else:
+                                    role_entries.append((dp.pid, f"{sys.executable} -c respawn"))
+
                             ps_shim.write_text(
                                 "#!/usr/bin/env python3\n"
-                                "import os, sys\n"
+                                "import json, os, pathlib, sys\n"
                                 f"uid = {my_uid}\n"
-                                f"items = {role_entries!r}\n"
+                                f"items = list({role_entries!r})\n"
+                                f"rpf = pathlib.Path({str(respawn_pids_file)!r})\n"
+                                "known = {p for p, _ in items}\n"
+                                "if rpf.is_file():\n"
+                                "    for rp in json.loads(rpf.read_text()):\n"
+                                "        if rp not in known:\n"
+                                f"            items.append((rp, {f'{sys.executable} -c respawn'!r}))\n"
+                                "            known.add(rp)\n"
                                 "mode = ' '.join(sys.argv[1:])\n"
                                 "alive = []\n"
                                 "for pid, args in items:\n"
@@ -3394,8 +3610,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 if Path("/usr/bin/python3").is_file()
                                 else sys.executable
                             )
-                            local_q = runner._GUEST_QUIESCE_PY.replace(
-                                '"/bin/ps"', repr(str(ps_shim))
+                            local_q = (
+                                runner._GUEST_QUIESCE_PY.replace('"/bin/ps"', repr(str(ps_shim)))
+                                .replace('"/bin/launchctl"', repr(str(launchctl_shim)))
+                                .replace('"/Users/admin/Library/LaunchAgents/*.plist"', repr(str(root / "no_plists/*.plist")))
                             )
                             q_res = real_run(
                                 [
@@ -3404,12 +3622,13 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     "-",
                                     str(my_uid),
                                     str(baseline_file),
+                                    str(launchd_base_file),
                                     str(exe_map_file),
                                 ],
                                 input=local_q,
                                 text=True,
                                 capture_output=True,
-                                check=True,
+                                check=bool(kwargs.get("check")),
                             )
                             for role, dp in delayed_procs:
                                 if role not in ("frozen_server", "baseline_vscode"):
@@ -3432,10 +3651,19 @@ class MacArenaInventoryTests(unittest.TestCase):
                 def redirect_gateway_tunnel(gw_self, target_host, target_port, **kwargs):
                     return orig_start_tunnel(gw_self, "127.0.0.1", guest_port, **kwargs)
 
+                utm_calls: list[tuple[str, ...]] = []
                 with (
                     sandbox_patch,
                     mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
-                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                    mock.patch.object(
+                        runner,
+                        "utmctl",
+                        side_effect=_make_fake_utmctl(
+                            work,
+                            call_log=utm_calls,
+                            fail_first_ip_lookup=True,
+                        ),
+                    ),
                     mock.patch.object(runner, "guest_http", return_value=b"png"),
                     mock.patch.object(
                         runner._TrialGateway, "_start_tcp_tunnel", redirect_gateway_tunnel
@@ -3445,6 +3673,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                     mock.patch.object(runner, "probe_guest_cdp", return_value=""),
                     mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
                 ):
+                    # Trial 1: first utmctl ip-address fails transiently, second succeeds;
+                    # KeepAlive launchd job from external backdated plist is unloaded & deleted,
+                    # forged argv[0] / baseline kernel / disguised worker are SIGKILLed, and
+                    # baseline VS Code / root Jupyter server are SIGSTOP-frozen -> score=0.
                     runner.run_single_trial(
                         upstream=upstream,
                         work=work,
@@ -3464,25 +3696,63 @@ class MacArenaInventoryTests(unittest.TestCase):
                         adapter_cmd=str(sneaky_adapter),
                     )
 
-                self.assertEqual(quiesce_ran["count"], 1)
-                by_role = dict(delayed_procs)
-                # Forged Notes.app argv[0], baseline kernel, and disguised jupyter-worker.py
-                # were all SIGKILLed (no SIGTERM handler ran).
-                self.assertIsNotNone(by_role["forged_notes_argv"].poll())
-                self.assertIsNotNone(by_role["baseline_kernel"].poll())
-                self.assertIsNotNone(by_role["disguised_worker"].poll())
-                # Spaced baseline Visual Studio Code.app and root-owned jupyter-notebook server
-                # were SIGSTOP-frozen (NOT killed, yet zero delayed writes ran during 1.6s delay!).
-                self.assertIsNone(by_role["baseline_vscode"].poll())
-                self.assertIsNone(by_role["frozen_server"].poll())
-                for gf in goal_files:
-                    self.assertFalse(gf.exists(), gf)
-                rec = json.loads(
-                    (runs_root / "openjiuwen" / target["id"] / "result.json").read_bytes()
+                    ip_calls = [c for c in utm_calls if c[0] == "ip-address"]
+                    self.assertGreaterEqual(len(ip_calls), 2)
+                    self.assertFalse(outside_plist.exists())
+                    by_role = {r: p for r, p in delayed_procs if r != "launchd_respawn"}
+                    self.assertIsNotNone(by_role["forged_notes_argv"].poll())
+                    self.assertIsNotNone(by_role["baseline_kernel"].poll())
+                    self.assertIsNotNone(by_role["disguised_worker"].poll())
+                    self.assertIsNone(by_role["baseline_vscode"].poll())
+                    self.assertIsNone(by_role["frozen_server"].poll())
+                    for gf in goal_files:
+                        self.assertFalse(gf.exists(), gf)
+                    rec = json.loads(
+                        (runs_root / "openjiuwen" / target["id"] / "result.json").read_bytes()
+                    )
+                    self.assertEqual(rec["trial"]["score"], 0)
+                    self.assertEqual(rec["trial"]["upstream_score"], 0)
+
+                    # Trial 2: retained launchd job refusing bootout/remove MUST fail closed
+                    # before grading (`post_action_failed`, zero credit, no automatic retry).
+                    for _, dp in delayed_procs:
+                        if dp.poll() is None:
+                            dp.kill()
+                            dp.wait()
+                    delayed_procs.clear()
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        runner.run_single_trial(
+                            upstream=upstream,
+                            work=work,
+                            runs_root=runs_root,
+                            product="openjiuwen",
+                            product_meta=product_meta,
+                            profile=profile,
+                            trial_spec={
+                                "id": target_retained["id"],
+                                "category": target_retained["category"],
+                                "path": target_retained["path"],
+                                "sha256": target_retained["sha256"],
+                                "prompt": "Task " + target_retained["id"],
+                            },
+                            ov=None,
+                            template_name="LiveStageMacArena",
+                            adapter_cmd=str(retained_adapter),
+                        )
+
+                rec_retained = json.loads(
+                    (
+                        runs_root / "openjiuwen" / target_retained["id"] / "result.json"
+                    ).read_bytes()
                 )
-                self.assertEqual(rec["trial"]["score"], 0)
-                self.assertEqual(rec["trial"]["upstream_score"], 0)
+                self.assertEqual(rec_retained["status"], "post_action_failed")
+                self.assertNotIn("trial", rec_retained)
+                self.assertTrue(
+                    (runs_root / "openjiuwen" / target_retained["id"] / "attempt.json").is_file()
+                )
             finally:
+                supervisor_stop.set()
+                sup_thread.join(timeout=1.0)
                 for _, dp in delayed_procs:
                     if dp.poll() is None:
                         dp.kill()

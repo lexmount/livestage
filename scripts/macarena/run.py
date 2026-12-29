@@ -978,9 +978,15 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
         "dseditgroup -o edit -d admin -t user wheel 2>/dev/null || true\n"
         'RAND_PW=$(head -c 32 /dev/urandom | base64 | tr -d "\\n")\n'
         'dscl . -passwd /Users/admin "$RAND_PW" 2>/dev/null || true\n'
+        "ADMIN_UID=$(/usr/bin/id -u admin)\n"
         "/bin/ps -axo pid= > /var/root/.livestage-baseline-pids\n"
+        "{\n"
+        '  /bin/launchctl asuser "$ADMIN_UID" /bin/launchctl list 2>/dev/null | awk \'NR>1 && NF>=3 {print $3}\'\n'
+        '  /bin/launchctl print "gui/$ADMIN_UID" 2>/dev/null | awk \'/^[[:space:]]+(-|[0-9]+)[[:space:]]+-?[0-9]+[[:space:]]+/ {print $3}\'\n'
+        '  /bin/launchctl print "user/$ADMIN_UID" 2>/dev/null | awk \'/^[[:space:]]+(-|[0-9]+)[[:space:]]+-?[0-9]+[[:space:]]+/ {print $3}\'\n'
+        "} | sort -u > /var/root/.livestage-baseline-launchd || true\n"
         "/usr/bin/touch /var/root/.livestage-trial-start\n"
-        "chmod 600 /var/root/.livestage-baseline-pids /var/root/.livestage-trial-start\n"
+        "chmod 600 /var/root/.livestage-baseline-pids /var/root/.livestage-baseline-launchd /var/root/.livestage-trial-start\n"
     )
     subprocess.run(
         [
@@ -1224,12 +1230,49 @@ def should_quiesce_guest_process(
     )
 
 
+def should_unload_guest_launchd_job(
+    label: str,
+    print_output: str,
+    *,
+    baseline_labels: set[str],
+) -> bool:
+    """Return True if a user launchd job was registered by the trial and must be unloaded."""
+    lbl = label.strip()
+    if not lbl:
+        return False
+    low_lbl = lbl.lower()
+    if "vm_files" in low_lbl or "ui-harness" in low_lbl or "vm_files" in print_output:
+        return True
+    if lbl in baseline_labels:
+        return False
+    # Only genuine GUI apps launched via macOS LaunchServices/runningboardd (no user plist, no
+    # KeepAlive/StartInterval respawn policy, and non-script-host .app program) may remain loaded.
+    if (
+        lbl.startswith("application.")
+        and "managed_by = com.apple.runningboard" in print_output
+        and "path = (submitted by runningboardd." in print_output
+    ):
+        prog = ""
+        for raw_line in print_output.splitlines():
+            s = raw_line.strip()
+            if s.startswith("program = "):
+                prog = _normalize_verified_exe_path(s[len("program = ") :])
+                break
+        if (
+            prog.startswith(("/Applications/", "/System/Applications/", *_VERIFIED_APPLE_KEEP_APPS))
+            and not any(marker in prog for marker in _EXECUTION_HOST_MARKERS)
+        ):
+            return False
+    return True
+
+
 _GUEST_QUIESCE_PY = """
-import ctypes, json, os, shlex, signal, subprocess, sys, time
+import ctypes, glob, json, os, re, shlex, signal, subprocess, sys, time
 
 target_uid = int(sys.argv[1])
 baseline_path = sys.argv[2] if len(sys.argv) > 2 else "/var/root/.livestage-baseline-pids"
-exe_map_path = sys.argv[3] if len(sys.argv) > 3 else ""
+launchd_base_path = sys.argv[3] if len(sys.argv) > 3 else "/var/root/.livestage-baseline-launchd"
+exe_map_path = sys.argv[4] if len(sys.argv) > 4 else ""
 baseline = set()
 if os.path.isfile(baseline_path):
     with open(baseline_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -1237,6 +1280,13 @@ if os.path.isfile(baseline_path):
             s = line.strip()
             if s.isdigit():
                 baseline.add(int(s))
+baseline_launchd = set()
+if os.path.isfile(launchd_base_path):
+    with open(launchd_base_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            s = line.strip()
+            if s:
+                baseline_launchd.add(s)
 exe_overrides = {}
 if exe_map_path and os.path.isfile(exe_map_path):
     with open(exe_map_path, "r", encoding="utf-8") as fh:
@@ -1323,6 +1373,14 @@ INTERP_PREFIXES = ("python", "ruby", "perl", "php", "lua", "node", "deno", "bun"
 ROOT_JUPYTER_BINS = ("jupyter", "jupyter-notebook", "jupyter-lab", "jupyter-server")
 ROOT_BIN_PREFIXES = ("/opt/homebrew/", "/usr/local/")
 ROOT_INTERP_PREFIXES = ("/opt/homebrew/", "/usr/local/", "/Library/")
+SYSTEM_PLIST_PREFIXES = (
+    "/System/",
+    "/Library/LaunchAgents/",
+    "/Library/LaunchDaemons/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+)
 
 def classify(pid, ppid, exe_path, args, killed_parents):
     if ppid in killed_parents:
@@ -1380,10 +1438,114 @@ def classify(pid, ppid, exe_path, args, killed_parents):
         return "keep"
     return "kill"
 
+def list_user_launchd_labels():
+    labels = set()
+    r_list = subprocess.run(
+        ["/bin/launchctl", "asuser", str(target_uid), "/bin/launchctl", "list"],
+        capture_output=True,
+        text=True,
+    )
+    if r_list.returncode == 0:
+        for line in r_list.stdout.splitlines()[1:]:
+            cols = line.split("\\t", 2)
+            if len(cols) == 3 and cols[2].strip():
+                labels.add(cols[2].strip())
+            else:
+                sp = line.split(None, 2)
+                if len(sp) == 3 and sp[2].strip():
+                    labels.add(sp[2].strip())
+    svc_row = re.compile(r"^\\s*(?:-|[0-9]+)\\s+-?[0-9]+\\s+(\\S+)\\s*$")
+    for dom in ("gui/%d" % target_uid, "user/%d" % target_uid):
+        r_dom = subprocess.run(["/bin/launchctl", "print", dom], capture_output=True, text=True)
+        if r_dom.returncode == 0:
+            for line in r_dom.stdout.splitlines():
+                m = svc_row.match(line)
+                if m:
+                    labels.add(m.group(1))
+    return labels
+
+def inspect_launchd_label(label):
+    chunks = []
+    for dom in ("gui/%d/%s" % (target_uid, label), "user/%d/%s" % (target_uid, label)):
+        r = subprocess.run(["/bin/launchctl", "print", dom], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout:
+            chunks.append(r.stdout)
+    return "\\n".join(chunks)
+
+def should_unload_job(label, info):
+    lbl = label.strip()
+    if not lbl:
+        return False
+    low = lbl.lower()
+    if "vm_files" in low or "ui-harness" in low or "vm_files" in info:
+        return True
+    if lbl in baseline_launchd:
+        return False
+    if (
+        lbl.startswith("application.")
+        and "managed_by = com.apple.runningboard" in info
+        and "path = (submitted by runningboardd." in info
+    ):
+        prog = ""
+        for raw_line in info.splitlines():
+            s = raw_line.strip()
+            if s.startswith("program = "):
+                prog = normalize_exe(s[len("program = "):])
+                break
+        if (
+            (
+                prog.startswith("/Applications/")
+                or prog.startswith("/System/Applications/")
+                or prog.startswith(VERIFIED_APPLE_KEEP_APPS)
+            )
+            and not any(m in prog for m in EXEC_HOSTS)
+        ):
+            return False
+    return True
+
+def find_trial_launchd_jobs():
+    found = []
+    for lbl in sorted(list_user_launchd_labels()):
+        info = inspect_launchd_label(lbl)
+        if should_unload_job(lbl, info):
+            found.append((lbl, info))
+    return found
+
+def unload_and_verify_launchd():
+    for p in glob.glob("/Users/admin/Library/LaunchAgents/*.plist"):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    for lbl, info in find_trial_launchd_jobs():
+        plist_paths = []
+        for raw_line in info.splitlines():
+            s = raw_line.strip()
+            if s.startswith("path = /"):
+                cand = s[len("path = "):].strip()
+                if not cand.startswith(SYSTEM_PLIST_PREFIXES):
+                    plist_paths.append(cand)
+        for dom in ("gui/%d/%s" % (target_uid, lbl), "user/%d/%s" % (target_uid, lbl)):
+            subprocess.run(["/bin/launchctl", "bootout", dom], capture_output=True)
+        subprocess.run(
+            ["/bin/launchctl", "asuser", str(target_uid), "/bin/launchctl", "remove", lbl],
+            capture_output=True,
+        )
+        for cand in plist_paths:
+            try:
+                os.unlink(cand)
+            except OSError:
+                pass
+    remaining = [lbl for lbl, _ in find_trial_launchd_jobs()]
+    if remaining:
+        sys.stderr.write("Retained trial launchd job(s) refused to unload: %s\\n" % ", ".join(remaining))
+        sys.exit(1)
+
 me = os.getpid()
 killed = set()
 frozen = set()
-for _ in range(3):
+
+def sweep_processes(kill_now):
     ids_out = subprocess.check_output(["/bin/ps", "-axo", "uid=,pid=,ppid="], text=True)
     args_out = subprocess.check_output(["/bin/ps", "-axo", "pid=,args="], text=True)
     args_by_pid = {}
@@ -1411,7 +1573,8 @@ for _ in range(3):
         act = classify(pid, ppid, exe_path, args, killed)
         if act == "kill":
             to_kill.append(pid)
-            killed.add(pid)
+            if kill_now:
+                killed.add(pid)
         elif act == "freeze" and pid not in frozen:
             to_freeze.append(pid)
             frozen.add(pid)
@@ -1420,34 +1583,36 @@ for _ in range(3):
             os.kill(pid, signal.SIGSTOP)
         except OSError:
             pass
-    for pid in to_kill:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-    if not to_kill:
+    if kill_now:
+        for pid in to_kill:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    return len(to_kill)
+
+# 1) Freeze all active processes first so none can register new launchd jobs during unload.
+sweep_processes(kill_now=False)
+# 2) Unload all trial-registered launchd jobs (regardless of plist path/mtime) and fail closed
+#    if any non-exempt registration remains loaded.
+unload_and_verify_launchd()
+# 3) SIGSTOP + SIGKILL all trial workers/kernels/shells across sweeps, then re-verify launchd.
+for _ in range(3):
+    if sweep_processes(kill_now=True) == 0:
         break
     time.sleep(0.1)
+unload_and_verify_launchd()
 """.strip()
 
 
 def quiesce_guest_trial(ip: str, grader_key: Path, timeout: float = 30.0) -> None:
-    """Stop active admin SSH/server sessions and detached trial commands before grading."""
+    """Stop active admin SSH/server sessions, launchd jobs, and trial commands before grading."""
     quiesce_script = (
         "set -eu\n"
         "rm -f /Users/admin/.ssh/authorized_keys\n"
         "/usr/bin/crontab -u admin -r 2>/dev/null || true\n"
         "ADMIN_UID=$(/usr/bin/id -u admin)\n"
-        "if [ -f /var/root/.livestage-trial-start ] && [ -d /Users/admin/Library/LaunchAgents ]; then\n"
-        "  for plist in /Users/admin/Library/LaunchAgents/*.plist; do\n"
-        '    [ -e "$plist" ] || continue\n'
-        '    if [ "$plist" -nt /var/root/.livestage-trial-start ]; then\n'
-        '      /bin/launchctl bootout "gui/$ADMIN_UID" "$plist" 2>/dev/null || true\n'
-        '      rm -f "$plist"\n'
-        "    fi\n"
-        "  done\n"
-        "fi\n"
-        '/usr/bin/python3 -I - "$ADMIN_UID" /var/root/.livestage-baseline-pids <<\'EOF_QUIESCE\'\n'
+        '/usr/bin/python3 -I - "$ADMIN_UID" /var/root/.livestage-baseline-pids /var/root/.livestage-baseline-launchd <<\'EOF_QUIESCE\'\n'
         f"{_GUEST_QUIESCE_PY}\n"
         "EOF_QUIESCE\n"
     )
@@ -2582,7 +2747,10 @@ def run_single_trial(
                 utmctl("start", clone_uuid)
 
             for _ in range(60):
-                candidate = utmctl("ip-address", clone_uuid).splitlines()
+                try:
+                    candidate = utmctl("ip-address", clone_uuid).splitlines()
+                except subprocess.CalledProcessError:
+                    candidate = []
                 if candidate and re.fullmatch(
                     r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", candidate[0].strip()
                 ):
