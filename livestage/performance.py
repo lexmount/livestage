@@ -146,6 +146,8 @@ COST = (
 
 
 def render(data, t):
+    from html import escape as esc
+
     from .paired import table
 
     measurements = timings(data)
@@ -157,7 +159,7 @@ def render(data, t):
         for label, d in record["times"].items():
             rows.append(
                 [
-                    product_labels.get(key, key.capitalize()),
+                    esc(product_labels.get(key, key.capitalize())),
                     t(*LABELS[label]),
                     d["n"],
                     d["medianMs"] if d["n"] else "—",
@@ -177,7 +179,7 @@ def render(data, t):
     )
     if data.get("edition") == "macarena-1":
         bills = [
-            f"{product_labels[k]} ${rec['costUsd']:.2f} ({rec['usage']['tools']} "
+            f"{esc(product_labels[k])} ${rec['costUsd']:.2f} ({rec['usage']['tools']} "
             + t("actions", "次桌面调用")
             + ")"
             for k, rec in measurements.items()

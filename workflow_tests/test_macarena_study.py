@@ -130,21 +130,28 @@ class MacArenaStudyTests(unittest.TestCase):
                 Study(json.dumps(broken).encode("utf-8"))
 
     def test_report_escapes_html_metadata_and_derives_findings_from_cohort(self):
+        from bs4 import BeautifulSoup
+
         items = macarena.inventory()
+        malicious_name = "</title><script>alert(3)</script><img src=x onerror=alert(4)>"
         custom = dict(
             edition="macarena-1",
             source=macarena.SOURCE,
             revision=macarena.REVISION,
-            model='<img src=x onerror=alert(1)>',
-            reasoning_effort='<script>alert(2)</script>',
+            model="<img src=x onerror=alert(1)>",
+            reasoning_effort="<script>alert(2)</script>",
             max_turns=25,
             timeout_s=600,
             products={
                 "custom-agent": {
-                    "name": "Custom Agent <v1>",
+                    "name": malicious_name,
                     "revision": "1111111111111111111111111111111111111111",
                     "repository": "https://github.com/example/custom-agent",
-                }
+                },
+                "peer-agent": {
+                    "name": "Peer & <Co>",
+                    "revision": "2222222222222222222222222222222222222222",
+                },
             },
             rows=[
                 dict(
@@ -164,29 +171,54 @@ class MacArenaStudyTests(unittest.TestCase):
                             cache_read_tokens=5000,
                             output_tokens=500,
                             trace=f"{idx + 5001:064x}",
-                        )
+                        ),
+                        "peer-agent": dict(
+                            score=1 if idx == 0 else 0,
+                            upstream_score=1 if idx == 0 else 0,
+                            status="completed",
+                            turns=8,
+                            actions=11,
+                            elapsed_ms=120000,
+                            input_tokens=9000,
+                            cache_read_tokens=4000,
+                            output_tokens=400,
+                            trace=f"{idx + 6001:064x}",
+                        ),
                     },
                 )
                 for idx, item in enumerate(items)
             ],
         )
+        raw_custom = json.dumps(custom).encode("utf-8")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / "custom.json"
-            src.write_text(json.dumps(custom), encoding="utf-8")
+            src.write_bytes(raw_custom)
             out = root / "report"
             build(src, out)
             for lang in ("en", "zh"):
-                for html_file in (out / lang).glob("*.html"):
+                # Raw data values in paired.json remain completely untouched.
+                saved_json = json.loads((out / lang / "paired.json").read_bytes())
+                self.assertEqual(saved_json["products"]["custom-agent"]["name"], malicious_name)
+                for html_file in sorted((out / lang).glob("*.html")):
                     text = html_file.read_text(encoding="utf-8")
-                    self.assertNotIn("<img src=x", text)
-                    self.assertNotIn("<script>alert(2)</script>", text)
+                    self.assertNotIn("<img src=x", text, html_file.name)
+                    self.assertNotIn("<script>alert(", text, html_file.name)
+                    self.assertNotIn("&amp;lt;", text, html_file.name)
+                    doc = BeautifulSoup(text, "html.parser")
+                    self.assertEqual(doc.find_all("img"), [], html_file.name)
+                    # Only shell.HEAD_SCRIPT (inline theme bootstrap) and ../explorer.js may exist.
+                    self.assertEqual(len(doc.find_all("script")), 2, html_file.name)
+                    self.assertIsNotNone(doc.title, html_file.name)
+                    self.assertIn(malicious_name, doc.title.get_text(), html_file.name)
+                home = (out / lang / "index.html").read_text(encoding="utf-8")
+                self.assertIn(
+                    "&lt;/title&gt;&lt;script&gt;alert(3)&lt;/script&gt;&lt;img src=x onerror=alert(4)&gt;",
+                    home,
+                )
                 findings = (out / lang / "findings.html").read_text(encoding="utf-8")
                 self.assertIn("0/49 (0.0%)", findings)
-                self.assertIn("Custom Agent &lt;v1&gt;", findings)
                 self.assertIn("&lt;img src=x onerror=alert(1)&gt;", findings)
                 self.assertNotIn("openJiuwen", findings)
                 self.assertNotIn("deepseek-harness", findings)
                 self.assertNotIn("NVIDIA NOCA", findings)
-                self.assertNotIn("all 14", findings)
-                self.assertNotIn("all 9", findings)

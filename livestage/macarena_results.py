@@ -257,7 +257,7 @@ def _task_explorer(rows, t):
         )
     return explorer.same_task_explorer(
         "macarena-pairs",
-        [explorer.Participant(pid, label) for pid, label in names.items()],
+        [explorer.Participant(pid, esc(label)) for pid, label in names.items()],
         tasks,
         baseline=baseline,
         labels=labels,
@@ -363,7 +363,9 @@ def sections(rows, t, digest):
 
     overall_bars = charts.ranked_bars(
         [
-            charts.Bar.rate(names[pid], sum(r["runs"][pid]["score"] for r in rows), total, "tasks.html")
+            charts.Bar.rate(
+                esc(names[pid]), sum(r["runs"][pid]["score"] for r in rows), total, "tasks.html"
+            )
             for pid in pids
         ],
         title=t("Full credit across 49 native macOS tasks", "49 道 macOS 原生任务满分通过率"),
@@ -407,7 +409,7 @@ def sections(rows, t, digest):
         + "</p>"
     )
     cat_table = table(
-        [t("Category", "任务类别"), t("Tasks", "题数"), *[esc(names[p]) for p in pids]],
+        [t("Category", "任务类别"), t("Tasks", "题数"), *[names[p] for p in pids]],
         [
             [
                 f'<a href="data.html#{key}">{esc(label)}</a>',
@@ -554,7 +556,7 @@ def sections(rows, t, digest):
             "<h2>"
             + t("Pass rate by turn budget", "不同回合上限下的通过率")
             + "</h2>"
-            + table([t("Turn cap", "回合上限"), *[esc(names[p]) for p in pids]], curve_rows)
+            + table([t("Turn cap", "回合上限"), *[names[p] for p in pids]], curve_rows)
         ),
         "findings": findings_summary + findings_diag,
         "notes": disclosure,
@@ -573,7 +575,7 @@ def sections(rows, t, digest):
         "inventory": "".join(
             f'<h2 id="{key}">{esc(label)} · {len(items)}</h2>'
             + table(
-                [t("Task", "任务"), *[esc(names[p]) for p in pids]],
+                [t("Task", "任务"), *[names[p] for p in pids]],
                 [[link(r), *[r["runs"][p]["score"] for p in pids]] for r in items],
             )
             for key, label, items in groups
@@ -635,7 +637,7 @@ def sections(rows, t, digest):
     statuses = {p: Counter(r["runs"][p]["status"] for r in rows) for p in pids}
     all_st = sorted(set().union(*statuses.values()))
     status_table = table(
-        [t("Exit status", "结束状态"), *[esc(names[p]) for p in pids]],
+        [t("Exit status", "结束状态"), *[names[p] for p in pids]],
         [[esc(st), *[statuses[p][st] for p in pids]] for st in all_st],
     )
     yield {

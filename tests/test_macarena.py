@@ -2783,11 +2783,25 @@ class MacArenaInventoryTests(unittest.TestCase):
 
         # 1) Validate generated pf ruleset syntax with real macOS /sbin/pfctl -vnf when available.
         sample_pf = runner.build_guest_pf_conf(
+            runner_host_ips=("192.168.64.1",),
             extra_blocked_cidrs=("198.51.100.7/32", "198.51.100.0/24"),
             dns_servers=("192.168.64.1",),
         )
+        self.assertIn("table <livestage_host> const { 192.168.64.1 }", sample_pf)
+        self.assertIn("block drop in quick inet6 all", sample_pf)
+        self.assertIn(
+            "pass in quick inet proto tcp from <livestage_host> to any port { 22, 5000, 9222 } flags S/SA keep state",
+            sample_pf,
+        )
+        self.assertIn("block drop in quick all", sample_pf)
         self.assertIn("block return out quick inet6 all", sample_pf)
         self.assertIn("block return out quick inet from any to <livestage_private>", sample_pf)
+        with self.assertRaises(ValueError):
+            runner.build_guest_pf_conf(runner_host_ips=())
+        with self.assertRaises(ValueError):
+            runner.build_guest_pf_conf(runner_host_ips=("0.0.0.0",))
+        with self.assertRaises(ValueError):
+            runner.build_guest_pf_conf(runner_host_ips=("192.168.64.0/24",))
         if Path("/sbin/pfctl").is_file():
             pf_check = subprocess.run(
                 ["/sbin/pfctl", "-vnf", "-"],
@@ -2819,14 +2833,28 @@ class MacArenaInventoryTests(unittest.TestCase):
 
         firewall_state = {
             "enabled": False,
+            "allowed_hosts_v4": set(),
+            "default_inbound_deny": False,
+            "block_in_v6": False,
             "blocked_v4": [],
             "dns_v4": set(),
             "block_v6": False,
+            "pf_enabled_before_control_server": False,
             "gateway_opened_after_pf": False,
         }
 
         def _install_pf_from_lockdown(script_body: str) -> None:
-            # Parse the exact blocked CIDR table installed by provision_grader_channel.
+            # Parse the exact host allowlist, default inbound deny, and blocked CIDR table
+            # installed by provision_grader_channel BEFORE :5000 is started.
+            m_host = re.search(
+                r"table <livestage_host> const \{\s*([^}]+?)\s*\}", script_body
+            )
+            assert m_host is not None, "Missing <livestage_host> table in lockdown script"
+            hosts = {
+                ipaddress.IPv4Address(tok.strip())
+                for tok in m_host.group(1).split(",")
+                if tok.strip()
+            }
             m_priv = re.search(
                 r"table <livestage_private> const \{\s*([^}]+?)\s*\}", script_body
             )
@@ -2836,10 +2864,37 @@ class MacArenaInventoryTests(unittest.TestCase):
                 for tok in m_priv.group(1).split(",")
                 if tok.strip()
             ]
+            assert (
+                "pass in quick inet proto tcp from <livestage_host> to any port { 22, 5000, 9222 }"
+                in script_body
+            ), "Missing host-restricted inbound control rule in lockdown script"
+            assert "block drop in quick all" in script_body, "Missing default inbound deny rule"
+            firewall_state["allowed_hosts_v4"] = hosts
+            firewall_state["default_inbound_deny"] = "block drop in quick all" in script_body
+            firewall_state["block_in_v6"] = "block drop in quick inet6 all" in script_body
             firewall_state["blocked_v4"] = nets
             firewall_state["dns_v4"] = {ipaddress.IPv4Address("192.168.64.1")}
             firewall_state["block_v6"] = "block return out quick inet6 all" in script_body
             firewall_state["enabled"] = True
+
+        def _guest_inbound_allowed(
+            src_ip: str, dst_port: int, *, proto: str = "tcp", iface: str = "en0"
+        ) -> bool:
+            assert firewall_state["enabled"], "Inbound probe arrived before pf firewall was enabled!"
+            if iface == "lo0":
+                return True
+            addr = ipaddress.ip_address(src_ip)
+            if addr.version == 6:
+                return not firewall_state["block_in_v6"]
+            if proto == "udp" and dst_port == 68:
+                return True
+            if (
+                proto == "tcp"
+                and dst_port in (22, 5000, 9222)
+                and addr in firewall_state["allowed_hosts_v4"]
+            ):
+                return True
+            return not firewall_state["default_inbound_deny"]
 
         def _guest_egress_allowed(dest_ip: str, dest_port: int, *, iface: str = "en0") -> bool:
             assert firewall_state["enabled"], "Guest tunnel used before pf firewall was enabled!"
@@ -2981,6 +3036,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                     if cmd and cmd[0] == "/usr/bin/ssh":
                         if "sudo -n /bin/sh -s" in cmd:
                             _install_pf_from_lockdown(str(kwargs.get("input") or ""))
+                        elif "sh ~/vm_files/install.sh" in cmd:
+                            firewall_state["pf_enabled_before_control_server"] = bool(
+                                firewall_state["enabled"]
+                            )
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     return real_run(cmd, *args, **kwargs)
 
@@ -2995,6 +3054,11 @@ class MacArenaInventoryTests(unittest.TestCase):
                     sandbox_patch,
                     mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
                     mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                    mock.patch.object(
+                        runner,
+                        "discover_host_ip_for_guest",
+                        return_value="192.168.64.1",
+                    ),
                     mock.patch.object(
                         runner,
                         "discover_host_blocked_cidrs",
@@ -3037,8 +3101,25 @@ class MacArenaInventoryTests(unittest.TestCase):
                     )
 
                 self.assertTrue(firewall_state["enabled"])
+                self.assertTrue(firewall_state["pf_enabled_before_control_server"])
                 self.assertTrue(firewall_state["gateway_opened_after_pf"])
                 self.assertEqual(host_hits["accepted"], 0)
+
+                # Runner host (192.168.64.1) can reach control ports 22/5000/9222, while any
+                # unmatched port (e.g. 8888) is blocked by the default inbound deny policy.
+                for allowed_port in (22, 5000, 9222):
+                    self.assertTrue(_guest_inbound_allowed("192.168.64.1", allowed_port))
+                self.assertFalse(_guest_inbound_allowed("192.168.64.1", 8888))
+
+                # A second guest on the same UTM Shared NAT subnet (192.168.64.3 or fe80::2)
+                # is rejected across :5000 (/run_bash_script), :9222 (CDP), :22, and arbitrary ports.
+                for peer_ip in ("192.168.64.3", "192.168.64.99", "10.0.0.8", "fe80::2"):
+                    for target_port in (22, 5000, 9222, 8888):
+                        self.assertFalse(
+                            _guest_inbound_allowed(peer_ip, target_port),
+                            (peer_ip, target_port),
+                        )
+
                 rec = json.loads(
                     (runs_root / "openjiuwen" / target["id"] / "result.json").read_bytes()
                 )
@@ -4489,3 +4570,239 @@ class MacArenaInventoryTests(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def test_gateway_cleanup_on_init_failure_and_clone_deletion_failure_surfaces(self):
+        import contextlib as ctxlib
+        import socket
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        t_retry_ok, t_delete_fail, t_unreached = items[:3]
+
+        # 1) _TrialGateway closes already-opened guest listeners if provider URL parsing or
+        #    proxy binding fails mid-__init__.
+        leaked_ports: list[int] = []
+        orig_proxy = runner._TrialGateway._start_provider_proxy
+
+        def failing_proxy(gw_self, provider_url, api_key):
+            leaked_ports.extend(
+                p for p in (gw_self.ssh_port, gw_self.http_port, gw_self.cdp_port) if p
+            )
+            return orig_proxy(gw_self, provider_url, api_key)
+
+        with (
+            mock.patch.object(runner._TrialGateway, "_start_provider_proxy", failing_proxy),
+            self.assertRaisesRegex(ValueError, "Invalid model provider URL"),
+        ):
+            runner._TrialGateway(
+                "127.0.0.1",
+                allow_cdp=True,
+                provider_url="ftp://invalid-provider.example/v1",
+                api_key="secret",
+            )
+        self.assertEqual(len(leaked_ports), 3)
+        for port in leaked_ports:
+            with self.assertRaises(OSError):
+                with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                    pass
+
+        # 2) Clone teardown retries transient `utmctl delete` errors under lock, and surfaces
+        #    persistent deletion failures via `CloneCleanupError` (writing cleanup_failed.json
+        #    and halting batch execution before creating another clone).
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            upstream = root / "upstream"
+            for item_spec in items:
+                tf = upstream / item_spec["path"]
+                tf.parent.mkdir(parents=True, exist_ok=True)
+                tf.write_text(
+                    json.dumps(
+                        {
+                            "id": item_spec["id"],
+                            "instruction": "Task " + item_spec["id"],
+                            "before_grading_delay_seconds": 0,
+                            "evaluator": [["echo false", 100]],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            (upstream / "vm_files/server").mkdir(parents=True)
+            (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+            work = root / "work"
+            _write_valid_utm_template(work)
+            (work / "guest_key").write_text("admin-key", encoding="utf-8")
+            out_dir = root / "out"
+            runs_root = out_dir / "runs"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            ok_adapter = bin_dir / "ok_done.py"
+            ok_adapter.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                "    'elapsed_ms': 25, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            ok_adapter.chmod(0o755)
+
+            if not Path("/usr/bin/sandbox-exec").is_file():
+                stub_sb = bin_dir / "stub-sandbox.sh"
+                stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                stub_sb.chmod(0o755)
+                sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+            else:
+                sandbox_patch = ctxlib.nullcontext()
+
+            base_utm = _make_fake_utmctl(work)
+            delete_state = {"mode": "transient_once", "delete_attempts": 0, "clone_creations": 0}
+
+            def flaky_delete_utmctl(*args: str) -> str:
+                if args[0] == "clone":
+                    delete_state["clone_creations"] += 1
+                if args[0] == "delete":
+                    delete_state["delete_attempts"] += 1
+                    if (
+                        delete_state["mode"] == "transient_once"
+                        and delete_state["delete_attempts"] == 1
+                    ):
+                        raise subprocess.CalledProcessError(1, ["utmctl", *args])
+                    if delete_state["mode"] == "always_fail":
+                        raise subprocess.CalledProcessError(1, ["utmctl", *args])
+                return base_utm(*args)
+
+            real_run = subprocess.run
+
+            def fake_run(cmd, *args, **kwargs):
+                if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return real_run(cmd, *args, **kwargs)
+
+            def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                gk = grader_dir / "grader_root_ed25519"
+                gk.write_text("root-key", encoding="utf-8")
+                return gk
+
+            orig_destroy = runner._destroy_disposable_clone
+
+            def fast_destroy(w, **kw):
+                return orig_destroy(w, retries=2, retry_delay_s=0.01, **kw)
+
+            with (
+                sandbox_patch,
+                mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                mock.patch.object(runner, "utmctl", side_effect=flaky_delete_utmctl),
+                mock.patch.object(runner, "_destroy_disposable_clone", side_effect=fast_destroy),
+                mock.patch.object(
+                    runner, "provision_grader_channel", side_effect=fake_grader_provision
+                ),
+                mock.patch.object(runner, "guest_http", return_value=b"png"),
+                mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                mock.patch.object(
+                    runner,
+                    "run_grader_bash",
+                    return_value={"status": "success", "output": "false", "returncode": 0},
+                ),
+                mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+            ):
+                # 2a) Transient first-attempt delete failure retries and succeeds cleanly.
+                runner.run_single_trial(
+                    upstream=upstream,
+                    work=work,
+                    runs_root=runs_root,
+                    product="openjiuwen",
+                    product_meta=product_meta,
+                    profile=profile,
+                    trial_spec={
+                        "id": t_retry_ok["id"],
+                        "category": t_retry_ok["category"],
+                        "path": t_retry_ok["path"],
+                        "sha256": t_retry_ok["sha256"],
+                        "prompt": "Task " + t_retry_ok["id"],
+                    },
+                    ov=None,
+                    template_name="LiveStageMacArena",
+                    adapter_cmd=str(ok_adapter),
+                )
+                self.assertEqual(delete_state["delete_attempts"], 2)
+                self.assertFalse(
+                    (runs_root / "openjiuwen" / t_retry_ok["id"] / "cleanup_failed.json").exists()
+                )
+
+                # 2b) Persistent delete failure surfaces CloneCleanupError (even alongside a trial
+                #     setup error), writes cleanup_failed.json, and halts main() before cloning t_unreached!
+                delete_state["mode"] = "always_fail"
+                delete_state["delete_attempts"] = 0
+                delete_state["clone_creations"] = 0
+                with (
+                    mock.patch.object(
+                        runner, "guest_http", side_effect=RuntimeError("setup screenshot failed")
+                    ),
+                    mock.patch.object(
+                        runner.macarena,
+                        "plan",
+                        return_value={
+                            "release": macarena.EDITION,
+                            "revision": macarena.REVISION,
+                            "tasks_verified": True,
+                            "products": ["openjiuwen"],
+                            "overrides": sorted(macarena.overrides()),
+                            "trials": [
+                                {
+                                    "id": it["id"],
+                                    "category": it["category"],
+                                    "path": it["path"],
+                                    "sha256": it["sha256"],
+                                    "prompt": "Task " + it["id"],
+                                }
+                                for it in items
+                            ],
+                        },
+                    ),
+                    mock.patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "run.py",
+                            str(upstream),
+                            str(work),
+                            str(out_dir),
+                            "--product",
+                            "openjiuwen",
+                            "--product-name",
+                            "openJiuwen",
+                            "--product-revision",
+                            product_meta["revision"],
+                            "--adapter-cmd",
+                            str(ok_adapter),
+                            "--ids",
+                            t_delete_fail["id"],
+                            t_unreached["id"],
+                        ],
+                    ),
+                    self.assertRaises(SystemExit) as exit_ctx,
+                ):
+                    runner.main()
+
+                self.assertNotEqual(exit_ctx.exception.code, 0)
+                # Batch aborted immediately on t_delete_fail without cloning t_unreached!
+                self.assertEqual(delete_state["clone_creations"], 1)
+                cleanup_receipt = (
+                    runs_root / "openjiuwen" / t_delete_fail["id"] / "cleanup_failed.json"
+                )
+                self.assertTrue(cleanup_receipt.is_file())
+                self.assertFalse((runs_root / "openjiuwen" / t_unreached["id"]).exists())

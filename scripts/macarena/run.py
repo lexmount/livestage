@@ -102,6 +102,10 @@ class GraderCleanupError(RuntimeError):
     """Raised when a timed-out or disconnected guest evaluator cannot be verified terminated."""
 
 
+class CloneCleanupError(RuntimeError):
+    """Raised when a disposable UTM clone cannot be unregistered and deleted cleanly."""
+
+
 _HOST_SHARE_KEYS = frozenset(
     {
         "ShareURL",
@@ -662,12 +666,50 @@ def discover_host_blocked_cidrs() -> tuple[str, ...]:
     return tuple(sorted(cidrs))
 
 
+def discover_host_ip_for_guest(guest_ip: str) -> str:
+    """Determine the local runner host IPv4 address routed to `guest_ip`."""
+    target = ipaddress.IPv4Address(guest_ip.strip())
+    if target.is_loopback:
+        return "127.0.0.1"
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect((str(target), 22))
+            local_ip = ipaddress.IPv4Address(probe.getsockname()[0])
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"Unable to determine runner host IPv4 route to guest {target}: {exc}"
+        ) from exc
+    if local_ip.is_unspecified or local_ip.is_multicast:
+        raise RuntimeError(f"Invalid runner host source IPv4 {local_ip} for guest {target}")
+    return str(local_ip)
+
+
 def build_guest_pf_conf(
     *,
+    runner_host_ips: tuple[str, ...] = ("192.168.64.1",),
     extra_blocked_cidrs: tuple[str, ...] = (),
     dns_servers: tuple[str, ...] = (),
 ) -> str:
-    """Build a macOS pf firewall ruleset isolating the host and LAN from guest-originated traffic."""
+    """Build a macOS pf ruleset restricting inbound control to the runner host and isolating LAN egress."""
+    valid_hosts: list[str] = []
+    for raw_host in runner_host_ips:
+        host_addr = ipaddress.IPv4Address(raw_host.strip())
+        if (
+            host_addr.is_unspecified
+            or host_addr.is_multicast
+            or host_addr == ipaddress.IPv4Address("255.255.255.255")
+        ):
+            raise ValueError(
+                f"Invalid runner host IPv4 address for guest pf allowlist: {raw_host!r}"
+            )
+        hs = str(host_addr)
+        if hs not in valid_hosts:
+            valid_hosts.append(hs)
+    if not valid_hosts:
+        raise ValueError(
+            "At least one runner host IPv4 address is required for guest pf inbound isolation"
+        )
+
     merged_nets: list[str] = []
     for raw in (*DEFAULT_PRIVATE_IPV4_CIDRS, *extra_blocked_cidrs):
         net = ipaddress.IPv4Network(raw.strip(), strict=False)
@@ -682,6 +724,7 @@ def build_guest_pf_conf(
             valid_dns.append(s)
 
     lines = [
+        f"table <livestage_host> const {{ {', '.join(valid_hosts)} }}",
         f"table <livestage_private> const {{ {', '.join(merged_nets)} }}",
     ]
     if valid_dns:
@@ -689,8 +732,11 @@ def build_guest_pf_conf(
     lines.extend(
         [
             "pass quick on lo0 all",
+            "block drop in quick inet6 all",
             "block return out quick inet6 all",
-            "pass in quick inet proto tcp from any to any port { 22, 5000, 9222 } flags S/SA keep state",
+            "pass in quick inet proto udp from any port 67 to any port 68 keep state",
+            "pass in quick inet proto tcp from <livestage_host> to any port { 22, 5000, 9222 } flags S/SA keep state",
+            "block drop in quick all",
             "pass out quick inet proto udp from any port 68 to any port 67 keep state",
         ]
     )
@@ -889,8 +935,14 @@ def _communicate_bounded(
     return b"".join(out_chunks), b"".join(err_chunks), out_over, err_over
 
 
-def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> Path:
-    """Install a root-only grading SSH key and revoke admin privilege escalation before trial start."""
+def provision_grader_channel(
+    ip: str,
+    bootstrap_key: Path,
+    grader_dir: Path,
+    *,
+    runner_host_ip: str | None = None,
+) -> Path:
+    """Install guest pf inbound/outbound isolation, root grading SSH key, and revoke admin escalation."""
     grader_key = grader_dir / "grader_root_ed25519"
     subprocess.run(
         [
@@ -911,7 +963,15 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
     )
     grader_key.chmod(0o600)
     pub_line = (grader_dir / "grader_root_ed25519.pub").read_text(encoding="utf-8").strip()
-    blocked_cidrs = ", ".join(discover_host_blocked_cidrs())
+    host_source_ip = str(
+        ipaddress.IPv4Address((runner_host_ip or discover_host_ip_for_guest(ip)).strip())
+    )
+    blocked_list = discover_host_blocked_cidrs()
+    _ = build_guest_pf_conf(
+        runner_host_ips=(host_source_ip,),
+        extra_blocked_cidrs=blocked_list,
+    )
+    blocked_cidrs = ", ".join(blocked_list)
     lockdown_script = (
         "set -eu\n"
         "umask 077\n"
@@ -930,13 +990,17 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
         "fi\n"
         "DNS_LIST=$(awk '/^nameserver[[:space:]]+[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/ {print $2}' /etc/resolv.conf 2>/dev/null | paste -sd ',' - | sed 's/,/, /g' || true)\n"
         "{\n"
+        f"  printf 'table <livestage_host> const {{ {host_source_ip} }}\\n'\n"
         f"  printf 'table <livestage_private> const {{ {blocked_cidrs} }}\\n'\n"
         '  if [ -n "$DNS_LIST" ]; then\n'
         '    printf "table <livestage_dns> const { %s }\\n" "$DNS_LIST"\n'
         "  fi\n"
         "  printf 'pass quick on lo0 all\\n'\n"
+        "  printf 'block drop in quick inet6 all\\n'\n"
         "  printf 'block return out quick inet6 all\\n'\n"
-        "  printf 'pass in quick inet proto tcp from any to any port { 22, 5000, 9222 } flags S/SA keep state\\n'\n"
+        "  printf 'pass in quick inet proto udp from any port 67 to any port 68 keep state\\n'\n"
+        "  printf 'pass in quick inet proto tcp from <livestage_host> to any port { 22, 5000, 9222 } flags S/SA keep state\\n'\n"
+        "  printf 'block drop in quick all\\n'\n"
         "  printf 'pass out quick inet proto udp from any port 68 to any port 67 keep state\\n'\n"
         '  if [ -n "$DNS_LIST" ]; then\n'
         "    printf 'pass out quick inet proto { tcp, udp } from any to <livestage_dns> port 53 keep state\\n'\n"
@@ -953,6 +1017,8 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
         "  /sbin/pfctl -e >/dev/null 2>&1 || true\n"
         ")\n"
         "/sbin/pfctl -s info 2>/dev/null | grep -qi 'Status: Enabled'\n"
+        "/sbin/pfctl -s rules 2>/dev/null | grep -q 'livestage_host'\n"
+        "/sbin/pfctl -s rules 2>/dev/null | grep -q 'block drop in quick all'\n"
         "/sbin/pfctl -s rules 2>/dev/null | grep -q 'livestage_private'\n"
         "chown -R root:wheel /opt/homebrew /usr/local 2>/dev/null || true\n"
         "chmod -R go-w /opt/homebrew /usr/local 2>/dev/null || true\n"
@@ -1015,6 +1081,8 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
                 'test "$(/usr/bin/id -u)" = 0 '
                 "&& ! /usr/bin/sudo -n -u admin /usr/bin/sudo -n true 2>/dev/null "
                 "&& /sbin/pfctl -s info 2>/dev/null | /usr/bin/grep -qi 'Status: Enabled' "
+                "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'livestage_host' "
+                "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'block drop in quick all' "
                 "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'livestage_private'"
             ),
         ],
@@ -2718,15 +2786,22 @@ class _TrialGateway:
         self._proxy_sem = threading.BoundedSemaphore(MAX_PROXY_CONCURRENT_REQS)
         self._sockets: set[socket.socket] = set()
         self._servers: list[http.server.ThreadingHTTPServer] = []
-        self.ssh_port = self._start_tcp_tunnel(guest_ip, 22, is_guest=True)
-        self.http_port = self._start_tcp_tunnel(guest_ip, 5000, is_guest=True)
-        self.cdp_port = (
-            self._start_tcp_tunnel(guest_ip, 9222, is_guest=True) if allow_cdp else None
-        )
+        self.ssh_port = 0
+        self.http_port = 0
+        self.cdp_port: int | None = None
         self.api_port: int | None = None
         self.api_base_url: str | None = None
-        if provider_url:
-            self.api_port, self.api_base_url = self._start_provider_proxy(provider_url, api_key)
+        try:
+            self.ssh_port = self._start_tcp_tunnel(guest_ip, 22, is_guest=True)
+            self.http_port = self._start_tcp_tunnel(guest_ip, 5000, is_guest=True)
+            self.cdp_port = (
+                self._start_tcp_tunnel(guest_ip, 9222, is_guest=True) if allow_cdp else None
+            )
+            if provider_url:
+                self.api_port, self.api_base_url = self._start_provider_proxy(provider_url, api_key)
+        except BaseException:
+            self.close()
+            raise
 
     @property
     def guest_contacted(self) -> bool:
@@ -3170,14 +3245,16 @@ def invoke_adapter(
     grace_s = min(5, max(1, timeout_s // 20))
     trial_token = uuid.uuid4().hex
 
-    gateway = _TrialGateway(
-        guest_ip,
-        allow_cdp=bool(guest_cdp),
-        provider_url=provider_url,
-        api_key=raw_api_key,
-        timeout_s=timeout_s,
-    )
+    gateway: _TrialGateway | None = None
+    guest_contacted = False
     try:
+        gateway = _TrialGateway(
+            guest_ip,
+            allow_cdp=bool(guest_cdp),
+            provider_url=provider_url,
+            api_key=raw_api_key,
+            timeout_s=timeout_s,
+        )
         with (
             tempfile.TemporaryDirectory(prefix="livestage-macarena-sbox-") as raw_sbox,
             tempfile.TemporaryDirectory(prefix="livestage-macarena-pol-") as raw_pol,
@@ -3323,8 +3400,9 @@ def invoke_adapter(
                     staged_out, MAX_RESULT_BYTES
                 )
     finally:
-        guest_contacted = gateway.guest_contacted
-        gateway.close()
+        if gateway is not None:
+            guest_contacted = gateway.guest_contacted
+            gateway.close()
 
     decoded_dict: dict | None = None
     if staged_bytes is not None and size_error is None:
@@ -3428,6 +3506,68 @@ def invoke_adapter(
     }
 
 
+def _destroy_disposable_clone(
+    work: Path,
+    *,
+    clone_uuid: str,
+    clone_name: str,
+    clone_bundle: Path | None,
+    retries: int = 3,
+    retry_delay_s: float = 0.5,
+) -> None:
+    """Stop, unregister, and delete a disposable UTM clone, failing closed if remnants remain."""
+    target_vm = clone_uuid or clone_name
+    last_err: Exception | None = None
+    attempts = max(1, int(retries))
+
+    for attempt_idx in range(attempts):
+        try:
+            with file_lock(work / "utm_clone.lock"):
+                entries = parse_utmctl_list(utmctl("list"))
+                matching = [
+                    e
+                    for e in entries
+                    if (clone_uuid and e["uuid"] == clone_uuid) or e["name"] == clone_name
+                ]
+                for entry in matching:
+                    vm_id = entry["uuid"]
+                    if entry["status"] != "stopped":
+                        with contextlib.suppress(Exception):
+                            utmctl("stop", vm_id)
+                    utmctl("delete", vm_id)
+                if clone_bundle is not None and (
+                    clone_bundle.exists() or clone_bundle.is_symlink()
+                ):
+                    if clone_bundle.is_symlink():
+                        clone_bundle.unlink()
+                    else:
+                        shutil.rmtree(clone_bundle)
+
+                after_entries = parse_utmctl_list(utmctl("list"))
+                still_registered = [
+                    e
+                    for e in after_entries
+                    if (clone_uuid and e["uuid"] == clone_uuid) or e["name"] == clone_name
+                ]
+                bundle_remains = clone_bundle is not None and (
+                    clone_bundle.exists() or clone_bundle.is_symlink()
+                )
+                if not still_registered and not bundle_remains:
+                    return
+                last_err = RuntimeError(
+                    f"Clone remnants persist (registered={len(still_registered)}, "
+                    f"bundle_exists={bundle_remains})"
+                )
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+        if attempt_idx + 1 < attempts and retry_delay_s > 0:
+            time.sleep(retry_delay_s)
+
+    raise CloneCleanupError(
+        f"Disposable UTM clone cleanup failed for {target_vm!r} ({clone_bundle}): {last_err}"
+    ) from last_err
+
+
 def utmctl(*args: str) -> str:
     default_bin = Path("/Applications/UTM.app/Contents/MacOS/utmctl")
     exe = str(default_bin) if default_bin.is_file() else (shutil.which("utmctl") or "utmctl")
@@ -3489,6 +3629,7 @@ def run_single_trial(
     ip = ""
     attempt_established = False
 
+    primary_exc: BaseException | None = None
     try:
         with tempfile.TemporaryDirectory(prefix="livestage-macarena-grader-") as raw_grader:
             grader_dir = Path(raw_grader).resolve()
@@ -3522,7 +3663,11 @@ def run_single_trial(
                     f"Timed out waiting for UTM clone IP ({clone_name} / {clone_uuid})"
                 )
 
-            # Stage and start official MacArena :5000 server inside the disposable guest.
+            # Install guest pf inbound/outbound firewall (default inbound deny + runner-host-only
+            # control ports) and provision the independent root grading channel BEFORE starting :5000.
+            grader_key = provision_grader_channel(ip, guest_key, grader_dir)
+
+            # Stage and start official MacArena :5000 server inside the isolated disposable guest.
             stage = trace_dir / "vm_stage"
             shutil.copytree(upstream / "vm_files/server", stage / "server")
             shutil.copy2(HERE / "guest-start.sh", stage / "install.sh")
@@ -3560,7 +3705,6 @@ def run_single_trial(
 
             (trace_dir / "start.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
             cdp_url = probe_guest_cdp(ip, trial_spec["prompt"])
-            grader_key = provision_grader_channel(ip, guest_key, grader_dir)
 
             # Persist a durable marker before launching the product adapter so an interrupted or
             # post-action-failed attempt can never appear unrun or silently receive a fresh retry.
@@ -3681,6 +3825,7 @@ def run_single_trial(
             with contextlib.suppress(OSError):
                 attempt_file.unlink()
     except Exception as exc:  # noqa: BLE001
+        primary_exc = exc
         if attempt_established:
             post_fail = dict(
                 release=macarena.EDITION,
@@ -3720,14 +3865,33 @@ def run_single_trial(
         raise
     finally:
         if clone_created:
-            target_vm = clone_uuid or clone_name
-            with contextlib.suppress(Exception), file_lock(work / "utm_clone.lock"):
-                utmctl("stop", target_vm)
-            with contextlib.suppress(Exception), file_lock(work / "utm_clone.lock"):
-                utmctl("delete", target_vm)
-            if clone_bundle is not None and clone_bundle.exists():
+            try:
+                _destroy_disposable_clone(
+                    work,
+                    clone_uuid=clone_uuid,
+                    clone_name=clone_name,
+                    clone_bundle=clone_bundle,
+                )
+            except CloneCleanupError as cleanup_exc:
+                cleanup_doc = dict(
+                    release=macarena.EDITION,
+                    product=product,
+                    id=uid,
+                    clone_uuid=clone_uuid,
+                    clone_name=clone_name,
+                    clone_bundle=str(clone_bundle) if clone_bundle is not None else None,
+                    error=str(cleanup_exc)[:500],
+                )
                 with contextlib.suppress(OSError):
-                    shutil.rmtree(clone_bundle)
+                    _atomic_write_bytes(
+                        folder / "cleanup_failed.json",
+                        (
+                            json.dumps(cleanup_doc, indent=2, ensure_ascii=False) + "\n"
+                        ).encode("utf-8"),
+                    )
+                if primary_exc is not None:
+                    raise cleanup_exc from primary_exc
+                raise
 
 
 def resolve_profile(
@@ -3926,6 +4090,8 @@ def main():
                     adapter_cmd=adapter_path,
                     adapter_roots=extra_roots,
                 )
+            except CloneCleanupError:
+                raise
             except Exception as trial_exc:  # noqa: BLE001
                 infra_errors.append(f"{uid}: {trial_exc}")
                 print(f"[infra_failed] {uid}: {trial_exc}", file=sys.stderr)
