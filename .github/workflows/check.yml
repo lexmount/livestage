@@ -50,6 +50,8 @@ jobs:
           persist-credentials: false
       - run: swiftc scripts/desktop/Guest.swift -o "$RUNNER_TEMP/guest"
       - run: sh -n scripts/desktop/ssh.sh && sh -n scripts/desktop/run.sh
+      - run: sh -n scripts/macarena/make_template.sh && sh -n scripts/macarena/guest-start.sh
+      - run: python3 -m unittest discover -v -p "test_macarena.py"
       - run: swiftc livestage/Launcher.swift -o "$RUNNER_TEMP/launcher"
       - run: bash scripts/osworld-build.sh "$RUNNER_TEMP/osworld"
       - run: for script in scripts/*osworld*.sh; do bash -n "$script" || exit 1; done

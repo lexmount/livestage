@@ -27,6 +27,13 @@ to rescore its public details offline. The [Play Games track](https://livestage.
 shows the clear rate. The Game Bench score also credits partial progress.
 The source gives the date, language and seed of each run but omits the Skydive build and the raw recordings.
 
+[MacArena](https://github.com/MacPaw/MacArena/tree/dcdc7d366da12641578ab90f085d69db91651c58/evaluation_examples/macarena)
+compares four computer-use harnesses on 49 native macOS tasks under `deepseek-v4.1-flash-1214`.
+Run `livestage snapshot ../livestage-site/results/macarena.json` to rescore the cohort offline
+and `livestage report ../livestage-site/results/macarena.json ../macarena-report` to rebuild
+the English and Chinese reports. See the [MacArena runner guide](../scripts/macarena/README.md)
+for live UTM guest reproduction.
+
 In the paired studies, Skydive and Freefall each have 1,617 trials. The site pairs the earlier records with `results/freefall-031.json`. [Freefall settings](freefall.md). The desktop study covers 217 of the 231 English
 tasks. The audio study uses published acoustic observations and trace hashes.
 It measures output detection separately from verified stops. A null stop rate
