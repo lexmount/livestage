@@ -133,13 +133,16 @@ def main():
     parser.add_argument("--host", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--pairs", type=int, choices=range(1, len(POOL) + 1), default=1)
+    parser.add_argument("--start-pair", type=int, default=1, help="First pair, numbered from 1")
     args = parser.parse_args()
+    if not 1 <= args.start_pair <= args.pairs:
+        parser.error("Start pair must be within the requested selection")
     if args.host.startswith("-"):
         parser.error("Invalid host")
     os.umask(0o077)
     args.output.mkdir(parents=True, exist_ok=True)
     rows = []
-    for uid in POOL[: args.pairs]:
+    for uid in POOL[args.start_pair - 1 : args.pairs]:
         for candidate in ("B", "A"):
             log = args.output / f"{candidate}-{uid}.log"
             with log.open("a") as stream:

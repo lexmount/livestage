@@ -393,6 +393,11 @@ test -x "$HOME/.local/bin/Slicer"
 subprocess.run(["git","clone","--bare","-b","{branch}","/tmp/LIBERO.bundle","/tmp/LIBERO.git"],check=True)
 subprocess.run(["git","config","--global","url.file:///tmp/LIBERO.git.insteadOf","https://github.com/{owner}/LIBERO.git"],check=True)
 """)
+        # Task 048 restricts sudo during setup. Apply the same guest rules
+        # before that transition, without changing the resulting permissions.
+        mode = os.getenv("LEX_NETWORK")
+        if mode and task_id == "048":
+            execute(network_policy(mode, guest["Gateway"], upstream))
         if not env._setup_task(task, False)[0]:
             raise RuntimeError("Setup failed")
         if task_id == "035":
@@ -449,7 +454,7 @@ shutil.rmtree("/tmp/LIBERO.git")
 
         # Verify input readiness without clicking or changing the task desktop.
         execute("import pyautogui as g; assert tuple(g.size()) == (1920, 1080)")
-        if mode := os.getenv("LEX_NETWORK"):
+        if mode and task_id != "048":
             execute(network_policy(mode, guest["Gateway"], upstream))
         if os.getenv("OSWORLD_LIVE") == "1":
             if not env.controller.recording_enabled or getattr(task, "disable_recording", False):
@@ -495,7 +500,7 @@ def network_policy(mode, gateway, port):
 
     if mode not in {"offline", "online"}:
         raise ValueError("Unexpected pilot network")
-    # Applied inside the disposable guest after provisioning. Keep the controller
+    # Applied inside the disposable guest. Keep the controller
     # return path and the benchmark web relay, never expose the host LAN.
     rules = [
         "-A OUTPUT -o lo -j ACCEPT",

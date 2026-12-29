@@ -11,7 +11,8 @@ defines two configurations of the same participant.
 Start with 013. The 12 locked tasks cover earlier successes, partial scores,
 timeouts and empty replies. Tasks 009, 033 and 095 use the online policy.
 The other nine use only local services during the trial. Each trial boots a
-new KVM guest from the read-only image. Provisioning precedes guest egress
+new KVM guest from the read-only image. Task 048 applies guest egress restrictions before setup removes sudo access.
+Other tasks finish provisioning before applying these
 restrictions. The agent receives screenshots, the instruction and replies
 to its own questions. It controls only the guest GUI.
 
@@ -53,6 +54,10 @@ P=.venv/pilot/bin/python
 ```
 
 Review the first trial before expanding. Rerun the same command to resume.
+For a separate batch, use a new output directory. For example,
+`--start-pair 6 --pairs 12` runs pairs 6 through 12. Partial batches have
+no winner. Combine their trial rows only after verifying both candidates
+used the same protocol for each task.
 The worker checks saved evidence before requesting a model. It preserves
 zeroes and stores interrupted traces separately. Compare the complete groups
 by mean score, then full-credit rate. A tie leaves selection open. Only
