@@ -27,7 +27,10 @@ its official Chat Completions endpoint. The upstream task grades the guest.
 No model substitutes for a programmatic check. The planner samples at 4 Hz,
 uses one 1280 × 720 frame per turn plus requested crops, and receives up to
 4,096 output tokens per request. Stop at 500 turns, 500 input receipts or
-3,600 seconds across phases. A denied key stays blocked. Unknown focus
+3,600 seconds across phases. The selection summary counts completed turns
+from the hashed turn log. It also reports planning attempts, including plans
+cancelled before execution. Requests without usage data contribute no tokens
+to the recorded subtotal and are counted separately. A denied key stays blocked. Unknown focus
 allows two replans. Luna checks have a 30-second deadline.
 
 ### Reproduce the pilot

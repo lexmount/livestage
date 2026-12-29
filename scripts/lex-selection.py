@@ -1,8 +1,10 @@
 """Run the locked selection set in order and compare complete cohorts."""
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -49,6 +51,16 @@ def report(rows):
     )
 
 
+def completed_turns(data, digest, attempts):
+    # Freefall can cancel a pending plan before acting and retry the same turn.
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("Turn evidence mismatch")
+    finished = [json.loads(line)["turn"] for line in data.splitlines()]
+    if len(finished) > 500 or any(not 1 <= n <= attempts for n in finished):
+        raise ValueError("Invalid completed turn count")
+    return len(finished)
+
+
 def read_trial(host, location, candidate, uid):
     path = Path(location)
     key = path.parents[2].name
@@ -70,7 +82,7 @@ def read_trial(host, location, candidate, uid):
         or result["decision_failures"]
         or not 0 <= result["score"] <= 1
         or not result["recordings"]
-        or result["turns"] > 500
+        or result["task_turns"] != 500
         or result["actions"] > 500
         or sum(o["turns"] for o in result["observations"]) != result["turns"]
         or any(not 0 < o["kept"] <= o["grabs"] for o in result["observations"])
@@ -79,7 +91,17 @@ def read_trial(host, location, candidate, uid):
         )
     ):
         raise ValueError("Trial does not match this worker and protocol")
-    fields = ("score", "actions", "seconds", "turns", "status", "decisions", "observations")
+    trace = result["trace"]
+    if not re.fullmatch(r"tmp[a-z0-9_]+", trace):
+        raise ValueError("Unexpected trial trace")
+    turns = result["turns"]
+    if "turns.jsonl" in result["evidence"]:
+        log = f"{remote.rsplit('/', 1)[0]}/{trace}/turns.jsonl"
+        data = subprocess.check_output(["ssh", "-T", "-o", "BatchMode=yes", host, "cat " + log])
+        turns = completed_turns(data, result["evidence"]["turns.jsonl"], result["turns"])
+    elif turns > 500:
+        raise ValueError("Missing turn evidence")
+    fields = ("score", "actions", "seconds", "status", "decisions", "observations")
     requests = result["requests"]
     usage = {}
     for request in requests:
@@ -95,6 +117,8 @@ def read_trial(host, location, candidate, uid):
         candidate=candidate,
         task=uid,
         key=key,
+        turns=turns,
+        planning_attempts=result["turns"],
         **{k: result[k] for k in fields},
         tokens=sum(r.get("usage", {}).get("total_tokens", 0) for r in requests),
         usage=usage,

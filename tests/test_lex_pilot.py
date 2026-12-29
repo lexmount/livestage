@@ -194,6 +194,21 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_cancelled_plans_are_attempts_but_completed_turns_must_fit_budget(self):
+        import hashlib
+
+        count = runpy.run_path(str(ROOT / "scripts/lex-selection.py"))["completed_turns"]
+        records = b"".join(json.dumps({"turn": i}).encode() + b"\n" for i in range(5, 505))
+        digest = hashlib.sha256(records).hexdigest()
+        self.assertEqual(count(records, digest, 504), 500)
+        with self.assertRaises(ValueError):
+            count(records[:-1], digest, 504)
+        with self.assertRaises(ValueError):
+            count(records, digest, 499)
+        extra = records + b'{"turn":505}\n'
+        with self.assertRaises(ValueError):
+            count(extra, hashlib.sha256(extra).hexdigest(), 505)
+
     def test_first_valid_group_only_no_per_task_selection(self):
         selection = runpy.run_path(str(ROOT / "scripts/lex-selection.py"))
         report = selection["report"]
