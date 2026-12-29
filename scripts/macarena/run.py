@@ -3417,40 +3417,47 @@ def validate_provider_inference_payload(
     return (True, "", obs_model, expected_reasoning_effort)
 
 
+def _decompress_one_stream(raw_bytes: bytes, wbits: int, max_bytes: int) -> bytes | None:
+    decomp = zlib.decompressobj(wbits)
+    out = decomp.decompress(raw_bytes, max_bytes + 1)
+    if decomp.unconsumed_tail or len(out) > max_bytes:
+        return None
+    rem = max_bytes + 1 - len(out)
+    if rem <= 0:
+        return None
+    out += decomp.flush(rem)
+    if len(out) > max_bytes or not decomp.eof:
+        return None
+    return out
+
+
 def _decompress_bounded_response(
     raw_bytes: bytes, content_encoding: str, max_bytes: int = MAX_PROXY_RESPONSE_BYTES
 ) -> tuple[bytes | None, str]:
     enc = content_encoding.strip().lower()
     if enc in ("", "identity"):
+        if len(raw_bytes) > max_bytes:
+            return None, "Provider response exceeded size limit"
         return raw_bytes, ""
     if enc in ("gzip", "x-gzip"):
-        wbits = 16 + zlib.MAX_WBITS
+        candidates = (16 + zlib.MAX_WBITS,)
     elif enc == "deflate":
-        wbits = -zlib.MAX_WBITS
+        candidates = (zlib.MAX_WBITS, -zlib.MAX_WBITS)
     else:
         return None, f"Unsupported upstream Content-Encoding {content_encoding!r}"
-    try:
-        if enc == "deflate":
-            try:
-                decomp = zlib.decompressobj(zlib.MAX_WBITS)
-                out = decomp.decompress(raw_bytes, max_bytes + 1)
-                if not decomp.unconsumed_tail:
-                    out += decomp.flush(max_bytes + 1 - len(out))
-            except zlib.error:
-                decomp = zlib.decompressobj(wbits)
-                out = decomp.decompress(raw_bytes, max_bytes + 1)
-                if not decomp.unconsumed_tail:
-                    out += decomp.flush(max_bytes + 1 - len(out))
-        else:
-            decomp = zlib.decompressobj(wbits)
-            out = decomp.decompress(raw_bytes, max_bytes + 1)
-            if not decomp.unconsumed_tail:
-                out += decomp.flush(max_bytes + 1 - len(out))
-        if decomp.unconsumed_tail or len(out) > max_bytes or not decomp.eof:
+    saw_corrupt = False
+    for wbits in candidates:
+        try:
+            out = _decompress_one_stream(raw_bytes, wbits, max_bytes)
+        except (zlib.error, ValueError):
+            saw_corrupt = True
+            continue
+        if out is None:
             return None, "Decompressed provider response exceeded limit or was truncated"
         return out, ""
-    except zlib.error:
+    if saw_corrupt:
         return None, "Corrupt compressed provider response"
+    return None, "Decompressed provider response exceeded limit or was truncated"
 
 
 def validate_provider_inference_response(
@@ -4118,48 +4125,69 @@ class _TrialGateway:
                     obs_status = int(resp.status)
                     resp_ctype = resp.getheader("Content-Type") or ""
                     resp_cenc = resp.getheader("Content-Encoding") or ""
-                    self.send_response_only(resp.status, resp.reason)
-                    for hk, hv in resp.getheaders():
-                        if hk.lower() in ("transfer-encoding", "connection"):
-                            continue
-                        self.send_header(hk, hv)
-                    self.send_header("Connection", "close")
-                    self.end_headers()
-                    self.wfile.flush()
-                    headers_sent = True
+                    resp_raw_cl = resp.getheader("Content-Length")
 
                     resp_buf = bytearray()
                     oversized_resp = False
                     incomplete_read = False
-                    client_disconnected = False
-                    try:
-                        while True:
-                            chunk = resp.read(8192)
-                            if not chunk:
-                                break
-                            if len(resp_buf) + len(chunk) > MAX_PROXY_RESPONSE_BYTES:
+                    expected_resp_len: int | None = None
+                    if resp_raw_cl is not None:
+                        cl_clean = resp_raw_cl.strip()
+                        if not re.fullmatch(r"[0-9]+", cl_clean):
+                            incomplete_read = True
+                        else:
+                            expected_resp_len = int(cl_clean)
+                            if expected_resp_len > MAX_PROXY_RESPONSE_BYTES:
                                 oversized_resp = True
-                                break
-                            resp_buf.extend(chunk)
-                            try:
-                                self.wfile.write(chunk)
-                                self.wfile.flush()
-                            except OSError:
-                                client_disconnected = True
-                                break
-                    except (http.client.HTTPException, OSError, TimeoutError):
+
+                    if not oversized_resp and not incomplete_read:
+                        try:
+                            while True:
+                                chunk = resp.read(8192)
+                                if not chunk:
+                                    break
+                                if len(resp_buf) + len(chunk) > MAX_PROXY_RESPONSE_BYTES:
+                                    oversized_resp = True
+                                    break
+                                resp_buf.extend(chunk)
+                        except (http.client.HTTPException, OSError, TimeoutError):
+                            incomplete_read = True
+
+                    if (
+                        expected_resp_len is not None
+                        and not oversized_resp
+                        and len(resp_buf) != expected_resp_len
+                    ):
                         incomplete_read = True
 
                     if oversized_resp:
                         err_reason = (
                             f"Upstream provider response exceeded {MAX_PROXY_RESPONSE_BYTES} bytes"
                         )
+                        with contextlib.suppress(OSError):
+                            self.send_error(502, "Upstream provider response exceeded size limit")
+                        headers_sent = True
                     elif incomplete_read or getattr(resp, "length", None) not in (None, 0):
                         err_reason = "Incomplete upstream provider response"
-                    elif client_disconnected:
-                        err_reason = "Adapter disconnected before reading provider response"
+                        with contextlib.suppress(OSError):
+                            self.send_error(502, "Incomplete upstream provider response")
+                        headers_sent = True
                     elif obs_status != 200:
                         err_reason = f"Upstream provider returned HTTP {obs_status}"
+                        raw_err_body = bytes(resp_buf)
+                        with contextlib.suppress(OSError):
+                            self.send_response_only(obs_status, resp.reason)
+                            if resp_ctype:
+                                self.send_header("Content-Type", resp_ctype)
+                            if resp_cenc:
+                                self.send_header("Content-Encoding", resp_cenc)
+                            self.send_header("Content-Length", str(len(raw_err_body)))
+                            self.send_header("Connection", "close")
+                            self.end_headers()
+                            headers_sent = True
+                            if raw_err_body:
+                                self.wfile.write(raw_err_body)
+                            self.wfile.flush()
                     else:
                         raw_resp = bytes(resp_buf)
                         decomp_bytes, decomp_err = _decompress_bounded_response(
@@ -4167,19 +4195,41 @@ class _TrialGateway:
                         )
                         if decomp_bytes is None:
                             err_reason = decomp_err
+                            with contextlib.suppress(OSError):
+                                self.send_error(502, "Invalid upstream provider response encoding")
+                            headers_sent = True
                         else:
                             resp_ok, resp_err = validate_provider_inference_response(
                                 decomp_bytes,
                                 content_type=resp_ctype,
                                 endpoint_kind=endpoint_kind,
                             )
-                            if resp_ok:
-                                req_accepted = True
-                                err_reason = ""
-                                resp_sha256 = hashlib.sha256(decomp_bytes).hexdigest()
-                            else:
+                            if not resp_ok:
                                 err_reason = resp_err
-                except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                                with contextlib.suppress(OSError):
+                                    self.send_error(
+                                        502, "Invalid upstream provider inference response"
+                                    )
+                                headers_sent = True
+                            else:
+                                try:
+                                    self.send_response_only(200, "OK")
+                                    self.send_header("Content-Type", resp_ctype)
+                                    self.send_header("Content-Length", str(len(decomp_bytes)))
+                                    self.send_header("Connection", "close")
+                                    self.end_headers()
+                                    headers_sent = True
+                                    self.wfile.write(decomp_bytes)
+                                    self.wfile.flush()
+                                except OSError:
+                                    err_reason = (
+                                        "Adapter disconnected before reading provider response"
+                                    )
+                                else:
+                                    req_accepted = True
+                                    err_reason = ""
+                                    resp_sha256 = hashlib.sha256(decomp_bytes).hexdigest()
+                except (http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
                     err_reason = f"Upstream provider error: {type(exc).__name__}"
                     if not headers_sent:
                         with contextlib.suppress(OSError):
