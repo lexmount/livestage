@@ -94,6 +94,38 @@ class PilotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cached(index, config)
 
+    def test_short_model_answers_keep_their_visible_budget(self):
+        import sys
+
+        from livestage.lex_pilot import backend
+
+        for role in ("judge", "simulator"):
+            request = dict(
+                role=role, kind="text", prompt="Return OK", images=[], default_max_tokens=16
+            )
+            reply = dict(
+                choices=[dict(finish_reason="stop", message=dict(content="OK"))],
+                usage=dict(
+                    completion_tokens=101, completion_tokens_details=dict(reasoning_tokens=100)
+                ),
+            )
+            client = Mock()
+            client.post.return_value.json.return_value = reply
+            with (
+                patch.dict(sys.modules, httpx=client),
+                patch.dict(
+                    os.environ, OPENAI_BASE_URL="http://localhost", OPENAI_API_KEY="temporary"
+                ),
+            ):
+                self.assertEqual(backend(request), "OK")
+                self.assertGreaterEqual(client.post.call_args.kwargs["json"]["max_tokens"], 101)
+                reply["usage"]["completion_tokens"] = 117
+                with self.assertRaises(ValueError):
+                    backend(request)
+                reply["choices"][0]["message"]["content"] = ""
+                with self.assertRaises(ValueError):
+                    backend(request)
+
     def test_network_restricted_to_guest(self):
         for mode in ("offline", "online"):
             code = GUEST["network_policy"](mode, "172.18.0.1", 40213)

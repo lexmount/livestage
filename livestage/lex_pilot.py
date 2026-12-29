@@ -98,11 +98,18 @@ def backend(request):
     response = httpx.post(
         os.environ["OPENAI_BASE_URL"] + "/" + request["role"],
         headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
-        json={"messages": messages, "max_tokens": limit},
+        # DeepSeek charges hidden reasoning to the same output allowance.
+        # Enforce the upstream visible limit independently below.
+        json={"messages": messages, "max_tokens": max(limit, 4096)},
         timeout=240,
     )
     response.raise_for_status()
-    choice = response.json()["choices"][0]
+    data = response.json()
+    usage = data["usage"]
+    reasoning = usage["completion_tokens_details"]["reasoning_tokens"]
+    if not 0 < usage["completion_tokens"] - reasoning <= limit:
+        raise ValueError("Model answer outside the requested visible token budget")
+    choice = data["choices"][0]
     if choice["finish_reason"] != "stop" or not choice["message"]["content"].strip():
         raise ValueError("Incomplete model evaluation")
     return choice["message"]["content"]

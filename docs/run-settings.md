@@ -25,7 +25,10 @@ to its own questions. It controls only the guest GUI.
 
 Token VA requests use the `lex-openai/` prefix. DeepSeek requests go to
 its official Chat Completions endpoint. The upstream task grades the guest.
-No model substitutes for a programmatic check. The planner samples at 4 Hz,
+No model substitutes for a programmatic check. For model checks and simulated
+replies, the API allowance includes hidden reasoning. The adapter reserves at
+least 4,096 total tokens and rejects answers over the original visible limit.
+The planner samples at 4 Hz,
 uses one 1280 × 720 frame per turn plus requested crops, and receives up to
 4,096 output tokens per request. Stop at 500 turns, 500 input receipts or
 3,600 seconds across phases. The selection summary counts completed turns
