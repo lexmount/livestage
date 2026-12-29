@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import ctypes
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -1095,8 +1096,31 @@ class _GuestEgressProxy:
                 sock.close()
 
 
+def _fsync_directory(dir_path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(str(dir_path), flags)
+    try:
+        os.fsync(dir_fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    parent = path.parent
+    missing_dirs: list[Path] = []
+    cur = parent
+    while not cur.exists():
+        missing_dirs.append(cur)
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    for created_dir in reversed(missing_dirs):
+        if created_dir.parent != created_dir and created_dir.parent.is_dir():
+            _fsync_directory(created_dir.parent)
     tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
         with tmp_path.open("wb") as handle:
@@ -1104,6 +1128,7 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
+        _fsync_directory(parent)
     finally:
         with contextlib.suppress(OSError):
             tmp_path.unlink()
@@ -2692,9 +2717,10 @@ def unload_and_verify_launchd():
 me = os.getpid()
 killed = set()
 frozen = set()
+last_signal_errors = []
 
-def sweep_processes(kill_now):
-    ids_out = subprocess.check_output(["/bin/ps", "-axo", "uid=,pid=,ppid="], text=True)
+def snapshot_target_processes():
+    ids_out = subprocess.check_output(["/bin/ps", "-axo", "uid=,pid=,ppid=,state="], text=True)
     args_out = subprocess.check_output(["/bin/ps", "-axo", "pid=,args="], text=True)
     args_by_pid = {}
     for line in args_out.splitlines():
@@ -2704,51 +2730,117 @@ def sweep_processes(kill_now):
                 args_by_pid[int(ap[0])] = ap[1] if len(ap) > 1 else ""
             except ValueError:
                 pass
-    to_kill = []
-    to_freeze = []
+    entries = []
     for raw in ids_out.splitlines():
         parts = raw.split()
-        if len(parts) != 3:
+        if len(parts) < 4:
             continue
         try:
             uid, pid, ppid = int(parts[0]), int(parts[1]), int(parts[2])
         except ValueError:
             continue
-        if uid != target_uid or pid == me or pid <= 1:
+        st = parts[3].upper()
+        if uid != target_uid or pid == me or pid <= 1 or st.startswith("Z"):
             continue
         args = args_by_pid.get(pid, "")
         exe_path = resolve_exe(pid)
+        entries.append((pid, ppid, st, exe_path, args))
+    return entries
+
+def sweep_processes(kill_now):
+    to_kill = []
+    to_freeze = []
+    for pid, ppid, st, exe_path, args in snapshot_target_processes():
         act = classify(pid, ppid, exe_path, args, killed)
         if act == "kill":
             to_kill.append(pid)
-            if kill_now:
-                killed.add(pid)
-        elif act == "freeze" and pid not in frozen:
+        elif act == "freeze" and (pid not in frozen or not st.startswith("T")):
             to_freeze.append(pid)
-            frozen.add(pid)
-    for pid in to_freeze + to_kill:
+    for pid in to_freeze:
         try:
             os.kill(pid, signal.SIGSTOP)
-        except OSError:
-            pass
-    if kill_now:
-        for pid in to_kill:
+        except ProcessLookupError:
+            frozen.discard(pid)
+        except OSError as exc:
+            frozen.discard(pid)
+            last_signal_errors.append("SIGSTOP pid %d: %s" % (pid, exc))
+        else:
+            frozen.add(pid)
+    for pid in to_kill:
+        try:
+            os.kill(pid, signal.SIGSTOP)
+        except ProcessLookupError:
+            killed.add(pid)
+            continue
+        except OSError as exc:
+            last_signal_errors.append("SIGSTOP pid %d: %s" % (pid, exc))
+        if kill_now:
             try:
                 os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+            except ProcessLookupError:
+                killed.add(pid)
+            except OSError as exc:
+                last_signal_errors.append("SIGKILL pid %d: %s" % (pid, exc))
+            else:
+                killed.add(pid)
     return len(to_kill)
+
+def verify_processes_quiesced():
+    survivors = []
+    unstopped = []
+    for attempt in range(10):
+        survivors = []
+        unstopped = []
+        for pid, ppid, st, exe_path, args in snapshot_target_processes():
+            act = classify(pid, ppid, exe_path, args, killed)
+            if act == "kill":
+                survivors.append("%d(%s)" % (pid, st))
+            elif act == "freeze" and not st.startswith("T"):
+                unstopped.append("%d(%s)" % (pid, st))
+        if not survivors and not unstopped:
+            return
+        if attempt < 9:
+            for item in unstopped:
+                p = int(item.split("(", 1)[0])
+                try:
+                    os.kill(p, signal.SIGSTOP)
+                except OSError as exc:
+                    frozen.discard(p)
+                    last_signal_errors.append("SIGSTOP pid %d: %s" % (p, exc))
+                else:
+                    frozen.add(p)
+            for item in survivors:
+                p = int(item.split("(", 1)[0])
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except ProcessLookupError:
+                    killed.add(p)
+                except OSError as exc:
+                    last_signal_errors.append("SIGKILL pid %d: %s" % (p, exc))
+                else:
+                    killed.add(p)
+            time.sleep(0.05)
+    details = []
+    if survivors:
+        details.append("surviving kill targets: " + ", ".join(survivors))
+    if unstopped:
+        details.append("runnable freeze targets: " + ", ".join(unstopped))
+    if last_signal_errors:
+        details.append("signal errors: " + "; ".join(last_signal_errors[-5:]))
+    sys.stderr.write("Guest process quiescence verification failed: " + "; ".join(details) + "\\n")
+    sys.exit(1)
 
 # 1) Freeze all active processes first so none can register new launchd jobs during unload.
 sweep_processes(kill_now=False)
 # 2) Unload all trial-registered or baseline-replaced launchd jobs and fail closed if any remain.
 unload_and_verify_launchd()
-# 3) SIGSTOP + SIGKILL all trial workers/kernels/shells across sweeps, then re-verify launchd.
+# 3) SIGSTOP + SIGKILL all trial workers/kernels/shells across sweeps, then verify zero survivors.
 for _ in range(3):
     if sweep_processes(kill_now=True) == 0:
         break
     time.sleep(0.1)
 unload_and_verify_launchd()
+verify_processes_quiesced()
 """
 )
 
@@ -3015,9 +3107,11 @@ if not clean_ok:
     sys.exit(125)
 if timed_out:
     sys.exit(124)
+if out_len[0] > max_bytes or err_len[0] > max_bytes:
+    sys.exit(126)
 if rc == 0:
     sys.exit(0)
-if rc in (124, 125) or rc < 0 or rc > 255:
+if rc in (124, 125, 126) or rc < 0 or rc > 255:
     sys.exit(1)
 sys.exit(rc)
 """.strip()
@@ -3092,7 +3186,7 @@ def run_grader_bash(ip: str, grader_key: Path, script: str, timeout: float = 30)
         stderr=subprocess.PIPE,
     )
     try:
-        out_b, err_b, _, _ = _communicate_bounded(
+        out_b, err_b, out_over, err_over = _communicate_bounded(
             proc,
             input_bytes=script.encode("utf-8"),
             max_stdout=MAX_GRADER_OUTPUT_BYTES,
@@ -3127,6 +3221,14 @@ def run_grader_bash(ip: str, grader_key: Path, script: str, timeout: float = 30)
             "output": out_s,
             "error": err_s or "ssh_disconnected",
             "returncode": -1,
+            "cleanup_verified": True,
+        }
+    if proc.returncode == 126 or out_over or err_over:
+        return {
+            "status": "error",
+            "output": out_s,
+            "error": "grader output exceeded size limit",
+            "returncode": proc.returncode if proc.returncode else 126,
             "cleanup_verified": True,
         }
     return {

@@ -4285,7 +4285,7 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                             ps_shim.write_text(
                                 f"#!{shim_py}\n"
-                                "import json, os, pathlib, sys\n"
+                                "import json, os, pathlib, subprocess, sys\n"
                                 f"uid = {my_uid}\n"
                                 f"items = list({role_entries!r})\n"
                                 f"rpf = pathlib.Path({str(respawn_pids_file)!r})\n"
@@ -4298,17 +4298,19 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 "mode = ' '.join(sys.argv[1:])\n"
                                 "alive = []\n"
                                 "for pid, ppid, args in items:\n"
-                                "    try:\n"
-                                "        os.kill(pid, 0)\n"
-                                "        alive.append((pid, ppid, args))\n"
-                                "    except OSError:\n"
-                                "        pass\n"
-                                "alive.append((999991, 1, '/System/Applications/Notes.app/Contents/MacOS/Notes'))\n"
-                                "if 'uid=,pid=,ppid=' in mode:\n"
-                                "    for pid, ppid, _ in alive:\n"
+                                "    res = subprocess.run(['/bin/ps', '-p', str(pid), '-o', 'state='], capture_output=True, text=True)\n"
+                                "    st = res.stdout.strip()\n"
+                                "    if res.returncode == 0 and st:\n"
+                                "        alive.append((pid, ppid, st, args))\n"
+                                "alive.append((999991, 1, 'S', '/System/Applications/Notes.app/Contents/MacOS/Notes'))\n"
+                                "if 'uid=,pid=,ppid=,state=' in mode:\n"
+                                "    for pid, ppid, st, _ in alive:\n"
+                                "        print(f'  {uid}  {pid}  {ppid}  {st}')\n"
+                                "elif 'uid=,pid=,ppid=' in mode:\n"
+                                "    for pid, ppid, _, _ in alive:\n"
                                 "        print(f'  {uid}  {pid}  {ppid}')\n"
                                 "elif 'pid=,args=' in mode:\n"
-                                "    for pid, _, args in alive:\n"
+                                "    for pid, _, _, args in alive:\n"
                                 "        print(f'  {pid} {args}')\n"
                                 "else:\n"
                                 "    raise SystemExit(f'Unexpected ps query: {mode}')\n",
@@ -7842,3 +7844,163 @@ class MacArenaInventoryTests(unittest.TestCase):
         finally:
             up_srv.shutdown()
             up_srv.server_close()
+
+    def test_grader_overflow_quiescence_verification_and_directory_fsync(self) -> None:
+        runner = _load_runner()
+
+        # 1) _atomic_write_bytes fsyncs newly created parent hierarchy and containing directory.
+        fsynced_fds: list[int] = []
+        fsynced_dirs: list[Path] = []
+        real_open = runner.os.open
+        real_fsync = runner.os.fsync
+        dir_fd_map: dict[int, Path] = {}
+
+        def spy_open(path_s, flags, *args, **kwargs):
+            fd = real_open(path_s, flags, *args, **kwargs)
+            p = Path(path_s)
+            if p.is_dir():
+                dir_fd_map[fd] = p.resolve()
+            return fd
+
+        def spy_fsync(fd: int) -> None:
+            fsynced_fds.append(fd)
+            if fd in dir_fd_map:
+                fsynced_dirs.append(dir_fd_map[fd])
+            real_fsync(fd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            nested_marker = root / "runs/prod/task-1/attempt.json"
+            with (
+                mock.patch.object(runner.os, "open", side_effect=spy_open),
+                mock.patch.object(runner.os, "fsync", side_effect=spy_fsync),
+            ):
+                runner._atomic_write_bytes(nested_marker, b'{"ok":true}\n')
+            self.assertEqual(nested_marker.read_bytes(), b'{"ok":true}\n')
+            self.assertIn(nested_marker.parent.resolve(), fsynced_dirs)
+            self.assertIn((root / "runs/prod").resolve(), fsynced_dirs)
+            self.assertIn((root / "runs").resolve(), fsynced_dirs)
+            self.assertIn(root, fsynced_dirs)
+
+            # 2) Oversized grader stdout (containing "true\n" within the cap followed by "false\n"
+            #    after MAX_GRADER_OUTPUT_BYTES) MUST fail closed on BOTH guest supervisor and host!
+            grader_key = root / "grader_root_ed25519"
+            grader_key.write_text("root-key", encoding="utf-8")
+
+            real_popen = subprocess.Popen
+
+            def fake_host_overflow_popen(cmd, *args, **kwargs):
+                return real_popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys; sys.stdin.read(); sys.stdout.write('true\\n' + 'x'*500 + '\\nfalse\\n')",
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+
+            with (
+                mock.patch.object(runner, "MAX_GRADER_OUTPUT_BYTES", 64),
+                mock.patch.object(runner.subprocess, "Popen", side_effect=fake_host_overflow_popen),
+            ):
+                resp_host = runner.run_grader_bash("192.0.2.10", grader_key, "echo test")
+                self.assertEqual(resp_host["status"], "error")
+                self.assertIn("exceeded size limit", resp_host["error"])
+                score, err = runner.eval_bash_spec("192.0.2.10", grader_key, [["echo test", 100]])
+                self.assertIsNone(score)
+                self.assertIn("exceeded size limit", err or "")
+
+            sup_res = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    runner._GRADER_SUPERVISOR_PY,
+                    "5.0",
+                    "64",
+                    "tok123",
+                    sys.executable,
+                    "-c",
+                    "import sys; sys.stdout.write('true\\n' + 'x'*500 + '\\nfalse\\n')",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(sup_res.returncode, 126)
+
+            # 3) _GUEST_QUIESCE_PY MUST exit nonzero if a kill target survives or a freeze target
+            #    remains runnable instead of transitioning to stopped state `T`!
+            shim_py = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+            my_uid = os.getuid()
+            base_pids = root / "base_pids"
+            base_pids.write_text("1\n424242\n", encoding="utf-8")
+            base_ld = root / "base_ld.json"
+            base_ld.write_text("{}", encoding="utf-8")
+            exe_ov = root / "exe_ov.json"
+            exe_ov.write_text(
+                json.dumps(
+                    {
+                        "424242": "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+                        "434343": "/opt/homebrew/bin/python3",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            plist_ov = root / "plist_ov.json"
+            plist_ov.write_text("{}", encoding="utf-8")
+            ld_shim = root / "ld_shim.py"
+            ld_shim.write_text(f"#!{shim_py}\nimport sys; sys.exit(0)\n", encoding="utf-8")
+            ld_shim.chmod(0o755)
+
+            for bad_case, ps_row in (
+                (
+                    "runnable_freeze_target",
+                    f"  {my_uid}  424242  1  S",
+                ),
+                (
+                    "surviving_kill_target",
+                    f"  {my_uid}  434343  1  S",
+                ),
+            ):
+                stub_ps = root / f"ps_{bad_case}.py"
+                stub_ps.write_text(
+                    f"#!{shim_py}\n"
+                    "import sys\n"
+                    "m = ' '.join(sys.argv[1:])\n"
+                    "if 'uid=,pid=,ppid=,state=' in m:\n"
+                    f"    print({ps_row!r})\n"
+                    "elif 'pid=,args=' in m:\n"
+                    "    print('  424242 /Applications/Visual Studio Code.app/Contents/MacOS/Electron --reuse-window')\n"
+                    "    print('  434343 /opt/homebrew/bin/python3 worker.py')\n",
+                    encoding="utf-8",
+                )
+                stub_ps.chmod(0o755)
+                q_code = (
+                    runner._GUEST_QUIESCE_PY.replace('"/bin/ps"', repr(str(stub_ps)))
+                    .replace('"/bin/launchctl"', repr(str(ld_shim)))
+                    .replace("os.kill(", "(lambda *_a: (_ for _ in ()).throw(PermissionError('denied')))(")
+                    .replace("time.sleep(0.05)", "time.sleep(0.002)")
+                    .replace("time.sleep(0.1)", "time.sleep(0.002)")
+                )
+                q_run = subprocess.run(
+                    [
+                        shim_py,
+                        "-I",
+                        "-",
+                        str(my_uid),
+                        str(base_pids),
+                        str(base_ld),
+                        str(exe_ov),
+                        str(plist_ov),
+                        str(my_uid),
+                    ],
+                    input=q_code,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertNotEqual(q_run.returncode, 0, bad_case)
+                self.assertIn(
+                    "Guest process quiescence verification failed", q_run.stderr, bad_case
+                )
