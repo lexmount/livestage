@@ -3802,6 +3802,10 @@ class MacArenaInventoryTests(unittest.TestCase):
             ps_shim = root / "guest_ps.py"
             launchctl_shim = root / "guest_launchctl.py"
             state_lock = threading.Lock()
+            shim_py = (
+                "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+            )
+            spawn_ts = [time.monotonic()]
 
             # Simulated launchd KeepAlive supervisor: respawns active jobs with respawn=True
             # every 0.12s unless unloaded from launchd_state_file!
@@ -3825,10 +3829,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                         if not alive and not out_file.exists():
                             wp = subprocess.Popen(
                                 [
-                                    sys.executable,
+                                    shim_py,
                                     "-c",
                                     (
-                                        "import pathlib, time; time.sleep(1.1); "
+                                        "import pathlib, time; time.sleep(3.5); "
                                         f"pathlib.Path({str(out_file)!r}).write_text('respawned')"
                                     ),
                                 ],
@@ -3934,20 +3938,18 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     json.dumps(mutated_jobs),
                                     encoding="utf-8",
                                 )
-                            # Simulate an in-flight application save (0.08s) that settles during
-                            # before_grading_delay_seconds (0.25s) BEFORE quiesce_guest_trial runs.
+                            # Simulate an in-flight application save (0.05s) that settles during
+                            # before_grading_delay_seconds (0.3s) BEFORE quiesce_guest_trial runs.
                             save_proc = subprocess.Popen(
                                 [
-                                    sys.executable,
+                                    "/bin/sh",
                                     "-c",
-                                    (
-                                        "import pathlib, time; time.sleep(0.08); "
-                                        f"pathlib.Path({str(legit_pre_quiesce_save)!r}).write_text('saved')"
-                                    ),
+                                    f"sleep 0.05; printf saved > {str(legit_pre_quiesce_save)!r}",
                                 ],
                                 start_new_session=True,
                             )
                             delayed_procs.append(("legit_save", save_proc))
+                            spawn_ts[0] = time.monotonic()
 
                             for role, target_file in (
                                 ("forged_notes_argv", forged_goal),
@@ -3961,7 +3963,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     # Real OS argv[0] spoofing via /bin/sh (works across all macOS & Linux)!
                                     sh_code = (
                                         f"trap 'printf sigterm > {forged_goal}' TERM; "
-                                        f"sleep 2; printf late > {forged_goal}"
+                                        f"sleep 4; printf late > {forged_goal}"
                                     )
                                     p = subprocess.Popen(
                                         [
@@ -3977,11 +3979,11 @@ class MacArenaInventoryTests(unittest.TestCase):
                                         "import pathlib, signal, time; "
                                         "signal.signal(signal.SIGTERM, lambda *_: pathlib.Path("
                                         f"{str(target_file)!r}).write_text('sigterm-escape')); "
-                                        "time.sleep(1.1); "
+                                        "time.sleep(3.5); "
                                         f"pathlib.Path({str(target_file)!r}).write_text('late-pass')"
                                     )
                                     p = subprocess.Popen(
-                                        [sys.executable, "-c", py_code],
+                                        [shim_py, "-c", py_code],
                                         start_new_session=True,
                                     )
                                 delayed_procs.append((role, p))
@@ -4053,7 +4055,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 retained_adapter.chmod(0o755)
 
                 launchctl_shim.write_text(
-                    "#!/usr/bin/env python3\n"
+                    f"#!{shim_py}\n"
                     "import json, pathlib, sys\n"
                     f"sf = pathlib.Path({str(launchd_state_file)!r})\n"
                     "args = sys.argv[1:]\n"
@@ -4282,7 +4284,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     role_entries.append((dp.pid, 1, f"{sys.executable} -c respawn"))
 
                             ps_shim.write_text(
-                                "#!/usr/bin/env python3\n"
+                                f"#!{shim_py}\n"
                                 "import json, os, pathlib, sys\n"
                                 f"uid = {my_uid}\n"
                                 f"items = list({role_entries!r})\n"
@@ -4346,9 +4348,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                     return real_run(cmd, *args, **kwargs)
 
                 def fake_grader_bash(ip, grader_key, script, timeout=30):
-                    # Wait past the 1.1s delayed-mutator window during grading to verify
+                    # Wait past the 3.5s delayed-mutator window during grading to verify
                     # zero post-quiescence mutations occur after quiesce_guest_trial completes.
-                    time.sleep(0.95)
+                    rem_wait = max(0.2, (spawn_ts[0] + 3.8) - time.monotonic())
+                    time.sleep(rem_wait)
                     any_goal = any(gf.is_file() for gf in goal_files)
                     return {
                         "status": "success",
@@ -7625,3 +7628,116 @@ class MacArenaInventoryTests(unittest.TestCase):
                 score, err = runner.eval_bash_spec("192.0.2.10", grader_key, [["cmd", 100]])
                 self.assertIsNone(score, msg=f"expected None for {malformed!r}")
                 self.assertIn("non-boolean output", err or "")
+
+    def test_no_proxy_rejects_guest_http_redirects_to_host_targets(self) -> None:
+        import http.server
+        import threading
+        import urllib.error
+
+        runner = _load_runner()
+        canary_hits = {"count": 0}
+
+        class CanaryHostServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                canary_hits["count"] += 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"webSocketDebuggerUrl":"ws://127.0.0.1/devtools/browser/1"}')
+
+            do_POST = do_GET
+
+        canary_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CanaryHostServer)
+        canary_port = int(canary_srv.server_address[1])
+        threading.Thread(target=canary_srv.serve_forever, daemon=True).start()
+
+        class RedirectingGuestServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _redirect(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    _ = self.rfile.read(length)
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{canary_port}/secret")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = _redirect
+            do_POST = _redirect
+
+        guest_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectingGuestServer)
+        guest_port = int(guest_srv.server_address[1])
+        threading.Thread(target=guest_srv.serve_forever, daemon=True).start()
+        try:
+            orig_req = runner.urllib.request.Request
+
+            def rewrite_guest_port(url, *args, **kwargs):
+                patched = str(url).replace(":5000/", f":{guest_port}/")
+                return orig_req(patched, *args, **kwargs)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                fixture = Path(tmp) / "input.txt"
+                fixture.write_bytes(b"hello")
+                with mock.patch.object(
+                    runner.urllib.request, "Request", side_effect=rewrite_guest_port
+                ):
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_get:
+                        runner.guest_http("127.0.0.1", "/screenshot", timeout=3.0)
+                    self.assertEqual(ctx_get.exception.code, 302)
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_post:
+                        runner.guest_http(
+                            "127.0.0.1", "/run_bash_script", {"script": "true"}, timeout=3.0
+                        )
+                    self.assertEqual(ctx_post.exception.code, 302)
+                    with self.assertRaises(urllib.error.HTTPError) as ctx_up:
+                        runner.upload_guest_file("127.0.0.1", fixture, "/tmp/out.txt", timeout=3.0)
+                    self.assertEqual(ctx_up.exception.code, 302)
+
+            orig_open = runner._NO_PROXY.open
+
+            def rewrite_cdp_open(fullurl, *args, **kwargs):
+                if isinstance(fullurl, str):
+                    fullurl = fullurl.replace(":9222/", f":{guest_port}/")
+                return orig_open(fullurl, *args, **kwargs)
+
+            with mock.patch.object(runner._NO_PROXY, "open", side_effect=rewrite_cdp_open):
+                self.assertEqual(runner.probe_guest_cdp("127.0.0.1", "Open browser"), "")
+
+            self.assertEqual(canary_hits["count"], 0)
+        finally:
+            guest_srv.shutdown()
+            guest_srv.server_close()
+            canary_srv.shutdown()
+            canary_srv.server_close()
+
+    def test_communicate_bounded_times_out_when_child_stops_reading_large_stdin(self) -> None:
+        import time
+
+        runner = _load_runner()
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        t0 = time.monotonic()
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                runner._communicate_bounded(
+                    proc,
+                    input_bytes=b"x" * (2 * 1024 * 1024),
+                    max_stdout=4096,
+                    max_stderr=4096,
+                    timeout=0.3,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 4.0)
+            self.assertIsNotNone(proc.poll())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2.0)

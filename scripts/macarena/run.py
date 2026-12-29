@@ -1176,7 +1176,15 @@ def run_directory_lock(runs_root: Path):
                     os.close(fd)
 
 
-_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirects are not allowed", headers, fp)
+
+
+_NO_PROXY = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 def _read_bounded_http_response(
@@ -1307,7 +1315,8 @@ def _communicate_bounded(
     max_stderr: int,
     timeout: float,
 ) -> tuple[bytes, bytes, bool, bool]:
-    """Communicate with a subprocess while bounding buffered stdout/stderr in memory."""
+    """Communicate with a subprocess while bounding stdin delivery and stdout/stderr within `timeout`."""
+    deadline = time.monotonic() + max(0.0, float(timeout))
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
     out_total = 0
@@ -1343,7 +1352,33 @@ def _communicate_bounded(
                 else:
                     out_total += len(piece)
         finally:
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, ValueError):
+                pipe.close()
+
+    stdin_pipe = proc.stdin
+    proc.stdin = None
+
+    def writer(pipe, payload: bytes | None) -> None:
+        if pipe is None:
+            return
+        try:
+            if payload:
+                view = memoryview(payload)
+                offset = 0
+                while offset < len(view):
+                    chunk = view[offset : offset + 32768]
+                    written = pipe.write(chunk)
+                    if written is None:
+                        offset += len(chunk)
+                    elif written <= 0:
+                        break
+                    else:
+                        offset += written
+                pipe.flush()
+        except (OSError, ValueError):
+            pass
+        finally:
+            with contextlib.suppress(OSError, ValueError):
                 pipe.close()
 
     t_out = threading.Thread(
@@ -1352,24 +1387,29 @@ def _communicate_bounded(
     t_err = threading.Thread(
         target=reader, args=(proc.stderr, err_chunks, max_stderr, True), daemon=True
     )
+    t_in: threading.Thread | None = None
+    if stdin_pipe is not None:
+        t_in = threading.Thread(target=writer, args=(stdin_pipe, input_bytes), daemon=True)
     t_out.start()
     t_err.start()
-    if proc.stdin is not None:
-        try:
-            if input_bytes:
-                proc.stdin.write(input_bytes)
-            proc.stdin.close()
-        except OSError:
-            with contextlib.suppress(OSError):
-                proc.stdin.close()
+    if t_in is not None:
+        t_in.start()
     try:
-        proc.wait(timeout=timeout)
+        if t_in is not None:
+            t_in.join(timeout=max(0.0, deadline - time.monotonic()))
+            if t_in.is_alive():
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+        proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=5.0)
+        if t_in is not None:
+            t_in.join(timeout=2.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
         raise
+    if t_in is not None:
+        t_in.join(timeout=2.0)
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
     return b"".join(out_chunks), b"".join(err_chunks), out_over, err_over
@@ -3870,7 +3910,8 @@ class _TrialGateway:
         expected_model: str,
         expected_reasoning_effort: str,
     ) -> dict:
-        with self._lock:
+        with self._cond:
+            self._cond.wait_for(lambda: self._in_flight_requests == 0, timeout=2.0)
             reqs = [dict(r) for r in self._provider_requests]
             acc = self._accepted_count
             rej = self._rejected_count
@@ -4137,6 +4178,25 @@ class _TrialGateway:
                 err_reason = "Upstream provider connection failed"
                 resp_sha256: str | None = None
                 headers_sent = False
+                slot_completed = False
+
+                def _finish_slot() -> None:
+                    nonlocal slot_completed
+                    if slot_completed:
+                        return
+                    slot_completed = True
+                    gateway._complete_in_flight_request(
+                        method=self.command,
+                        path=req_path,
+                        accepted=req_accepted,
+                        model=obs_model,
+                        reasoning_effort=obs_effort,
+                        body=raw_body,
+                        status_code=obs_status,
+                        response_sha256=resp_sha256,
+                        error=err_reason,
+                    )
+
                 try:
                     conn.request(self.command, req_path, body=body, headers=fwd_headers)
                     if conn.sock is not None:
@@ -4184,16 +4244,19 @@ class _TrialGateway:
                         err_reason = (
                             f"Upstream provider response exceeded {MAX_PROXY_RESPONSE_BYTES} bytes"
                         )
+                        _finish_slot()
                         with contextlib.suppress(OSError):
                             self.send_error(502, "Upstream provider response exceeded size limit")
                         headers_sent = True
                     elif incomplete_read or getattr(resp, "length", None) not in (None, 0):
                         err_reason = "Incomplete upstream provider response"
+                        _finish_slot()
                         with contextlib.suppress(OSError):
                             self.send_error(502, "Incomplete upstream provider response")
                         headers_sent = True
                     elif obs_status != 200:
                         err_reason = f"Upstream provider returned HTTP {obs_status}"
+                        _finish_slot()
                         raw_err_body = bytes(resp_buf)
                         with contextlib.suppress(OSError):
                             self.send_response_only(obs_status, resp.reason)
@@ -4215,6 +4278,7 @@ class _TrialGateway:
                         )
                         if decomp_bytes is None:
                             err_reason = decomp_err
+                            _finish_slot()
                             with contextlib.suppress(OSError):
                                 self.send_error(502, "Invalid upstream provider response encoding")
                             headers_sent = True
@@ -4226,6 +4290,7 @@ class _TrialGateway:
                             )
                             if not resp_ok:
                                 err_reason = resp_err
+                                _finish_slot()
                                 with contextlib.suppress(OSError):
                                     self.send_error(
                                         502, "Invalid upstream provider inference response"
@@ -4249,23 +4314,15 @@ class _TrialGateway:
                                     req_accepted = True
                                     err_reason = ""
                                     resp_sha256 = hashlib.sha256(decomp_bytes).hexdigest()
+                                _finish_slot()
                 except (http.client.HTTPException, OSError, TimeoutError, ValueError) as exc:
                     err_reason = f"Upstream provider error: {type(exc).__name__}"
+                    _finish_slot()
                     if not headers_sent:
                         with contextlib.suppress(OSError):
                             self.send_error(502, "Upstream provider error")
                 finally:
-                    gateway._complete_in_flight_request(
-                        method=self.command,
-                        path=req_path,
-                        accepted=req_accepted,
-                        model=obs_model,
-                        reasoning_effort=obs_effort,
-                        body=raw_body,
-                        status_code=obs_status,
-                        response_sha256=resp_sha256,
-                        error=err_reason,
-                    )
+                    _finish_slot()
                     if conn.sock is not None:
                         gateway._untrack(conn.sock)
                     conn.close()
