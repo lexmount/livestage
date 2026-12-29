@@ -186,14 +186,18 @@ def load(paths, file):
         "Unknown release",
     )
     sections = data["studies"]
+    stems = [p.stem for p in paths]
     validate(
         set(sections) == set(FILES)
-        and len(paths) == len(FILES)
-        and {p.stem for p in paths} == set(FILES),
+        and len(stems) == len(set(stems))
+        and set(FILES).issubset(stems),
         "Incomplete comparison",
     )
     for path in paths:
         study = Study(path.read_bytes())
+        if path.stem not in sections:
+            yield study, None, study.snapshot()
+            continue
         section = sections[path.stem]
         validate(len(section["records"]) == FILES[path.stem], "Incomplete benchmark")
         result = compare(study, section, revision=data["revision"])

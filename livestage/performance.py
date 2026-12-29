@@ -24,6 +24,29 @@ def distribution(values):
 
 def timings(data):
     edition = data.get("edition")
+    if edition == "macarena-1":
+        result = {}
+        for product in data["products"]:
+            trials = [r["runs"][product] for r in data["rows"]]
+            in_tok = sum(r["input_tokens"] for r in trials)
+            ca_tok = sum(r["cache_read_tokens"] for r in trials)
+            ou_tok = sum(r["output_tokens"] for r in trials)
+            std_usd = round(
+                ((in_tok - ca_tok) * 0.30 + ca_tok * 0.006 + ou_tok * 1.20) / 1_000_000,
+                4,
+            )
+            result[product] = dict(
+                costUsd=std_usd,
+                usage=dict(
+                    turns=sum(r["turns"] for r in trials),
+                    tools=sum(r["actions"] for r in trials),
+                    input_tokens=in_tok,
+                    cache_read_tokens=ca_tok,
+                    output_tokens=ou_tok,
+                ),
+                times=dict(session=distribution(r["elapsed_ms"] for r in trials)),
+            )
+        return result
     runs = data.get("runs", {})
     result = {}
     products = PRODUCTS + (("glide",) if "glide" in runs else ())
@@ -123,22 +146,27 @@ COST = (
 
 
 def render(data, t):
+    from html import escape as esc
+
     from .paired import table
 
     measurements = timings(data)
+    product_labels = {
+        k: v["name"] for k, v in (data.get("products") or {}).items() if isinstance(v, dict)
+    }
     rows = []
     for key, record in measurements.items():
         for label, d in record["times"].items():
             rows.append(
                 [
-                    key.capitalize(),
+                    esc(product_labels.get(key, key.capitalize())),
                     t(*LABELS[label]),
                     d["n"],
                     d["medianMs"] if d["n"] else "—",
                     d["p95Ms"] if d["n"] else "—",
                 ]
             )
-    kind = next(iter(measurements["skydive"]["times"]))
+    kind = next(iter(next(iter(measurements.values()))["times"]))
     body = table(
         [
             t("Product", "产品"),
@@ -149,6 +177,23 @@ def render(data, t):
         ],
         rows,
     )
+    if data.get("edition") == "macarena-1":
+        bills = [
+            f"{esc(product_labels[k])} ${rec['costUsd']:.2f} ({rec['usage']['tools']} "
+            + t("actions", "次桌面调用")
+            + ")"
+            for k, rec in measurements.items()
+        ]
+        body += (
+            "<p>"
+            + t(
+                "Session time covers the complete agent execution on all 49 tasks, including failed and turn-capped runs. Standard list token cost across 49 tasks (off-peak is 50%): ",
+                "会话耗时统计全部 49 题的智能体执行时长（含失败及达到回合上限的会话）。49 题累计标准挂牌 Token 费用（闲时为 5 折）：",
+            )
+            + " · ".join(bills)
+            + ".</p>"
+        )
+        return f"<h2>{t('Timing and cost', '速度与成本')}</h2>" + body
     free = measurements["freefall"]
     if kind == "silence":
         total = free["clips"]

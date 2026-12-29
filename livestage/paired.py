@@ -721,6 +721,10 @@ def edition(output, language, other, study, sample):
         from . import games
 
         names = tuple(games.LABELS[p] for p in games.products(study.rows))
+    elif study.kind == "macarena":
+        from . import macarena_results
+
+        names = tuple(macarena_results.product_names(study.rows).values())
 
     links = [
         (page.route, t(page.title, label))
@@ -742,7 +746,7 @@ def edition(output, language, other, study, sample):
         )
         html = f'''<!doctype html><html lang="{language}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{esc(page.title)} · {" × ".join(names)} · {suite}</title>
+<title>{esc(page.title)} · {" × ".join(esc(name) for name in names)} · {esc(suite)}</title>
 <link rel="stylesheet" href="../report.css">{shell.HEAD_SCRIPT}</head>
 <body>{header}<main data-page-role="{page.role}">{compose(page.role, content)}</main>
 <footer><a href="https://livestage.lexmount.io/">LiveStage</a>　/　{suite}　·　{"Seed 1　·　" if study.adapter.track == "computer-use" else ""}{stamp}　<a href="paired.json">JSON</a></footer>

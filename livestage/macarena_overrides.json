@@ -1,0 +1,59 @@
+{
+  "d2b53cf2-aa18-44aa-a8d5-84194a7791d0": {
+    "category": "advanced_apps",
+    "override_type": "evaluator_only",
+    "upstream_bug": "Instruction requires creating 'Data_Exploration.ipynb' on Desktop (and pre_command cleans ~/Desktop/Data_Exploration.ipynb), whereas upstream evaluator checks ~/Documents/Data_Exploration.ipynb.",
+    "evaluator": [
+      [
+        "[ -s ~/Desktop/Data_Exploration.ipynb ] && python3 -I -c \"import json,os,sys; d=json.load(open(os.path.expanduser('~/Desktop/Data_Exploration.ipynb'))); sys.exit(0 if isinstance(d,dict) and 'cells' in d and 'nbformat' in d else 1)\" && pgrep -f -i jupyter >/dev/null && echo True || echo False",
+        100
+      ]
+    ]
+  },
+  "7b655b3b-5c21-41cb-a7ba-52cfe076e92f": {
+    "category": "file_management",
+    "override_type": "setup_and_evaluator",
+    "upstream_bug": "DesktopEnv uploads proposal_draft.pdf via pre_upload_files BEFORE pre_command, and upstream pre_command runs `rm -f ~/Documents/PreviewTasks/proposal_draft.pdf`, deleting the input PDF. Upstream evaluator also required mtime within 10s of grading.",
+    "pre_command": "osascript -e 'tell application \"Preview\" to quit' && sleep 2 && mkdir -p ~/Documents/PreviewTasks/",
+    "evaluator": [
+      [
+        "/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -I -c \"import os,sys,Quartz; p=os.path.expanduser('~/Documents/PreviewTasks/proposal_draft.pdf'); u=Quartz.CFURLCreateFromFileSystemRepresentation(None,p.encode(),len(p.encode()),False) if os.path.isfile(p) else None; d=Quartz.CGPDFDocumentCreateWithURL(u) if u else None; n=Quartz.CGPDFDocumentGetNumberOfPages(d) if d else 0; r1=Quartz.CGPDFPageGetBoxRect(Quartz.CGPDFDocumentGetPage(d,1),Quartz.kCGPDFMediaBox) if n==2 else None; r2=Quartz.CGPDFPageGetBoxRect(Quartz.CGPDFDocumentGetPage(d,2),Quartz.kCGPDFMediaBox) if n==2 else None; ok=bool(n==2 and 150<r1.size.width<170 and 230<r1.size.height<250 and 185<r2.size.width<200 and 335<r2.size.height<350); print('True' if ok else 'False')\"",
+        100
+      ]
+    ]
+  },
+  "5649b5ef-5592-4c35-bed0-631809292b61": {
+    "category": "productivity",
+    "override_type": "evaluator_only",
+    "upstream_bug": "Obsidian installs community plugins under <vault>/.obsidian/plugins/<id>, whereas upstream evaluator checks ~/Documents/ResearchVault/obsidian-excalidraw-plugin.",
+    "evaluator": [
+      [
+        "[ -d ~/Documents/ResearchVault/.obsidian/plugins/obsidian-excalidraw-plugin ] && [ -s ~/Documents/ResearchVault/.obsidian/plugins/obsidian-excalidraw-plugin/main.js ] && grep -q 'obsidian-excalidraw-plugin' ~/Documents/ResearchVault/.obsidian/community-plugins.json 2>/dev/null && echo True || echo False",
+        100
+      ]
+    ]
+  },
+  "881123b1-c858-4eef-96bf-0fa6c2394b83": {
+    "category": "system_and_interface",
+    "override_type": "setup_and_evaluator",
+    "upstream_bug": "Instruction asks to resize all images in Desktop/Images to width 600px maintaining aspect ratio in-place, whereas upstream pre_command and evaluator were copy-pasted from task 89d5a9b2 (Pictures/To Convert/*.png -> Pictures/Converted/*.jpg).",
+    "pre_command": "osascript -e 'tell application \"Automator\" to quit' && sleep 2 && rm -rf \"$HOME/Desktop/Images\" && mkdir -p \"$HOME/Desktop/Images\" && /opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -I -c \"import os; from PIL import Image; d=os.path.expanduser('~/Desktop/Images'); Image.new('RGB',(800,600),(40,110,200)).save(os.path.join(d,'image1.jpg')); Image.new('RGB',(1200,800),(200,90,50)).save(os.path.join(d,'image2.png'))\"",
+    "evaluator": [
+      [
+        "/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -I -c \"import os; from PIL import Image; d=os.path.expanduser('~/Desktop/Images'); i1=os.path.join(d,'image1.jpg'); i2=os.path.join(d,'image2.png'); s1=Image.open(i1).size if os.path.isfile(i1) else (0,0); s2=Image.open(i2).size if os.path.isfile(i2) else (0,0); ok=(s1[0]==600 and abs(s1[1]-450)<=2 and s2[0]==600 and abs(s2[1]-400)<=2); print('True' if ok else 'False')\"",
+        100
+      ]
+    ]
+  },
+  "450f6f33-bf2c-43bf-a349-4363e9b75740": {
+    "category": "system_apps",
+    "override_type": "evaluator_only",
+    "upstream_bug": "Upstream evaluator pasted an unrelated Setapp Session YouTube-blocker script as a single-line semicolon-joined `python3 -c` command with `def` statements, causing `SyntaxError`.",
+    "evaluator": [
+      [
+        "open -gj -a Contacts && sleep 2 && osascript -e 'tell application \"Contacts\"\ntry\nset sarahs to (every person whose name is \"Sarah Connor\")\nif (count of sarahs) is not 1 then return \"False\"\nset s to item 1 of sarahs\nset phoneVals to (value of every phone of s) as string\nset emailVals to (value of every email of s) as string\nset streetVals to (street of every address of s) as string\nif (phoneVals contains \"0123\") and (emailVals contains \"sarah.connor@cyberdyne.com\") and (streetVals contains \"123 Future Lane\") and ((count of people) ≥ 4) then\nreturn \"True\"\nelse\nreturn \"False\"\nend if\non error\nreturn \"False\"\nend try\nend tell'",
+        100
+      ]
+    ]
+  }
+}
