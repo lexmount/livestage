@@ -8507,3 +8507,52 @@ class MacArenaInventoryTests(unittest.TestCase):
                     )
                 self.assertEqual(deleted_uuids, [])
                 self.assertTrue((doc_bundle / "config.plist").is_file())
+
+    def test_seatbelt_blocks_keychain_and_seal_rewrites_plural_networks(self) -> None:
+        import shutil
+
+        runner = _load_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            sbox = root / "sbox"
+            allowed = root / "allowed"
+            prot = root / "prot"
+            for d in (sbox, allowed, prot):
+                d.mkdir()
+            pol = runner.build_seatbelt_policy(
+                sandbox_dir=sbox,
+                allowed_roots=(allowed,),
+                protected_roots=(prot,),
+                real_home=Path.home(),
+            )
+            self.assertNotIn("com.apple.SecurityServer", pol)
+            self.assertNotIn("(allow process-exec)\n", pol)
+            self.assertIn('(literal "/usr/bin/security")', pol)
+            if Path("/usr/bin/sandbox-exec").is_file() and Path("/usr/bin/security").is_file():
+                sec_res = subprocess.run(
+                    ["/usr/bin/sandbox-exec", "-p", pol, "/usr/bin/security", "list-keychains"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(sec_res.returncode, 0)
+
+            src = _write_valid_utm_template(root / "src_w", "SourcePlural")
+            src_cfg = plistlib.loads((src / "config.plist").read_bytes())
+            orig_mac_0 = "02:aa:bb:cc:dd:01"
+            orig_mac_1 = "02:aa:bb:cc:dd:02"
+            src_cfg.pop("Network", None)
+            src_cfg["Networks"] = [
+                {"MacAddress": orig_mac_0, "NetworkMode": "Emulated"},
+                {"MacAddress": orig_mac_1, "Mode": "Emulated"},
+            ]
+            (src / "config.plist").write_bytes(plistlib.dumps(src_cfg))
+            dst = root / "dst_w/templates/LiveStageMacArena.utm"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst)
+            runner.sanitize_and_seal_utm_template(src, dst, name="LiveStageMacArena")
+            sealed_cfg = plistlib.loads((dst / "config.plist").read_bytes())
+            self.assertEqual(len(sealed_cfg["Networks"]), 2)
+            self.assertNotEqual(sealed_cfg["Networks"][0]["MacAddress"], orig_mac_0)
+            self.assertNotEqual(sealed_cfg["Networks"][1]["MacAddress"], orig_mac_1)
+            self.assertEqual(sealed_cfg["Networks"][0]["NetworkMode"], "Shared")
+            self.assertEqual(sealed_cfg["Networks"][1]["Mode"], "Shared")

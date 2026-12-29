@@ -582,31 +582,40 @@ def sanitize_and_seal_utm_template(
         sys_cfg["Boot"] = boot_s
         cfg["System"] = sys_cfg
 
-    displays = cfg.get("Display")
-    if isinstance(displays, list) and displays and isinstance(displays[0], dict):
-        displays = list(displays)
-        d0 = dict(displays[0])
-        d0["DynamicResolution"] = False
-        displays[0] = d0
-        cfg["Display"] = displays
+    for disp_key in ("Display", "Displays"):
+        displays = cfg.get(disp_key)
+        if isinstance(displays, list) and displays:
+            cleaned_displays = []
+            for d_entry in displays:
+                if isinstance(d_entry, dict):
+                    dcopy = dict(d_entry)
+                    dcopy["DynamicResolution"] = False
+                    cleaned_displays.append(dcopy)
+                else:
+                    cleaned_displays.append(d_entry)
+            cfg[disp_key] = cleaned_displays
 
     rand_mac = mac_addr or ("02:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(5)))
-    nets = cfg.get("Network")
-    if isinstance(nets, list) and nets:
-        cleaned_nets = []
-        for idx, entry in enumerate(nets):
-            if not isinstance(entry, dict):
-                raise ValueError(f"Invalid Network[{idx}] entry in UTM config.plist")
-            ncopy = dict(entry)
-            if idx == 0:
-                ncopy["MacAddress"] = rand_mac
-            if "NetworkMode" in ncopy:
-                ncopy["NetworkMode"] = "Shared"
-            else:
-                ncopy["Mode"] = "Shared"
-            ncopy.pop("PortForward", None)
-            cleaned_nets.append(ncopy)
-        cfg["Network"] = cleaned_nets
+    for net_key in ("Network", "Networks"):
+        nets = cfg.get(net_key)
+        if isinstance(nets, list) and nets:
+            cleaned_nets = []
+            for idx, entry in enumerate(nets):
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Invalid {net_key}[{idx}] entry in UTM config.plist")
+                ncopy = dict(entry)
+                ncopy["MacAddress"] = (
+                    rand_mac
+                    if idx == 0
+                    else ("02:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(5)))
+                )
+                if "NetworkMode" in ncopy:
+                    ncopy["NetworkMode"] = "Shared"
+                else:
+                    ncopy["Mode"] = "Shared"
+                ncopy.pop("PortForward", None)
+                cleaned_nets.append(ncopy)
+            cfg[net_key] = cleaned_nets
 
     _atomic_write_bytes(dst_bundle / "config.plist", plistlib.dumps(cfg))
     validate_utm_template(dst_bundle)
@@ -4850,13 +4859,13 @@ def build_seatbelt_policy(
                 )
 
     runtime_roots = [sbox, *resolved_allowed]
-    base_py = Path(sys.base_prefix).resolve()
-    if (
-        base_py != home
-        and not home.is_relative_to(base_py)
-        and not any(_paths_overlap(base_py, bad) for bad in forbidden)
-    ):
-        runtime_roots.append(base_py)
+    for py_root in (Path(sys.base_prefix).resolve(), Path(sys.prefix).resolve()):
+        if (
+            py_root != home
+            and not home.is_relative_to(py_root)
+            and not any(_paths_overlap(py_root, bad) for bad in forbidden)
+        ):
+            runtime_roots.append(py_root)
     unique_runtime = tuple(dict.fromkeys(runtime_roots))
 
     meta_set = {f'(literal "{lit}")' for lit in _SYSTEM_METADATA_LITERALS}
@@ -4866,28 +4875,52 @@ def build_seatbelt_policy(
     meta_rules = "\n  ".join(sorted(meta_set))
 
     sys_read_rules = "\n  ".join(f'(subpath "{sp}")' for sp in _SYSTEM_READ_SUBPATHS)
+    sys_exec_subpaths = (
+        "/bin",
+        "/sbin",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/libexec",
+        "/usr/local",
+        "/opt/homebrew",
+        "/Library/Apple",
+        "/Library/Developer",
+        "/Library/Frameworks",
+        "/System/Library/Frameworks",
+        "/System/Library/PrivateFrameworks",
+        "/System/Volumes/Preboot/Cryptexes/App/usr",
+        "/Applications/Xcode.app",
+    )
+    sys_exec_rules = "\n  ".join(f'(subpath "{sp}")' for sp in sys_exec_subpaths)
     runtime_read_rules = "\n  ".join(f"(subpath {_sbpl_quote(p)})" for p in unique_runtime)
     deny_final_rules = "\n  ".join(f"(subpath {_sbpl_quote(p)})" for p in forbidden)
 
     ports = sorted({int(p) for p in allowed_localhost_ports if 1 <= int(p) <= 65535})
     port_rules = "".join(f'\n  (remote tcp "localhost:{port}")' for port in ports)
 
-    # True default-deny Seatbelt profile: blocks host AppleEvents/osascript, host app launch,
+    # True default-deny Seatbelt profile: blocks host AppleEvents/osascript, host keychain/SecurityServer,
     # unlisted Mach services, session detachment (setpgid=82, setsid=147), writes outside sbox,
-    # reads outside system/runtime roots, and ALL network traffic except the runner's per-trial
+    # reads/execs outside allowlisted system/runtime roots, and ALL network traffic except per-trial
     # loopback forwarder ports (no blanket localhost:* and no wildcard external TCP).
     return (
         "(version 1)\n"
         "(deny default)\n"
         "(deny appleevent-send)\n"
         "(allow process-fork)\n"
-        "(allow process-exec)\n"
+        f"(allow process-exec\n  {sys_exec_rules}\n  {runtime_read_rules})\n"
         "(deny process-exec\n"
+        '  (literal "/usr/bin/security")\n'
         '  (literal "/usr/bin/osascript")\n'
         '  (literal "/usr/bin/open")\n'
         '  (literal "/usr/bin/automator")\n'
         '  (literal "/usr/bin/shortcuts")\n'
-        '  (subpath "/Applications/UTM.app"))\n'
+        '  (literal "/bin/launchctl")\n'
+        '  (literal "/usr/sbin/screencapture")\n'
+        '  (literal "/usr/bin/pbcopy")\n'
+        '  (literal "/usr/bin/pbpaste")\n'
+        '  (subpath "/System/Applications")\n'
+        '  (subpath "/Applications/UTM.app")\n'
+        f"  {deny_final_rules})\n"
         "(deny syscall-unix (syscall-number 82) (syscall-number 147))\n"
         "(allow signal (target same-sandbox))\n"
         "(allow process-info* (target same-sandbox))\n"
@@ -4895,10 +4928,7 @@ def build_seatbelt_policy(
         "(allow mach-lookup\n"
         '  (global-name "com.apple.system.logger")\n'
         '  (global-name "com.apple.system.notification_center")\n'
-        '  (global-name "com.apple.system.opendirectoryd.libinfo")\n'
-        '  (global-name "com.apple.trustd")\n'
-        '  (global-name "com.apple.trustd.agent")\n'
-        '  (global-name "com.apple.SecurityServer"))\n'
+        '  (global-name "com.apple.system.opendirectoryd.libinfo"))\n'
         "(allow file-ioctl\n"
         '  (literal "/dev/null")\n'
         '  (literal "/dev/zero")\n'
