@@ -493,8 +493,15 @@ def validate_utm_template(bundle_dir: Path, *, allow_pre_seal_clipboard: bool = 
             raise ValueError("Invalid System section in UTM config.plist")
         sys_rest = dict(sys_cfg)
         if "MacPlatform" in sys_rest and sys_rest["MacPlatform"] is not None:
+            platform = sys_rest.pop("MacPlatform")
+            if isinstance(platform, dict) and "AuxiliaryStoragePath" in platform:
+                # MacPaw's Apple VM stores firmware state beside the guest disk.
+                platform = platform.copy()
+                aux = bundle_root / "Data" / "AuxiliaryStorage"
+                if platform.pop("AuxiliaryStoragePath") != aux.name or not aux.is_file():
+                    raise ValueError("Expected bundle-local Data/AuxiliaryStorage")
             _validate_platform_identity(
-                sys_rest.pop("MacPlatform"),
+                platform,
                 section="System.MacPlatform",
                 allowed_keys=frozenset({"HardwareModel", "MachineIdentifier"}),
             )
@@ -5165,8 +5172,6 @@ def invoke_adapter(
             finally:
                 _terminate_process_group(proc.pid, proc, trial_token)
                 log_thread.join(timeout=2.0)
-                if not log_thread.is_alive():
-                    proc.stdout.close()
                 if quota_error is None:
                     quota_error = _staging_usage_exceeded(
                         sbox, MAX_STAGE_TOTAL_BYTES, MAX_STAGE_FILES
@@ -6145,7 +6150,7 @@ def resolve_profile(
         return saved
     created = macarena.check_profile(
         dict(
-            model="deepseek-v4.1-flash-1214" if model is None else model,
+            model="deepseek-flash" if model is None else model,
             reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
             max_turns=60 if max_turns is None else max_turns,
             timeout_s=1800 if timeout_s is None else timeout_s,
@@ -6220,7 +6225,7 @@ def main(argv: list[str] | None = None):
     )
     parser.add_argument("--template", default=DEFAULT_TEMPLATE, help="Prepared stopped UTM name")
     parser.add_argument("--ids", nargs="+", help="Optional subset of task UUIDs to run")
-    parser.add_argument("--model", help="Model name (defaults to deepseek-v4.1-flash-1214 on init)")
+    parser.add_argument("--model", help="Model name (defaults to deepseek-flash on init)")
     parser.add_argument("--reasoning-effort", help="Reasoning effort (defaults to high on init)")
     parser.add_argument("--max-turns", type=int, help="Turn budget (defaults to 60 on init)")
     parser.add_argument("--timeout-s", type=int, help="Timeout in seconds (defaults to 1800)")

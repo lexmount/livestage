@@ -282,6 +282,23 @@ def _write_completed_trial(
 
 
 class MacArenaInventoryTests(unittest.TestCase):
+    def test_new_profiles_and_documented_smoke_tasks(self):
+        runner = _load_runner()
+        defaults = dict(model=None, reasoning_effort=None, max_turns=None, timeout_s=None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fresh = runner.resolve_profile(root, **defaults)
+            self.assertEqual(fresh["model"], "deepseek-flash")
+            self.assertEqual(fresh["timeout_s"], 1800)
+            legacy = dict(fresh, model="deepseek-v4.1-flash-1214")
+            (root / "profile.json").write_text(json.dumps(legacy))
+            self.assertEqual(runner.resolve_profile(root, **defaults), legacy)
+        inventory = {item["id"] for item in macarena.inventory()}
+        pilot = json.loads((ROOT / "docs/next-run.json").read_bytes())["benchmarks"]["macarena"]
+        self.assertTrue(set(pilot["pilot"]) <= inventory)
+        readme = (MACARENA_SCRIPTS / "README.md").read_text()
+        self.assertIn(readme.split("--ids ", 1)[1].split()[0], pilot["pilot"])
+
     def test_inventory_matches_public_csv_and_overrides(self):
         items = macarena.inventory()
         self.assertEqual(len(items), 49)
@@ -1957,6 +1974,27 @@ class MacArenaInventoryTests(unittest.TestCase):
         finally:
             guest_srv.shutdown()
             guest_srv.server_close()
+
+    def test_macpaw_template_requires_bundle_local_auxiliary_storage(self):
+        runner = _load_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = _write_valid_utm_template(Path(tmp))
+            plist = bundle / "config.plist"
+            cfg = plistlib.loads(plist.read_bytes())
+            system = cfg["System"]
+            platform = system["MacPlatform"] = system["Boot"].pop("MacPlatform")
+            platform["AuxiliaryStoragePath"] = "AuxiliaryStorage"
+            plist.write_bytes(plistlib.dumps(cfg))
+            with self.assertRaises(ValueError):
+                runner.validate_utm_template(bundle)
+            aux = bundle / "Data/AuxiliaryStorage"
+            aux.write_bytes(b"guest firmware state")
+            self.assertEqual(runner.validate_utm_template(bundle)["System"], system)
+            for path in ("../AuxiliaryStorage", "/tmp/AuxiliaryStorage", "disk.img", b"bookmark"):
+                platform["AuxiliaryStoragePath"] = path
+                plist.write_bytes(plistlib.dumps(cfg))
+                with self.subTest(path=path), self.assertRaises(ValueError):
+                    runner.validate_utm_template(bundle)
 
     def test_utm_template_validation_rejects_host_shares_and_external_storage(self):
         import shutil
@@ -4676,6 +4714,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                         time.sleep(0.2)
                         proc.kill()
                         proc.wait(timeout=2.0)
+                        proc.stdout.close()
+                        proc.stderr.close()
                         raise subprocess.TimeoutExpired(cmd="ssh", timeout=0.2)
                 return orig_comm_bounded(proc, **kwargs)
 

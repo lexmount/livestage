@@ -74,14 +74,14 @@ An adapter executable must reside in its own directory outside the `livestage`, 
 export LIVESTAGE_MODEL_API_KEY="..."
 export LIVESTAGE_MODEL_BASE_URL="https://api.deepseek.com/v1"
 
-# Bounded single-task smoke check before a full run:
+# New runs use deepseek-flash at high effort. Existing profiles retain their recorded model.
 .venv/bin/python -I scripts/macarena/run.py out/MacArena out/macarena-work out/macarena-runs \
   --product openjiuwen \
   --product-name "openJiuwen" \
   --product-revision 41f28a14943074793dea3c267b9be704c22058ad \
   --product-repo https://github.com/openJiuwen-ai/computer-use \
   --adapter-cmd /path/to/openjiuwen-adapter \
-  --ids 0963f66e-d57d-4eb3-a393-19925431c317
+  --ids dcd13aac-8c9a-4bff-b182-b5e2045b4d39
 
 # Full 49-task run (resumes missing or infra_failed cases only; preserves completed failures):
 .venv/bin/python -I scripts/macarena/run.py out/MacArena out/macarena-work out/macarena-runs \
