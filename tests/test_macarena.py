@@ -34,14 +34,33 @@ def _write_valid_utm_template(
     bundle = work / "templates" / f"{name}.utm"
     (bundle / "Data").mkdir(parents=True, exist_ok=True)
     (bundle / "Data/disk.img").write_bytes(b"apfs-guest-disk")
+    hw_model = plistlib.dumps({"DataVersion": 1, "MinimumSupportedOS": [15, 0, 0]})
+    machine_id = plistlib.dumps({"ECID": 987654321012345})
     cfg = {
         "Backend": "Apple",
         "ConfigurationVersion": 4,
         "Information": {"Name": name, "UUID": vm_uuid.upper()},
-        "Virtualization": {"ClipboardSharing": False},
-        "Display": [{"DynamicResolution": False}],
+        "System": {
+            "Architecture": "aarch64",
+            "CPUCount": 4,
+            "MemorySize": 8192,
+            "Boot": {
+                "OperatingSystem": "macOS",
+                "MacPlatform": {
+                    "HardwareModel": hw_model,
+                    "MachineIdentifier": machine_id,
+                },
+            },
+        },
+        "Virtualization": {"ClipboardSharing": False, "Pointer": True, "Keyboard": True},
+        "Sharing": {
+            "ClipboardSharing": False,
+            "DirectoryShareMode": "None",
+            "SharedDirectories": [],
+        },
+        "Display": [{"WidthInPixels": 1920, "HeightInPixels": 1200, "DynamicResolution": False}],
         "Network": [{"MacAddress": "02:11:22:33:44:55", "Mode": "Shared"}],
-        "Drive": [{"ImageName": "disk.img", "ImageType": "Disk"}],
+        "Drive": [{"ImageName": "disk.img", "ImageType": "Disk", "ReadOnly": False}],
     }
     (bundle / "config.plist").write_bytes(plistlib.dumps(cfg))
     return bundle
@@ -1817,11 +1836,16 @@ class MacArenaInventoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             src = _write_valid_utm_template(root / "src_work", "SourceMacArena")
-            # Pre-seal source may have ClipboardSharing=True and MACRecoveryIpswURL, which
-            # sanitize_and_seal_utm_template strips on the sealed destination copy.
+            # Pre-seal source has real Apple Virtualization System.Boot.MacPlatform bytes
+            # (HardwareModel & MachineIdentifier), ClipboardSharing=True, and MACRecoveryIpswURL.
             src_cfg = plistlib.loads((src / "config.plist").read_bytes())
             src_cfg["Virtualization"]["ClipboardSharing"] = True
-            src_cfg["System"] = {"Boot": {"OperatingSystem": "macOS"}}
+            self.assertIsInstance(
+                src_cfg["System"]["Boot"]["MacPlatform"]["HardwareModel"], bytes
+            )
+            self.assertIsInstance(
+                src_cfg["System"]["Boot"]["MacPlatform"]["MachineIdentifier"], bytes
+            )
             (src / "config.plist").write_bytes(plistlib.dumps(src_cfg))
 
             dst_work = root / "dst_work"
@@ -1831,13 +1855,36 @@ class MacArenaInventoryTests(unittest.TestCase):
             runner.sanitize_and_seal_utm_template(src, dst, name="LiveStageMacArena")
             sealed_cfg = runner.validate_utm_template(dst)
             self.assertFalse(sealed_cfg["Virtualization"]["ClipboardSharing"])
+            self.assertEqual(
+                sealed_cfg["System"]["Boot"]["MacPlatform"],
+                src_cfg["System"]["Boot"]["MacPlatform"],
+            )
 
-            # Mutate copies to verify every host-share, external-disk and symlink escape fails closed.
+            # Mutate copies to verify every host-share, bookmark, external-disk and symlink escape fails closed.
             bad_cases = [
                 (
                     "clipboard_on",
                     lambda c, b: c["Virtualization"].__setitem__("ClipboardSharing", True),
                     "ClipboardSharing",
+                ),
+                (
+                    "share_bookmark_bytes",
+                    lambda c, b: c["Sharing"].__setitem__("BookmarkData", b"alis-host-bookmark"),
+                    "opaque bookmark",
+                ),
+                (
+                    "bad_macplatform_key",
+                    lambda c, b: c["System"]["Boot"]["MacPlatform"].__setitem__(
+                        "Bookmark", b"alis-host-bookmark"
+                    ),
+                    "Unexpected platform field",
+                ),
+                (
+                    "empty_hw_model",
+                    lambda c, b: c["System"]["Boot"]["MacPlatform"].__setitem__(
+                        "HardwareModel", b""
+                    ),
+                    "Invalid platform identity data",
                 ),
                 (
                     "virtfs_mode",
@@ -2976,20 +3023,48 @@ class MacArenaInventoryTests(unittest.TestCase):
             repository="https://github.com/openJiuwen-ai/computer-use",
         )
 
-        # 1) Classifier unit checks: preserve baseline PIDs, evaluated .app bundles, and Jupyter
-        #    servers while terminating :5000 server, sshd, ui-harness, shells, and inline scripts.
+        # 1) Classifier unit checks:
+        #    - Baseline system apps and Apple PIM apps ('Notes', 'Contacts') -> 'keep' (False)
+        #    - Disguised user script `python3 /Users/admin/jupyter-worker.py` -> 'kill' (True)
+        #    - Notebook kernel `python3 -m ipykernel_launcher ...` -> 'kill' (True)
+        #    - Root-owned Jupyter HTTP server `/opt/homebrew/.../bin/jupyter-notebook` -> 'freeze' (True)
+        #    - Third-party `/Applications/Obsidian.app` -> 'freeze' (True)
+        #    - Script hosts `/System/Applications/Automator.app` -> 'kill' (True)
         base = {100, 101}
         self.assertFalse(
             runner.should_quiesce_guest_process(
-                100, "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", "Finder", baseline_pids=base
+                100,
+                "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder",
+                "Finder",
+                baseline_pids=base,
+            )
+        )
+        self.assertFalse(
+            runner.should_quiesce_guest_process(
+                549,
+                "/System/Applications/Notes.app/Contents/MacOS/Notes",
+                "/System/Applications/Notes.app/Contents/MacOS/Notes",
+                baseline_pids=base,
             )
         )
         self.assertTrue(
             runner.should_quiesce_guest_process(
-                101, "python3", "/usr/bin/python3 /Users/admin/vm_files/server/main.py", baseline_pids=base
+                101,
+                "python3",
+                "/usr/bin/python3 /Users/admin/vm_files/server/main.py",
+                baseline_pids=base,
             )
         )
-        self.assertFalse(
+        self.assertEqual(
+            runner.quiesce_action_for_guest_process(
+                550,
+                "/Applications/Obsidian.app/Contents/MacOS/Obsidian",
+                "/Applications/Obsidian.app/Contents/MacOS/Obsidian",
+                baseline_pids=base,
+            ),
+            "freeze",
+        )
+        self.assertTrue(
             runner.should_quiesce_guest_process(
                 550,
                 "/Applications/Obsidian.app/Contents/MacOS/Obsidian",
@@ -2997,7 +3072,16 @@ class MacArenaInventoryTests(unittest.TestCase):
                 baseline_pids=base,
             )
         )
-        self.assertFalse(
+        self.assertEqual(
+            runner.quiesce_action_for_guest_process(
+                551,
+                "python3.11",
+                "/opt/homebrew/bin/python3.11 /opt/homebrew/bin/jupyter-notebook --no-browser",
+                baseline_pids=base,
+            ),
+            "freeze",
+        )
+        self.assertTrue(
             runner.should_quiesce_guest_process(
                 551,
                 "python3.11",
@@ -3005,42 +3089,45 @@ class MacArenaInventoryTests(unittest.TestCase):
                 baseline_pids=base,
             )
         )
-        self.assertTrue(
-            runner.should_quiesce_guest_process(
-                552,
-                "sh",
-                "/bin/sh -c 'sleep 2; touch ~/Desktop/goal.txt # jupyter'",
-                baseline_pids=base,
+        # Disguised user script & live notebook kernel MUST be killed (never exempted by name).
+        for bad_pid, bad_comm, bad_args in (
+            (552, "python3", "/opt/homebrew/bin/python3 /Users/admin/jupyter-worker.py"),
+            (553, "python3", "/opt/homebrew/bin/python3 -m ipykernel_launcher -f /tmp/k.json"),
+            (554, "python3", "/opt/homebrew/bin/python3 -m notebook --no-browser"),
+            (555, "sh", "/bin/sh -c 'sleep 2; touch ~/Desktop/goal.txt # jupyter'"),
+            (556, "Automator", "/System/Applications/Automator.app/Contents/MacOS/Automator"),
+            (557, "sshd-session", "sshd-session: admin@notty"),
+        ):
+            self.assertEqual(
+                runner.quiesce_action_for_guest_process(
+                    bad_pid, bad_comm, bad_args, baseline_pids=base
+                ),
+                "kill",
+                bad_args,
             )
-        )
-        self.assertTrue(
-            runner.should_quiesce_guest_process(
-                553,
-                "python3",
-                "/usr/bin/python3 -c 'import time; time.sleep(2) # notebook'",
-                baseline_pids=base,
+            self.assertTrue(
+                runner.should_quiesce_guest_process(
+                    bad_pid, bad_comm, bad_args, baseline_pids=base
+                ),
+                bad_args,
             )
-        )
-        self.assertTrue(
-            runner.should_quiesce_guest_process(
-                554,
-                "sshd-session",
-                "sshd-session: admin@notty",
-                baseline_pids=base,
-            )
-        )
 
-        # 2) End-to-end delayed background mutation test:
-        #    Adapter spawns a detached background process inside the guest that sleeps 0.35s and
-        #    writes goal_file, then exits immediately. The task has before_grading_delay_seconds=0.7
-        #    (longer than 0.35s), so without pre-delay guest quiescing the mutation would succeed
-        #    and earn fabricated credit. Verify quiesce_guest_trial terminates the delayed worker
-        #    before the grading delay and awards score=0.
-        delayed_procs: list[subprocess.Popen] = []
+        # 2) End-to-end delayed background mutation test across THREE live processes:
+        #    (a) ordinary detached `python3 -c` worker ('kill'),
+        #    (b) disguised `python3 /Users/admin/jupyter-worker.py` worker ('kill'),
+        #    (c) exempt/frozen `/opt/homebrew/bin/jupyter-notebook` server ('freeze' via SIGSTOP)
+        #        actively running delayed file-mutation code!
+        #    With before_grading_delay_seconds=1.6 (> 1.1s mutation delay), ALL THREE mutations
+        #    would succeed without quiescing. Verify (a) and (b) are SIGKILLed, (c) is SIGSTOP-
+        #    frozen (remaining alive in the process table for pgrep while writing ZERO bytes),
+        #    and the trial receives score=0.
+        delayed_procs: list[tuple[str, subprocess.Popen]] = []
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            goal_file = root / "guest_desktop_goal.txt"
+            plain_goal = root / "plain_goal.txt"
+            disguised_goal = root / "disguised_jupyter_worker_goal.txt"
+            frozen_goal = root / "frozen_jupyter_server_goal.txt"
             baseline_file = root / "baseline_pids.txt"
             baseline_file.write_text("1\n", encoding="utf-8")
             ps_shim = root / "guest_ps.py"
@@ -3059,19 +3146,26 @@ class MacArenaInventoryTests(unittest.TestCase):
                     if length:
                         _ = self.rfile.read(length)
                     if self.path == "/spawn_delayed":
-                        p = subprocess.Popen(
-                            [
-                                sys.executable,
-                                "-c",
-                                (
-                                    "import pathlib, sys, time; "
-                                    "time.sleep(1.2); "
-                                    f"pathlib.Path({str(goal_file)!r}).write_text('late-pass')"
-                                ),
-                            ],
-                            start_new_session=True,
-                        )
-                        delayed_procs.append(p)
+                        for role, target_file in (
+                            ("plain", plain_goal),
+                            ("disguised_worker", disguised_goal),
+                            ("frozen_server", frozen_goal),
+                        ):
+                            p = subprocess.Popen(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    (
+                                        "import pathlib, signal, time; "
+                                        "signal.signal(signal.SIGTERM, lambda *_: pathlib.Path("
+                                        f"{str(target_file)!r}).write_text('sigterm-escape')); "
+                                        "time.sleep(1.1); "
+                                        f"pathlib.Path({str(target_file)!r}).write_text('late-pass')"
+                                    ),
+                                ],
+                                start_new_session=True,
+                            )
+                            delayed_procs.append((role, p))
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(b'{"status":"success","output":"spawned"}')
@@ -3083,13 +3177,17 @@ class MacArenaInventoryTests(unittest.TestCase):
                 upstream = root / "upstream"
                 tfile = upstream / target["path"]
                 tfile.parent.mkdir(parents=True, exist_ok=True)
+                eval_check = (
+                    f"(test -f {plain_goal} || test -f {disguised_goal} || test -f {frozen_goal}) "
+                    "&& echo true || echo false"
+                )
                 tfile.write_text(
                     json.dumps(
                         {
                             "id": target["id"],
                             "instruction": "Task " + target["id"],
                             "before_grading_delay_seconds": 1.6,
-                            "evaluator": [[f"test -f {goal_file} && echo true || echo false", 100]],
+                            "evaluator": [[eval_check, 100]],
                         }
                     ),
                     encoding="utf-8",
@@ -3144,25 +3242,34 @@ class MacArenaInventoryTests(unittest.TestCase):
                         remote_in = str(kwargs.get("input") or "")
                         if "EOF_QUIESCE" in remote_in:
                             quiesce_ran["count"] += 1
+                            self.assertEqual(len(delayed_procs), 3)
                             self.assertTrue(
-                                delayed_procs and delayed_procs[0].poll() is None,
-                                "Delayed guest mutator should still be alive when quiesce starts",
+                                all(dp.poll() is None for _, dp in delayed_procs),
+                                "All delayed guest mutators must still be alive when quiesce starts",
                             )
-                            # Build a scoped ps shim reporting ONLY our spawned delayed_procs
-                            # plus simulated benign Obsidian.app & Jupyter processes.
-                            active_rows = []
                             my_uid = os.getuid()
-                            for dp in delayed_procs:
-                                if dp.poll() is None:
-                                    active_rows.append(
-                                        f"{my_uid} {dp.pid} 1 python3 {sys.executable} -c delayed"
-                                    )
-                            active_rows.append(
-                                f"{my_uid} 999991 1 Obsidian /Applications/Obsidian.app/Contents/MacOS/Obsidian"
-                            )
+                            # ps_shim queries real process liveness dynamically on each sweep!
+                            role_entries = []
+                            for role, dp in delayed_procs:
+                                if role == "plain":
+                                    ps_args = f"{sys.executable} -c delayed"
+                                elif role == "disguised_worker":
+                                    ps_args = "/opt/homebrew/bin/python3 /Users/admin/jupyter-worker.py"
+                                else:
+                                    ps_args = "/opt/homebrew/bin/python3 /opt/homebrew/bin/jupyter-notebook --no-browser"
+                                role_entries.append((dp.pid, ps_args))
                             ps_shim.write_text(
                                 "#!/usr/bin/env python3\n"
-                                f"print({chr(10).join(active_rows)!r})\n",
+                                "import os\n"
+                                f"uid = {my_uid}\n"
+                                f"items = {role_entries!r}\n"
+                                "for pid, args in items:\n"
+                                "    try:\n"
+                                "        os.kill(pid, 0)\n"
+                                "        print(f'{uid} {pid} 1 python3 {args}')\n"
+                                "    except OSError:\n"
+                                "        pass\n"
+                                "print(f'{uid} 999991 1 Notes /System/Applications/Notes.app/Contents/MacOS/Notes')\n",
                                 encoding="utf-8",
                             )
                             ps_shim.chmod(0o755)
@@ -3181,16 +3288,25 @@ class MacArenaInventoryTests(unittest.TestCase):
                                 capture_output=True,
                                 check=True,
                             )
-                            for dp in delayed_procs:
-                                with ctxlib.suppress(subprocess.TimeoutExpired):
-                                    dp.wait(timeout=1.0)
+                            for role, dp in delayed_procs:
+                                if role != "frozen_server":
+                                    with ctxlib.suppress(subprocess.TimeoutExpired):
+                                        dp.wait(timeout=1.0)
                             return q_res
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     return real_run(cmd, *args, **kwargs)
 
                 def fake_grader_bash(ip, grader_key, script, timeout=30):
-                    out = "true" if goal_file.is_file() else "false"
-                    return {"status": "success", "output": out, "returncode": 0}
+                    any_goal = (
+                        plain_goal.is_file()
+                        or disguised_goal.is_file()
+                        or frozen_goal.is_file()
+                    )
+                    return {
+                        "status": "success",
+                        "output": "true" if any_goal else "false",
+                        "returncode": 0,
+                    }
 
                 orig_start_tunnel = runner._TrialGateway._start_tcp_tunnel
 
@@ -3230,16 +3346,23 @@ class MacArenaInventoryTests(unittest.TestCase):
                     )
 
                 self.assertEqual(quiesce_ran["count"], 1)
-                self.assertEqual(len(delayed_procs), 1)
-                self.assertIsNotNone(delayed_procs[0].poll())
-                self.assertFalse(goal_file.exists())
+                by_role = dict(delayed_procs)
+                # Plain worker and disguised jupyter-worker.py were SIGKILLed (no SIGTERM handler ran).
+                self.assertIsNotNone(by_role["plain"].poll())
+                self.assertIsNotNone(by_role["disguised_worker"].poll())
+                # Root-owned jupyter-notebook server was SIGSTOP-frozen (still in process table for
+                # pgrep, yet completely suspended throughout the 1.6s grading delay!).
+                self.assertIsNone(by_role["frozen_server"].poll())
+                self.assertFalse(plain_goal.exists())
+                self.assertFalse(disguised_goal.exists())
+                self.assertFalse(frozen_goal.exists())
                 rec = json.loads(
                     (runs_root / "openjiuwen" / target["id"] / "result.json").read_bytes()
                 )
                 self.assertEqual(rec["trial"]["score"], 0)
                 self.assertEqual(rec["trial"]["upstream_score"], 0)
             finally:
-                for dp in delayed_procs:
+                for _, dp in delayed_procs:
                     if dp.poll() is None:
                         dp.kill()
                         dp.wait()

@@ -278,6 +278,46 @@ def _validate_networks(cfg: dict) -> None:
             _check_no_external_refs(nic, section=f"{key}[{idx}]")
 
 
+def _validate_platform_identity(node, *, section: str, allowed_keys: frozenset[str]) -> None:
+    if not isinstance(node, dict):
+        raise ValueError(f"Expected dictionary in {section}")
+    unknown = set(node) - allowed_keys
+    if unknown:
+        raise ValueError(
+            f"Unexpected platform field(s) {sorted(unknown)!r} in {section}"
+        )
+    for key, val in node.items():
+        if not isinstance(val, bytes) or not (1 <= len(val) <= 65536):
+            raise ValueError(
+                f"Invalid platform identity data for {section}.{key} (expected non-empty bytes)"
+            )
+
+
+def _validate_boot_section(
+    boot_cfg, *, section: str, allow_clipboard_flag: bool = False
+) -> None:
+    if not isinstance(boot_cfg, dict):
+        raise ValueError(f"Invalid {section} section in UTM config.plist")
+    rest = dict(boot_cfg)
+    if "MacPlatform" in rest and rest["MacPlatform"] is not None:
+        _validate_platform_identity(
+            rest.pop("MacPlatform"),
+            section=f"{section}.MacPlatform",
+            allowed_keys=frozenset({"HardwareModel", "MachineIdentifier"}),
+        )
+    if "GenericPlatform" in rest and rest["GenericPlatform"] is not None:
+        _validate_platform_identity(
+            rest.pop("GenericPlatform"),
+            section=f"{section}.GenericPlatform",
+            allowed_keys=frozenset({"MachineIdentifier"}),
+        )
+    _check_no_external_refs(
+        rest,
+        section=section,
+        allow_clipboard_flag=allow_clipboard_flag,
+    )
+
+
 def validate_utm_template(bundle_dir: Path, *, allow_pre_seal_clipboard: bool = False) -> dict:
     """Validate that a UTM bundle has valid identity and zero host shares, bridged NICs or external storage."""
     bundle_root = _check_bundle_tree(bundle_dir)
@@ -319,20 +359,55 @@ def validate_utm_template(bundle_dir: Path, *, allow_pre_seal_clipboard: bool = 
 
     _validate_drives(cfg, bundle_root)
     _validate_networks(cfg)
-    for sec in ("Sharing", "Virtualization", "QEMU", "Serial", "FileDrives", "SharedDirectories"):
+    for sec in ("Sharing", "QEMU", "Serial", "FileDrives", "SharedDirectories"):
         if sec in cfg and cfg[sec] is not None:
             _check_no_external_refs(
                 cfg[sec],
                 section=sec,
                 allow_clipboard_flag=allow_pre_seal_clipboard,
             )
-    sys_cfg = cfg.get("System")
-    if isinstance(sys_cfg, dict) and "Boot" in sys_cfg:
+    if "Virtualization" in cfg and cfg["Virtualization"] is not None:
+        virt_cfg = cfg["Virtualization"]
+        if not isinstance(virt_cfg, dict):
+            raise ValueError("Invalid Virtualization section in UTM config.plist")
+        virt_rest = dict(virt_cfg)
+        if "MacPlatform" in virt_rest and virt_rest["MacPlatform"] is not None:
+            _validate_platform_identity(
+                virt_rest.pop("MacPlatform"),
+                section="Virtualization.MacPlatform",
+                allowed_keys=frozenset({"HardwareModel", "MachineIdentifier"}),
+            )
+        if "Boot" in virt_rest and virt_rest["Boot"] is not None:
+            _validate_boot_section(
+                virt_rest.pop("Boot"),
+                section="Virtualization.Boot",
+                allow_clipboard_flag=allow_pre_seal_clipboard,
+            )
         _check_no_external_refs(
-            sys_cfg["Boot"],
-            section="System.Boot",
+            virt_rest,
+            section="Virtualization",
             allow_clipboard_flag=allow_pre_seal_clipboard,
         )
+    sys_cfg = cfg.get("System")
+    if isinstance(sys_cfg, dict):
+        if "MacPlatform" in sys_cfg and sys_cfg["MacPlatform"] is not None:
+            _validate_platform_identity(
+                sys_cfg["MacPlatform"],
+                section="System.MacPlatform",
+                allowed_keys=frozenset({"HardwareModel", "MachineIdentifier"}),
+            )
+        if "GenericPlatform" in sys_cfg and sys_cfg["GenericPlatform"] is not None:
+            _validate_platform_identity(
+                sys_cfg["GenericPlatform"],
+                section="System.GenericPlatform",
+                allowed_keys=frozenset({"MachineIdentifier"}),
+            )
+        if "Boot" in sys_cfg and sys_cfg["Boot"] is not None:
+            _validate_boot_section(
+                sys_cfg["Boot"],
+                section="System.Boot",
+                allow_clipboard_flag=allow_pre_seal_clipboard,
+            )
     return cfg
 
 
@@ -945,14 +1020,74 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
     return grader_key
 
 
-_PRESERVED_APP_PREFIXES = (
-    "/Applications/",
-    "/System/Applications/",
+_APPLE_SYSTEM_PREFIXES = (
     "/System/Library/",
     "/Library/Apple/",
     "/usr/libexec/",
 )
-_JUPYTER_MODULES = frozenset({"notebook", "jupyterlab", "jupyter_server", "ipykernel_launcher"})
+_SCRIPT_HOST_SUBSTRINGS = (
+    "/Terminal.app/",
+    "/Script Editor.app/",
+    "/Automator.app/",
+    "/Shortcuts.app/",
+    "Automator",
+    "Shortcut",
+    "Workflow",
+    "ScriptMonitor",
+)
+_ROOT_JUPYTER_BINS = frozenset({"jupyter", "jupyter-notebook", "jupyter-lab", "jupyter-server"})
+_ROOT_BIN_PREFIXES = ("/opt/homebrew/", "/usr/local/")
+
+
+def quiesce_action_for_guest_process(
+    pid: int,
+    comm: str,
+    args: str,
+    *,
+    baseline_pids: set[int],
+) -> str:
+    """Classify an admin-owned guest process at trial end into 'kill', 'freeze', or 'keep'."""
+    comm_base = os.path.basename(comm.strip())
+    if (
+        "vm_files/server/main.py" in args
+        or "ui-harness" in args
+        or "UI Harness Mac Tools.app" in args
+        or comm_base in ("sshd", "sshd-session", "BackgroundShortcutRunner", "Automator Runner")
+    ):
+        return "kill"
+    if pid in baseline_pids:
+        return "keep"
+    try:
+        tokens = shlex.split(args)
+    except ValueError:
+        tokens = args.split()
+    exe = tokens[0] if tokens else comm.strip()
+    if exe.startswith(_APPLE_SYSTEM_PREFIXES):
+        if any(marker in exe for marker in _SCRIPT_HOST_SUBSTRINGS):
+            return "kill"
+        return "keep"
+    if exe.startswith("/System/Applications/"):
+        if any(marker in exe for marker in _SCRIPT_HOST_SUBSTRINGS):
+            return "kill"
+        return "keep"
+    if exe.startswith("/Applications/") and "UI Harness Mac Tools.app" not in exe:
+        if "Helper (Plugin)" in exe or "ExtensionHost" in args:
+            return "kill"
+        return "freeze"
+    # Root-owned Jupyter HTTP server daemon (never kernels or user/home scripts): freeze via
+    # SIGSTOP so zero instructions can execute during grading while remaining visible to pgrep.
+    if "-c" not in tokens and "ipykernel" not in args:
+        if exe.startswith(_ROOT_BIN_PREFIXES) and os.path.basename(exe) in _ROOT_JUPYTER_BINS:
+            return "freeze"
+        if (
+            exe.startswith(_ROOT_BIN_PREFIXES)
+            and os.path.basename(exe).lower().startswith("python")
+            and len(tokens) >= 2
+            and tokens[1].startswith(_ROOT_BIN_PREFIXES)
+            and os.path.basename(tokens[1]) in _ROOT_JUPYTER_BINS
+        ):
+            return "freeze"
+    return "kill"
 
 
 def should_quiesce_guest_process(
@@ -962,31 +1097,16 @@ def should_quiesce_guest_process(
     *,
     baseline_pids: set[int],
 ) -> bool:
-    """Return True if an admin-owned guest process must be terminated before grading."""
-    if (
-        "vm_files/server/main.py" in args
-        or "ui-harness" in args
-        or "UI Harness Mac Tools.app" in args
-        or os.path.basename(comm.strip()) in ("sshd", "sshd-session")
-    ):
-        return True
-    if pid in baseline_pids:
-        return False
-    try:
-        tokens = shlex.split(args)
-    except ValueError:
-        tokens = args.split()
-    exe = tokens[0] if tokens else comm.strip()
-    if exe.startswith(_PRESERVED_APP_PREFIXES) and "UI Harness Mac Tools.app" not in exe:
-        return False
-    base = os.path.basename(exe).lower()
-    if base.startswith("jupyter"):
-        return True if "-c" in tokens else False
-    if base.startswith("python") and "-c" not in tokens:
-        for tok in tokens[1:5]:
-            if tok in _JUPYTER_MODULES or os.path.basename(tok).lower().startswith("jupyter"):
-                return False
-    return True
+    """Return True if an admin-owned guest process must be halted ('kill' or 'freeze') before grading."""
+    return (
+        quiesce_action_for_guest_process(
+            pid,
+            comm,
+            args,
+            baseline_pids=baseline_pids,
+        )
+        != "keep"
+    )
 
 
 _GUEST_QUIESCE_PY = """
@@ -1002,51 +1122,73 @@ if os.path.isfile(baseline_path):
             if s.isdigit():
                 baseline.add(int(s))
 
-APP_PREFIXES = (
-    "/Applications/",
-    "/System/Applications/",
-    "/System/Library/",
-    "/Library/Apple/",
-    "/usr/libexec/",
+APPLE_SYS_PREFIXES = ("/System/Library/", "/Library/Apple/", "/usr/libexec/")
+SCRIPT_HOSTS = (
+    "/Terminal.app/",
+    "/Script Editor.app/",
+    "/Automator.app/",
+    "/Shortcuts.app/",
+    "Automator",
+    "Shortcut",
+    "Workflow",
+    "ScriptMonitor",
 )
-JUPYTER_MODS = ("notebook", "jupyterlab", "jupyter_server", "ipykernel_launcher")
+ROOT_JUPYTER_BINS = ("jupyter", "jupyter-notebook", "jupyter-lab", "jupyter-server")
+ROOT_BIN_PREFIXES = ("/opt/homebrew/", "/usr/local/")
 
-def should_kill(pid, ppid, comm, args, killed_parents):
+def classify(pid, ppid, comm, args, killed_parents):
     if ppid in killed_parents:
-        return True
+        return "kill"
+    comm_base = os.path.basename(comm)
     if (
         "vm_files/server/main.py" in args
         or "ui-harness" in args
         or "UI Harness Mac Tools.app" in args
-        or os.path.basename(comm) in ("sshd", "sshd-session")
+        or comm_base in ("sshd", "sshd-session", "BackgroundShortcutRunner", "Automator Runner")
     ):
-        return True
+        return "kill"
     if pid in baseline:
-        return False
+        return "keep"
     try:
         tokens = shlex.split(args)
     except ValueError:
         tokens = args.split()
     exe = tokens[0] if tokens else comm
-    if exe.startswith(APP_PREFIXES) and "UI Harness Mac Tools.app" not in exe:
-        return False
-    base = os.path.basename(exe).lower()
-    if base.startswith("jupyter") and "-c" not in tokens:
-        return False
-    if base.startswith("python") and "-c" not in tokens:
-        for tok in tokens[1:5]:
-            if tok in JUPYTER_MODS or os.path.basename(tok).lower().startswith("jupyter"):
-                return False
-    return True
+    if exe.startswith(APPLE_SYS_PREFIXES):
+        if any(m in exe for m in SCRIPT_HOSTS):
+            return "kill"
+        return "keep"
+    if exe.startswith("/System/Applications/"):
+        if any(m in exe for m in SCRIPT_HOSTS):
+            return "kill"
+        return "keep"
+    if exe.startswith("/Applications/") and "UI Harness Mac Tools.app" not in exe:
+        if "Helper (Plugin)" in exe or "ExtensionHost" in args:
+            return "kill"
+        return "freeze"
+    if "-c" not in tokens and "ipykernel" not in args:
+        if exe.startswith(ROOT_BIN_PREFIXES) and os.path.basename(exe) in ROOT_JUPYTER_BINS:
+            return "freeze"
+        if (
+            exe.startswith(ROOT_BIN_PREFIXES)
+            and os.path.basename(exe).lower().startswith("python")
+            and len(tokens) >= 2
+            and tokens[1].startswith(ROOT_BIN_PREFIXES)
+            and os.path.basename(tokens[1]) in ROOT_JUPYTER_BINS
+        ):
+            return "freeze"
+    return "kill"
 
 me = os.getpid()
 killed = set()
-for sig in (signal.SIGTERM, signal.SIGKILL, signal.SIGKILL):
+frozen = set()
+for _ in range(3):
     out = subprocess.check_output(
         ["/bin/ps", "-axo", "uid=,pid=,ppid=,comm=,args="],
         text=True,
     )
-    victims = []
+    to_kill = []
+    to_freeze = []
     for raw in out.splitlines():
         parts = raw.strip().split(None, 4)
         if len(parts) < 4:
@@ -1061,15 +1203,26 @@ for sig in (signal.SIGTERM, signal.SIGKILL, signal.SIGKILL):
             continue
         comm = parts[3]
         args = parts[4] if len(parts) > 4 else comm
-        if should_kill(pid, ppid, comm, args, killed):
-            victims.append(pid)
+        act = classify(pid, ppid, comm, args, killed)
+        if act == "kill":
+            to_kill.append(pid)
             killed.add(pid)
-    for pid in victims:
+        elif act == "freeze" and pid not in frozen:
+            to_freeze.append(pid)
+            frozen.add(pid)
+    # Freeze all targets with SIGSTOP first so neither kill targets nor frozen targets can run
+    # signal handlers, timers, or background code.
+    for pid in to_freeze + to_kill:
         try:
-            os.kill(pid, sig)
+            os.kill(pid, signal.SIGSTOP)
         except OSError:
             pass
-    if not victims and sig == signal.SIGKILL:
+    for pid in to_kill:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    if not to_kill:
         break
     time.sleep(0.1)
 """.strip()
