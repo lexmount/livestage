@@ -1253,10 +1253,7 @@ class _GuestEgressProxy:
             except OSError:
                 break
             peer_ip = addr[0]
-            if peer_ip not in (
-                self._expected_guest_ip,
-                "127.0.0.1",
-            ) or not self._intake_sem.acquire(blocking=False):
+            if peer_ip != self._expected_guest_ip or not self._intake_sem.acquire(blocking=False):
                 with contextlib.suppress(OSError):
                     client.close()
                 continue
@@ -2059,6 +2056,9 @@ def quiesce_action_for_guest_process(
     args: str,
     *,
     baseline_pids: set[int],
+    verified_launchd_pids: set[int] | frozenset[int] = frozenset(),
+    ppid: int = 1,
+    killed_parents: set[int] | frozenset[int] = frozenset(),
 ) -> str:
     """Classify an admin-owned guest process via OS-verified `exe_path` into 'kill', 'freeze', or 'keep'."""
     exe = _normalize_verified_exe_path(exe_path)
@@ -2117,18 +2117,12 @@ def quiesce_action_for_guest_process(
     if exe.startswith("/System/Applications/"):
         return "freeze"
 
-    # Verified non-scripting macOS system services/XPC daemons.
-    if exe.startswith(_APPLE_SYSTEM_SERVICE_PREFIXES) and (
-        pid in baseline_pids
-        or ".xpc/" in exe
-        or exe.startswith(
-            (
-                "/usr/libexec/",
-                "/usr/sbin/",
-                "/System/Library/Frameworks/",
-                "/System/Library/PrivateFrameworks/",
-            )
-        )
+    # Verified non-scripting macOS system services/XPC daemons: require trusted baseline PID
+    # or provenance-verified launchd ownership (ppid == 1), never path prefix alone.
+    if (
+        ppid not in killed_parents
+        and exe.startswith(_APPLE_SYSTEM_SERVICE_PREFIXES)
+        and (pid in baseline_pids or (ppid == 1 and pid in verified_launchd_pids))
     ):
         return "keep"
     return "kill"
@@ -2715,7 +2709,7 @@ def resolve_exe(pid):
     except OSError:
         return ""
 
-def classify(pid, ppid, exe_path, args, killed_parents):
+def classify(pid, ppid, exe_path, args, killed_parents, verified_ld_pids):
     exe = normalize_exe(exe_path)
     if not exe or not exe.startswith("/"):
         return "kill"
@@ -2764,18 +2758,7 @@ def classify(pid, ppid, exe_path, args, killed_parents):
     if (
         ppid not in killed_parents
         and exe.startswith(APPLE_SYS_SERVICES)
-        and (
-            pid in baseline
-            or ".xpc/" in exe
-            or exe.startswith(
-                (
-                    "/usr/libexec/",
-                    "/usr/sbin/",
-                    "/System/Library/Frameworks/",
-                    "/System/Library/PrivateFrameworks/",
-                )
-            )
-        )
+        and (pid in baseline or (ppid == 1 and pid in verified_ld_pids))
     ):
         return "keep"
     return "kill"
@@ -2897,6 +2880,35 @@ def unload_and_verify_launchd():
         sys.stderr.write("Retained trial launchd job(s) refused to unload: %s\\n" % ", ".join(remaining))
         sys.exit(1)
 
+def collect_verified_launchd_pids():
+    active_by_label = {}
+    pid_row = re.compile(r"^\\s*([1-9][0-9]*)\\s+-?[0-9]+\\s+(\\S+)\\s*$")
+    r_list = subprocess.run(
+        ["/bin/launchctl", "asuser", str(target_uid), "/bin/launchctl", "list"],
+        capture_output=True,
+        text=True,
+    )
+    if r_list.returncode == 0:
+        for line in r_list.stdout.splitlines()[1:]:
+            m = pid_row.match(line)
+            if m:
+                active_by_label.setdefault(m.group(2), set()).add(int(m.group(1)))
+    for dom in ("gui/%d" % target_uid, "user/%d" % target_uid):
+        r_dom = subprocess.run(["/bin/launchctl", "print", dom], capture_output=True, text=True)
+        if r_dom.returncode == 0:
+            for line in r_dom.stdout.splitlines():
+                m = pid_row.match(line)
+                if m:
+                    active_by_label.setdefault(m.group(2), set()).add(int(m.group(1)))
+    verified = set()
+    for lbl, pids in active_by_label.items():
+        dom_outs = inspect_launchd_domains(target_uid, lbl)
+        if dom_outs and all(
+            not should_unload_domain_job(lbl, dk, info) for dk, info in dom_outs.items()
+        ):
+            verified.update(pids)
+    return verified
+
 me = os.getpid()
 killed = set()
 frozen = set()
@@ -2931,10 +2943,11 @@ def snapshot_target_processes():
     return entries
 
 def sweep_processes(kill_now):
+    verified_ld_pids = collect_verified_launchd_pids()
     to_kill = []
     to_freeze = []
     for pid, ppid, st, exe_path, args in snapshot_target_processes():
-        act = classify(pid, ppid, exe_path, args, killed)
+        act = classify(pid, ppid, exe_path, args, killed, verified_ld_pids)
         if act == "kill":
             to_kill.append(pid)
         elif act == "freeze" and (pid not in frozen or not st.startswith("T")):
@@ -2972,10 +2985,11 @@ def verify_processes_quiesced():
     survivors = []
     unstopped = []
     for attempt in range(10):
+        verified_ld_pids = collect_verified_launchd_pids()
         survivors = []
         unstopped = []
         for pid, ppid, st, exe_path, args in snapshot_target_processes():
-            act = classify(pid, ppid, exe_path, args, killed)
+            act = classify(pid, ppid, exe_path, args, killed, verified_ld_pids)
             if act == "kill":
                 survivors.append("%d(%s)" % (pid, st))
             elif act == "freeze" and not st.startswith("T"):
@@ -5361,6 +5375,26 @@ def invoke_adapter(
 _CLONE_NAME_RE = re.compile(r"^livestage-[A-Za-z0-9_-]{1,64}$")
 
 
+def _read_bundle_uuid(bundle_path: Path) -> str | None:
+    if bundle_path.is_symlink() or not bundle_path.is_dir():
+        return None
+    pfile = bundle_path / "config.plist"
+    if pfile.is_symlink() or not pfile.is_file():
+        return None
+    try:
+        cfg = plistlib.loads(pfile.read_bytes())
+    except Exception:  # noqa: BLE001
+        return None
+    info = cfg.get("Information") if isinstance(cfg, dict) else None
+    raw_u = info.get("UUID") if isinstance(info, dict) else None
+    if not isinstance(raw_u, str) or not raw_u.strip():
+        return None
+    try:
+        return str(uuid.UUID(raw_u.strip())).upper()
+    except ValueError:
+        return None
+
+
 def _destroy_disposable_clone(
     work: Path,
     *,
@@ -5368,15 +5402,24 @@ def _destroy_disposable_clone(
     clone_name: str,
     clone_bundle: Path | None,
     extra_bundle_dirs: tuple[Path, ...] = (),
+    pre_clone_uuids: tuple[str, ...] = (),
+    template_uuid: str = "",
     retries: int = 3,
     retry_delay_s: float = 0.5,
 ) -> None:
-    """Stop, unregister, and delete a disposable UTM clone under approved UTM roots only."""
+    """Stop, unregister, and delete a UUID-verified disposable UTM clone under approved roots."""
     target_vm = clone_uuid or clone_name
     last_err: Exception | None = None
     attempts = max(1, int(retries))
     if clone_name and not _CLONE_NAME_RE.fullmatch(clone_name):
         raise ValueError(f"Refusing to delete unexpected clone name: {clone_name!r}")
+    norm_uuid = str(uuid.UUID(clone_uuid)).upper() if clone_uuid else ""
+    forbidden_uuids = {str(uuid.UUID(u)).upper() for u in pre_clone_uuids if u}
+    if template_uuid:
+        forbidden_uuids.add(str(uuid.UUID(template_uuid)).upper())
+    if norm_uuid and norm_uuid in forbidden_uuids:
+        raise CloneCleanupError(f"Refusing to delete protected UTM VM {norm_uuid}")
+
     approved_roots = tuple(
         dict.fromkeys(Path(d).resolve() for d in (work / "templates", *extra_bundle_dirs))
     )
@@ -5389,9 +5432,13 @@ def _destroy_disposable_clone(
                 candidate_bundles.append(cand)
     if clone_bundle is not None:
         if not clone_name or clone_bundle.name != f"{clone_name}.utm":
-            raise ValueError(f"Refusing to delete bundle outside clone naming convention: {clone_bundle}")
+            raise ValueError(
+                f"Refusing to delete bundle outside clone naming convention: {clone_bundle}"
+            )
         if clone_bundle.parent.resolve() not in approved_roots:
-            raise ValueError(f"Refusing to delete bundle outside approved UTM roots: {clone_bundle}")
+            raise ValueError(
+                f"Refusing to delete bundle outside approved UTM roots: {clone_bundle}"
+            )
         if clone_bundle not in candidate_bundles:
             candidate_bundles.append(clone_bundle)
 
@@ -5399,34 +5446,67 @@ def _destroy_disposable_clone(
         try:
             with file_lock(work / "utm_clone.lock"):
                 entries = parse_utmctl_list(utmctl("list"))
-                matching = [
-                    e
-                    for e in entries
-                    if (clone_uuid and e["uuid"] == clone_uuid)
-                    or (clone_name and e["name"] == clone_name)
-                ]
+                if norm_uuid:
+                    matching = [e for e in entries if e["uuid"] == norm_uuid]
+                    verified_uuid = norm_uuid
+                else:
+                    name_matches = [
+                        e for e in entries if clone_name and e["name"] == clone_name
+                    ]
+                    if len(name_matches) > 1:
+                        raise CloneCleanupError(
+                            f"Refusing ambiguous name-only cleanup for {clone_name!r}"
+                        )
+                    if len(name_matches) == 1:
+                        cand_uuid = name_matches[0]["uuid"]
+                        if cand_uuid in forbidden_uuids:
+                            raise CloneCleanupError(
+                                f"Refusing to delete pre-existing VM {cand_uuid} for {clone_name!r}"
+                            )
+                        matching = name_matches
+                        verified_uuid = cand_uuid
+                        norm_uuid = cand_uuid
+                    else:
+                        if any(
+                            bpath.exists() or bpath.is_symlink()
+                            for bpath in candidate_bundles
+                        ):
+                            raise CloneCleanupError(
+                                f"Refusing name-only bundle deletion without a verified clone UUID: {clone_name!r}"
+                            )
+                        return
+
+                verified_bundles: list[Path] = []
+                for bpath in candidate_bundles:
+                    if not bpath.exists() and not bpath.is_symlink():
+                        continue
+                    if bpath.is_symlink():
+                        raise CloneCleanupError(
+                            f"Refusing to delete symlinked UTM bundle: {bpath}"
+                        )
+                    buuid = _read_bundle_uuid(bpath)
+                    if buuid != verified_uuid:
+                        raise CloneCleanupError(
+                            f"Refusing to delete UTM bundle {bpath} with UUID {buuid!r} != {verified_uuid!r}"
+                        )
+                    verified_bundles.append(bpath)
+
                 for entry in matching:
                     vm_id = entry["uuid"]
                     if entry["status"] != "stopped":
                         with contextlib.suppress(Exception):
                             utmctl("stop", vm_id)
                     utmctl("delete", vm_id)
-                for bpath in candidate_bundles:
-                    if bpath.exists() or bpath.is_symlink():
-                        if bpath.is_symlink():
-                            bpath.unlink()
-                        else:
-                            shutil.rmtree(bpath)
+                for bpath in verified_bundles:
+                    if bpath.exists():
+                        shutil.rmtree(bpath)
 
                 after_entries = parse_utmctl_list(utmctl("list"))
                 still_registered = [
-                    e
-                    for e in after_entries
-                    if (clone_uuid and e["uuid"] == clone_uuid)
-                    or (clone_name and e["name"] == clone_name)
+                    e for e in after_entries if e["uuid"] == verified_uuid
                 ]
                 bundle_remains = any(
-                    bpath.exists() or bpath.is_symlink() for bpath in candidate_bundles
+                    bpath.exists() or bpath.is_symlink() for bpath in verified_bundles
                 )
                 if not still_registered and not bundle_remains:
                     return
@@ -5489,12 +5569,21 @@ def reconcile_in_progress_clones(work: Path, runs_root: Path) -> None:
                         )
                     if cuuid:
                         cuuid = str(uuid.UUID(cuuid)).upper()
+                    tpl_u = str(marker_doc.get("template_uuid") or "").strip()
+                    if tpl_u:
+                        tpl_u = str(uuid.UUID(tpl_u)).upper()
+                    raw_pre = marker_doc.get("pre_clone_uuids") or []
+                    if not isinstance(raw_pre, list):
+                        raise ValueError("Invalid pre_clone_uuids in clone_in_progress.json")
+                    pre_uuids = tuple(str(uuid.UUID(str(u))).upper() for u in raw_pre if u)
                     _destroy_disposable_clone(
                         work,
                         clone_uuid=cuuid,
                         clone_name=cname,
                         clone_bundle=None,
                         extra_bundle_dirs=(work / "templates", _utm_documents_dir()),
+                        pre_clone_uuids=pre_uuids,
+                        template_uuid=tpl_u,
                     )
                 except Exception as exc:  # noqa: BLE001
                     cleanup_doc = dict(
@@ -5611,6 +5700,7 @@ def _run_single_trial_locked(
     expected_clone_bundle = template_bundle.parent / f"{clone_name}.utm"
     clone_cleanup_armed = False
     clone_uuid = ""
+    pre_clone_uuids: tuple[str, ...] = ()
     clone_bundle: Path | None = None
     egress_proxy: _GuestEgressProxy | None = None
     ip = ""
@@ -5621,34 +5711,54 @@ def _run_single_trial_locked(
         with tempfile.TemporaryDirectory(prefix="livestage-macarena-grader-") as raw_grader:
             grader_dir = Path(raw_grader).resolve()
             with file_lock(work / "utm_clone.lock"):
+                pre_clone_uuids = tuple(
+                    sorted(e["uuid"] for e in parse_utmctl_list(utmctl("list")))
+                )
                 ensure_utm_name_available(clone_name)
+                marker_payload = dict(
+                    release=macarena.EDITION,
+                    product=product,
+                    id=uid,
+                    clone_name=clone_name,
+                    template_uuid=tpl_uuid,
+                    pre_clone_uuids=list(pre_clone_uuids),
+                    pid=os.getpid(),
+                )
                 _atomic_write_bytes(
                     clone_marker_file,
                     (
-                        json.dumps(
-                            dict(
-                                release=macarena.EDITION,
-                                product=product,
-                                id=uid,
-                                clone_name=clone_name,
-                                pid=os.getpid(),
-                            ),
-                            indent=2,
-                            ensure_ascii=False,
-                        )
-                        + "\n"
+                        json.dumps(marker_payload, indent=2, ensure_ascii=False) + "\n"
                     ).encode("utf-8"),
                 )
                 clone_cleanup_armed = True
                 utmctl("clone", tpl_uuid, "--name", clone_name)
                 post_clone = [
-                    e for e in parse_utmctl_list(utmctl("list")) if e["name"] == clone_name
+                    e
+                    for e in parse_utmctl_list(utmctl("list"))
+                    if e["name"] == clone_name
+                    and e["uuid"] not in pre_clone_uuids
+                    and e["uuid"] != tpl_uuid
                 ]
-                if len(post_clone) == 1 and post_clone[0]["uuid"] != tpl_uuid:
+                if len(post_clone) == 1:
                     clone_uuid = post_clone[0]["uuid"]
+                    marker_payload["clone_uuid"] = clone_uuid
+                    _atomic_write_bytes(
+                        clone_marker_file,
+                        (
+                            json.dumps(marker_payload, indent=2, ensure_ascii=False) + "\n"
+                        ).encode("utf-8"),
+                    )
                 clone_uuid, clone_bundle = locate_and_validate_clone(
                     template_bundle, clone_name, tpl_uuid
                 )
+                if marker_payload.get("clone_uuid") != clone_uuid:
+                    marker_payload["clone_uuid"] = clone_uuid
+                    _atomic_write_bytes(
+                        clone_marker_file,
+                        (
+                            json.dumps(marker_payload, indent=2, ensure_ascii=False) + "\n"
+                        ).encode("utf-8"),
+                    )
                 utmctl("start", clone_uuid)
 
             for _ in range(60):
@@ -5948,6 +6058,8 @@ def _run_single_trial_locked(
                     clone_name=clone_name,
                     clone_bundle=eff_bundle,
                     extra_bundle_dirs=(template_bundle.parent, _utm_documents_dir()),
+                    pre_clone_uuids=pre_clone_uuids,
+                    template_uuid=tpl_uuid,
                 )
             except CloneCleanupError as cleanup_exc:
                 cleanup_doc = dict(

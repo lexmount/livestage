@@ -8350,3 +8350,160 @@ class MacArenaInventoryTests(unittest.TestCase):
             eg_proxy.close()
             ok_srv.shutdown()
             ok_srv.server_close()
+
+    def test_egress_non_loopback_peer_quiesce_system_helper_and_uuid_clone_cleanup(self) -> None:
+        import contextlib
+        import shutil
+        import socket
+
+        runner = _load_runner()
+
+        # 1) _GuestEgressProxy rejects local 127.0.0.1 connections when expected_guest_ip is
+        #    the guest VM IP (e.g. 192.0.2.10), preventing host-process proxy attribution.
+        eg_proxy = runner._GuestEgressProxy(
+            bind_ip="127.0.0.1",
+            expected_guest_ip="192.0.2.10",
+            allowed_hosts=("example.com",),
+        )
+        try:
+            with socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=2.0) as s:
+                s.settimeout(1.5)
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    s.sendall(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                reply = b""
+                with contextlib.suppress(ConnectionResetError):
+                    reply = s.recv(256)
+                self.assertEqual(reply, b"")
+        finally:
+            eg_proxy.close()
+
+        # 2) quiesce_action_for_guest_process kills non-baseline /usr/libexec, /usr/sbin,
+        #    /System/Library/Frameworks, and .xpc helpers even when orphaned to ppid=1, while
+        #    keeping baseline PIDs and provenance-verified launchd PIDs (ppid=1).
+        base = {100, 102}
+        verified_ld = {305}
+        for trial_pid, sys_exe, sys_args in (
+            (810, "/usr/libexec/PlistBuddy", "/usr/libexec/PlistBuddy -c 'Set :Foo Bar' a.plist"),
+            (811, "/usr/sbin/screencapture", "/usr/sbin/screencapture /tmp/x.png"),
+            (
+                812,
+                "/System/Library/PrivateFrameworks/Foo.framework/Resources/helper",
+                "helper --mutate",
+            ),
+            (
+                813,
+                "/System/Library/Frameworks/Foo.framework/XPCServices/Bar.xpc/Contents/MacOS/Bar",
+                "Bar",
+            ),
+        ):
+            self.assertEqual(
+                runner.quiesce_action_for_guest_process(
+                    trial_pid,
+                    sys_exe,
+                    sys_args,
+                    baseline_pids=base,
+                    verified_launchd_pids=verified_ld,
+                    ppid=1,
+                ),
+                "kill",
+            )
+        # Baseline PID 102 and provenance-verified launchd PID 305 (with ppid=1) are kept.
+        self.assertEqual(
+            runner.quiesce_action_for_guest_process(
+                102,
+                "/usr/libexec/cfprefsd",
+                "/usr/libexec/cfprefsd agent",
+                baseline_pids=base,
+                verified_launchd_pids=verified_ld,
+                ppid=1,
+            ),
+            "keep",
+        )
+        self.assertEqual(
+            runner.quiesce_action_for_guest_process(
+                305,
+                "/System/Library/PrivateFrameworks/CalendarPersistence.framework/Resources/CalendarAgent",
+                "CalendarAgent",
+                baseline_pids=base,
+                verified_launchd_pids=verified_ld,
+                ppid=1,
+            ),
+            "keep",
+        )
+        # Non-launchd child (ppid != 1) is killed even if PID collided with verified_ld.
+        self.assertEqual(
+            runner.quiesce_action_for_guest_process(
+                305,
+                "/usr/libexec/cfprefsd",
+                "/usr/libexec/cfprefsd agent",
+                baseline_pids=set(),
+                verified_launchd_pids=verified_ld,
+                ppid=999,
+            ),
+            "kill",
+        )
+
+        # 3) _destroy_disposable_clone refuses to delete an unverified same-name bundle or
+        #    a pre-existing/mismatched-UUID VM when clone_uuid is empty or differs.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            work = root / "work"
+            utm_docs = root / "utm_docs"
+            utm_docs.mkdir(parents=True)
+            _write_valid_utm_template(
+                work, "LiveStageMacArena", vm_uuid="00000000-0000-0000-0000-000000000001"
+            )
+            unrelated_uuid = "00000000-0000-0000-0000-000000000099"
+            unrelated_bundle = _write_valid_utm_template(
+                root / "other_host", "livestage-same-name", vm_uuid=unrelated_uuid
+            )
+            doc_bundle = utm_docs / "livestage-same-name.utm"
+            import shutil
+
+            shutil.copytree(unrelated_bundle, doc_bundle)
+
+            deleted_uuids: list[str] = []
+
+            def fake_utm(*args: str) -> str:
+                if args[0] == "list":
+                    return (
+                        "UUID                                 Status   Name\n"
+                        "00000000-0000-0000-0000-000000000001 stopped  LiveStageMacArena\n"
+                        f"{unrelated_uuid} running  livestage-same-name\n"
+                    )
+                if args[0] == "delete":
+                    deleted_uuids.append(args[1])
+                return ""
+
+            with mock.patch.object(runner, "utmctl", side_effect=fake_utm):
+                # 3a) Different known clone_uuid MUST NOT stop/delete same-name unrelated VM or bundle!
+                with self.assertRaisesRegex(runner.CloneCleanupError, "UUID"):
+                    runner._destroy_disposable_clone(
+                        work,
+                        clone_uuid="00000000-0000-0000-0000-000000000055",
+                        clone_name="livestage-same-name",
+                        clone_bundle=None,
+                        extra_bundle_dirs=(utm_docs,),
+                        pre_clone_uuids=("00000000-0000-0000-0000-000000000001",),
+                        template_uuid="00000000-0000-0000-0000-000000000001",
+                        retries=1,
+                        retry_delay_s=0.0,
+                    )
+                # 3b) Empty clone_uuid with pre-existing UUID in pre_clone_uuids MUST refuse cleanup!
+                with self.assertRaisesRegex(runner.CloneCleanupError, "pre-existing VM"):
+                    runner._destroy_disposable_clone(
+                        work,
+                        clone_uuid="",
+                        clone_name="livestage-same-name",
+                        clone_bundle=None,
+                        extra_bundle_dirs=(utm_docs,),
+                        pre_clone_uuids=(
+                            "00000000-0000-0000-0000-000000000001",
+                            unrelated_uuid,
+                        ),
+                        template_uuid="00000000-0000-0000-0000-000000000001",
+                        retries=1,
+                        retry_delay_s=0.0,
+                    )
+                self.assertEqual(deleted_uuids, [])
+                self.assertTrue((doc_bundle / "config.plist").is_file())
