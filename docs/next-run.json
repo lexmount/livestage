@@ -23,30 +23,137 @@
     }
   },
   "routes": {
-    "planner": {"api": "responses", "provider": "token_va", "model": "lex-openai/gpt-6.1-terra"},
-    "decider": {"api": "decisions", "provider": "openai", "model": "gpt-6-luna"},
-    "stt": {"provider": "openai", "model": "gpt-4o-mini-transcribe"},
-    "fallback": false
+    "decider": {
+      "api": "decisions",
+      "provider": "token_va",
+      "model": "lex-openai/gpt-6-luna"
+    },
+    "stt": {
+      "provider": "openai",
+      "model": "gpt-4o-mini-transcribe"
+    },
+    "fallback": false,
+    "simulator": {
+      "model": "deepseek-flash",
+      "thinking": {
+        "type": "enabled"
+      },
+      "reasoning_effort": "high"
+    },
+    "judge": {
+      "model": "deepseek-flash",
+      "thinking": {
+        "type": "enabled"
+      },
+      "reasoning_effort": "low"
+    }
   },
   "methods": {
-    "skydive": {"build": null, "models": "internal"},
-    "freefall": {
+    "skydive": {
+      "build": null,
+      "models": "internal"
+    },
+    "glide": {
+      "build": null
+    },
+    "lex-freefall": {
+      "tuned_by": "Lexmount",
       "overrides": {
-        "provider": "openai:gpt-6.1-terra",
-        "live_provider": "openai-realtime:gpt-realtime-2.1",
         "dry_run": false,
-        "confirmations": false
+        "confirmations": false,
+        "live_provider": "openai-realtime:gpt-realtime-2.1"
+      },
+      "candidates": {
+        "B": {
+          "api": "chat/completions",
+          "provider": "deepseek",
+          "model": "deepseek-flash",
+          "thinking": {
+            "type": "enabled"
+          },
+          "reasoning_effort": "high"
+        },
+        "A": {
+          "api": "responses",
+          "provider": "token_va",
+          "model": "lex-openai/gpt-6.1-terra"
+        }
       }
     }
   },
   "benchmarks": {
-    "osworld-v21": {"tasks": 108, "seconds_per_task": 3600, "no_live_capture": ["050"], "freefall_turns": 500, "freefall_max_tokens": 4096},
-    "macarena": {"tasks": 49, "seconds_per_task": 1800, "freefall_max_tokens": 4096},
-    "miniwob": {"trials": 260, "seconds_per_task": 60, "freefall_turns": 16, "freefall_max_tokens": 600},
-    "game-bench": {"tasks": 50, "seed": 1, "language": "en", "deadline": "game", "freefall_max_tokens": 4096},
-    "cekura": {"trials": 84, "route": "live_provider"},
-    "fdb-action": {"trials": 498, "route": "live_provider"},
-    "fdb-acoustic": {"trials": 400, "route": "live_provider"}
+    "osworld-v21": {
+      "tasks": 108,
+      "seconds_per_task": 3600,
+      "no_live_capture": [
+        "050"
+      ],
+      "freefall_turns": 500,
+      "freefall_max_tokens": 4096,
+      "selection": [
+        "013",
+        "038",
+        "044",
+        "052",
+        "015",
+        "048",
+        "001",
+        "076",
+        "090",
+        "009",
+        "033",
+        "095"
+      ],
+      "online": [
+        "009",
+        "033",
+        "095"
+      ],
+      "holdout": "remaining 96",
+      "ranking": [
+        "mean",
+        "full_credit_rate"
+      ],
+      "reuse": "first complete valid trial for the winning configuration only",
+      "plan_sha256": "d9e037f1d068189f3451f6d02edfe2416dcf7b852bb858adfa8cbb9e4d5d4f92"
+    },
+    "macarena": {
+      "tasks": 49,
+      "seconds_per_task": 1800,
+      "freefall_max_tokens": 4096
+    },
+    "miniwob": {
+      "trials": 260,
+      "seconds_per_task": 60,
+      "freefall_turns": 16,
+      "freefall_max_tokens": 600
+    },
+    "game-bench": {
+      "tasks": 50,
+      "seed": 1,
+      "language": "en",
+      "deadline": "game",
+      "freefall_max_tokens": 4096
+    },
+    "cekura": {
+      "trials": 84,
+      "route": "live_provider"
+    },
+    "fdb-action": {
+      "trials": 498,
+      "route": "live_provider"
+    },
+    "fdb-acoustic": {
+      "trials": 400,
+      "route": "live_provider"
+    }
   },
-  "evidence": {"video": false, "screenshots": ["terminal", "error"], "keep_grading_evidence": true}
+  "evidence": {
+    "video": false,
+    "screenshots": [
+      "terminal",
+      "error"
+    ],
+    "keep_grading_evidence": true
+  }
 }
