@@ -1179,8 +1179,53 @@ def run_directory_lock(runs_root: Path):
 _NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def guest_http(ip: str, endpoint: str, payload: dict | None = None, timeout: float = 30.0):
+def _read_bounded_http_response(
+    resp, *, max_bytes: int, label: str = "Guest HTTP"
+) -> bytes:
+    """Read an HTTP response incrementally with hard size and truncation enforcement."""
+    status = getattr(resp, "status", 200)
+    if type(status) is int and not (200 <= status < 300):
+        raise RuntimeError(f"{label} returned HTTP {status}")
+    headers = getattr(resp, "headers", None)
+    raw_cl = headers.get("Content-Length") if headers is not None else None
+    expected_len: int | None = None
+    if raw_cl is not None:
+        cl_str = str(raw_cl).strip()
+        if not re.fullmatch(r"[0-9]+", cl_str):
+            raise ValueError(f"{label} returned invalid Content-Length {raw_cl!r}")
+        expected_len = int(cl_str)
+        if expected_len > max_bytes:
+            raise ValueError(
+                f"{label} Content-Length {expected_len} exceeds {max_bytes} bytes"
+            )
+    buf = bytearray()
+    while True:
+        chunk = resp.read(32768)
+        if not chunk:
+            break
+        if len(buf) + len(chunk) > max_bytes:
+            raise ValueError(f"{label} response exceeded {max_bytes} bytes")
+        buf.extend(chunk)
+    rem_len = getattr(resp, "length", None)
+    if (expected_len is not None and len(buf) != expected_len) or rem_len not in (None, 0):
+        raise ValueError(f"{label} response truncated before declared Content-Length")
+    return bytes(buf)
+
+
+def guest_http(
+    ip: str,
+    endpoint: str,
+    payload: dict | None = None,
+    timeout: float = 30.0,
+    *,
+    max_bytes: int | None = None,
+) -> bytes:
     url = f"http://{ip}:5000{endpoint}"
+    cap = (
+        (MAX_SCREENSHOT_BYTES if endpoint == "/screenshot" else MAX_GRADER_OUTPUT_BYTES)
+        if max_bytes is None
+        else int(max_bytes)
+    )
     if payload is None:
         req = urllib.request.Request(url, method="GET")
     else:
@@ -1192,7 +1237,7 @@ def guest_http(ip: str, endpoint: str, payload: dict | None = None, timeout: flo
             method="POST",
         )
     with _NO_PROXY.open(req, timeout=timeout) as resp:
-        return resp.read()
+        return _read_bounded_http_response(resp, max_bytes=cap, label=f"Guest {endpoint}")
 
 
 def upload_guest_file(ip: str, local_file: Path, guest_path: str, timeout: float = 60.0) -> None:
@@ -1222,6 +1267,9 @@ def upload_guest_file(ip: str, local_file: Path, guest_path: str, timeout: float
     with _NO_PROXY.open(req, timeout=timeout) as resp:
         if resp.status != 200:
             raise RuntimeError(f"Guest file upload failed ({resp.status}) for {guest_path}")
+        _ = _read_bounded_http_response(
+            resp, max_bytes=MAX_GRADER_OUTPUT_BYTES, label="Guest upload"
+        )
 
 
 def run_guest_bash(ip: str, script: str, timeout: int = 30) -> dict:
@@ -1495,6 +1543,8 @@ def provision_grader_channel(
         "EOF_LAUNCHD_SNAP\n"
         "/usr/bin/touch /var/root/.livestage-trial-start\n"
         "chmod 600 /var/root/.livestage-baseline-pids /var/root/.livestage-baseline-launchd.json /var/root/.livestage-trial-start\n"
+        "rm -f /var/root/.livestage-pf-flushed\n"
+        "( /bin/sleep 0.1; /sbin/pfctl -F states >/dev/null 2>&1; /usr/bin/touch /var/root/.livestage-pf-flushed && /bin/chmod 600 /var/root/.livestage-pf-flushed ) </dev/null >/dev/null 2>&1 &\n"
     )
     subprocess.run(
         [
@@ -1510,30 +1560,38 @@ def provision_grader_channel(
         check=True,
         timeout=90,
     )
-    verify = subprocess.run(
-        [
-            "/usr/bin/ssh",
-            "-T",
-            *_ssh_base_opts(grader_key),
-            f"root@{ip}",
-            (
-                'test "$(/usr/bin/id -u)" = 0 '
-                "&& ! /usr/bin/sudo -n -u admin /usr/bin/sudo -n true 2>/dev/null "
-                "&& /sbin/pfctl -s info 2>/dev/null | /usr/bin/grep -qi 'Status: Enabled' "
-                "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'livestage_host' "
-                "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'block drop in quick all' "
-                "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'livestage_private'"
-            ),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
+    verify_cmd = (
+        'test "$(/usr/bin/id -u)" = 0 '
+        "&& test -f /var/root/.livestage-pf-flushed "
+        "&& ! /usr/bin/sudo -n -u admin /usr/bin/sudo -n true 2>/dev/null "
+        "&& /sbin/pfctl -s info 2>/dev/null | /usr/bin/grep -qi 'Status: Enabled' "
+        "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'livestage_host' "
+        "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'block drop in quick all' "
+        "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'block return out quick all' "
+        "&& /sbin/pfctl -s rules 2>/dev/null | /usr/bin/grep -q 'livestage_private'"
     )
-    if verify.returncode != 0:
-        raise RuntimeError(
-            f"Unable to verify independent root grading channel: {verify.stderr.strip()[:200]}"
+    verify = None
+    for attempt_idx in range(10):
+        verify = subprocess.run(
+            [
+                "/usr/bin/ssh",
+                "-T",
+                *_ssh_base_opts(grader_key),
+                f"root@{ip}",
+                verify_cmd,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
         )
+        if verify.returncode == 0:
+            break
+        if attempt_idx + 1 < 10:
+            time.sleep(0.15)
+    if verify is None or verify.returncode != 0:
+        err_msg = verify.stderr.strip()[:200] if verify is not None else "no response"
+        raise RuntimeError(f"Unable to verify independent root grading channel: {err_msg}")
     return grader_key
 
 
@@ -2996,7 +3054,10 @@ def probe_guest_cdp(ip: str, instruction: str) -> str:
     try:
         with _NO_PROXY.open(f"http://{ip}:9222/json/version", timeout=2.5) as resp:
             if resp.status == 200:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                raw = _read_bounded_http_response(
+                    resp, max_bytes=MAX_GRADER_OUTPUT_BYTES, label="Guest CDP probe"
+                )
+                data = json.loads(raw.decode("utf-8", errors="replace"))
                 if isinstance(data, dict) and data.get("webSocketDebuggerUrl"):
                     return f"http://{ip}:9222"
     except Exception:  # noqa: BLE001
@@ -4625,6 +4686,7 @@ def invoke_adapter(
             trial_token=trial_token,
             provider_requests_sha256=provider_sha256,
             status="timeout",
+            timed_out=True,
             turns=_nonneg_int(salvaged.get("turns")),
             actions=_nonneg_int(salvaged.get("actions")),
             elapsed_ms=elapsed_ms,
@@ -4639,7 +4701,7 @@ def invoke_adapter(
             json.dumps(timeout_payload, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        return {**timeout_payload, "timed_out": True}
+        return timeout_payload
 
     # Only an explicit pre-action bootstrap/provider failure BEFORE the runner observed any
     # guest SSH/HTTP/CDP connection (and with zero turns/actions/profile violations) may retry.
@@ -4669,10 +4731,33 @@ def invoke_adapter(
             returncode=0 if returncode is None else returncode,
         )
     ):
+        reported_ms = decoded_dict.get("elapsed_ms")
+        actual_ms = max(wall_ms, reported_ms) if reported_ms is not None else wall_ms
+        raw_st = decoded_dict.get("status")
+        base_status = "completed" if raw_st is None or raw_st == "" else str(raw_st)
+        turns_val = int(decoded_dict.get("turns") or 0)
+        actions_val = int(decoded_dict.get("actions") or 0)
+        in_tok = int(decoded_dict.get("input_tokens") or 0)
+        ca_tok = int(decoded_dict.get("cache_read_tokens") or 0)
+        out_tok = int(decoded_dict.get("output_tokens") or 0)
+        over_time = (
+            actual_ms > timeout_s * 1000
+            or base_status == "timeout"
+            or bool(decoded_dict.get("timed_out"))
+        )
+        over_turns = turns_val > max_turns
+        if over_time:
+            norm_status = "timeout"
+        elif over_turns:
+            norm_status = (
+                base_status if base_status in ("max_turns", "failed") else "max_turns"
+            )
+        else:
+            norm_status = base_status
         cleaned = {
             k: v
             for k, v in decoded_dict.items()
-            if k not in ("profile_violation", "provider_requests_sha256")
+            if k not in ("profile_violation", "provider_requests_sha256", "grader_result_sha256")
         }
         authenticated_payload = {
             **cleaned,
@@ -4680,23 +4765,21 @@ def invoke_adapter(
             "task_id": task_id,
             "trial_token": trial_token,
             "provider_requests_sha256": provider_sha256,
+            "status": norm_status,
+            "timed_out": over_time,
+            "turns": turns_val,
+            "actions": actions_val,
+            "elapsed_ms": actual_ms,
+            "input_tokens": in_tok,
+            "cache_read_tokens": ca_tok,
+            "output_tokens": out_tok,
         }
         output_file.write_text(
             json.dumps(authenticated_payload, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
         )
-        reported_ms = decoded_dict.get("elapsed_ms")
-        actual_ms = max(wall_ms, reported_ms) if reported_ms is not None else wall_ms
-        over_time = (
-            actual_ms > timeout_s * 1000
-            or decoded_dict.get("status") == "timeout"
-            or bool(decoded_dict.get("timed_out"))
-        )
-        over_turns = int(decoded_dict.get("turns") or 0) > max_turns
         return {
             **authenticated_payload,
-            "elapsed_ms": actual_ms,
-            "timed_out": over_time,
             "over_turns": over_turns,
         }
 
@@ -4713,6 +4796,7 @@ def invoke_adapter(
         trial_token=trial_token,
         provider_requests_sha256=provider_sha256,
         status="timeout" if over_time else "failed",
+        timed_out=over_time,
         exit_code=returncode,
         error=err_detail,
         turns=turns_val,
@@ -4730,7 +4814,6 @@ def invoke_adapter(
     )
     return {
         **crash_payload,
-        "timed_out": over_time,
         "over_turns": turns_val > max_turns,
         "crashed": True,
     }
@@ -5175,6 +5258,10 @@ def _run_single_trial_locked(
             )
 
             raw_agent_status = str(agent_out.get("status") or "completed")
+            graded = False
+            forced_zero = True
+            raw_up_score: int | None = None
+            raw_ver_score: int | None = None
             if over_time:
                 up_score = 0
                 ver_score = 0
@@ -5187,30 +5274,55 @@ def _run_single_trial_locked(
                 up_score = 0
                 ver_score = 0
                 status = "stopped" if (not crashed and raw_agent_status == "stopped") else "failed"
+            elif raw_agent_status == "max_turns" and int(agent_out.get("turns") or 0) < max_turns:
+                up_score = 0
+                ver_score = 0
+                status = "max_turns"
             else:
-                up_score, up_err = eval_bash_spec(
+                graded = True
+                forced_zero = False
+                raw_up_score, up_err = eval_bash_spec(
                     ip, grader_key, task_def.get("evaluator") or []
                 )
                 if ov and "evaluator" in ov:
-                    ver_score, ver_err = eval_bash_spec(ip, grader_key, ov["evaluator"])
-                    if ver_score is None:
+                    raw_ver_score, ver_err = eval_bash_spec(ip, grader_key, ov["evaluator"])
+                    if raw_ver_score is None:
                         raise RuntimeError(f"Verified override evaluator failed: {ver_err}")
                 else:
-                    if up_score is None:
+                    if raw_up_score is None:
                         raise RuntimeError(
                             f"Upstream evaluator returned an execution error: {up_err}"
                         )
-                    ver_score = up_score
+                    raw_ver_score = raw_up_score
+                up_score = raw_up_score
+                ver_score = raw_ver_score
                 status = raw_agent_status
-                if status == "max_turns" and int(agent_out.get("turns") or 0) < max_turns:
-                    up_score = 0
-                    ver_score = 0
 
             start_sha = hashlib.sha256((trace_dir / "start.png").read_bytes()).hexdigest()
             final_sha = hashlib.sha256((trace_dir / "final.png").read_bytes()).hexdigest()
             agent_doc = json.loads((trace_dir / "agent_result.json").read_bytes())
+            grader_doc = dict(
+                product=product,
+                task_id=uid,
+                trial_token=str(agent_doc["trial_token"]),
+                task_sha256=trial_spec["sha256"],
+                override_type=ov.get("override_type") if ov else None,
+                has_evaluator_override=bool(ov and "evaluator" in ov),
+                graded=graded,
+                forced_zero=forced_zero,
+                raw_upstream_score=raw_up_score,
+                raw_verified_score=raw_ver_score,
+                score=int(ver_score),
+                upstream_score=up_score,
+            )
+            grader_bytes = (
+                json.dumps(grader_doc, indent=2, ensure_ascii=False) + "\n"
+            ).encode("utf-8")
+            _atomic_write_bytes(trace_dir / "grader_result.json", grader_bytes)
+            grader_sha = hashlib.sha256(grader_bytes).hexdigest()
             agent_doc["start_screenshot_sha256"] = start_sha
             agent_doc["final_screenshot_sha256"] = final_sha
+            agent_doc["grader_result_sha256"] = grader_sha
             agent_bytes = (json.dumps(agent_doc, indent=2, ensure_ascii=False) + "\n").encode(
                 "utf-8"
             )
@@ -5401,7 +5513,7 @@ def resolve_product(
     return entry
 
 
-def main():
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path, help="Clean MacPaw/MacArena checkout at dcdc7d3")
     parser.add_argument("work", type=Path, help="UTM template and guest_key working directory")
@@ -5430,7 +5542,7 @@ def main():
         help="Verify saved trial evidence and export macarena.json without launching VMs",
     )
     parser.add_argument("--export", type=Path, help="Write exported macarena.json to this path")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         upstream = args.upstream.resolve()

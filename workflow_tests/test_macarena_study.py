@@ -324,6 +324,26 @@ class MacArenaStudyTests(unittest.TestCase):
                 (tdir / "start.png").write_bytes(b"png")
                 (tdir / "final.png").write_bytes(b"png")
                 shot_sha = hashlib.sha256(b"png").hexdigest()
+                ov_entry = macarena.overrides().get(item["id"])
+                has_eval_ov = bool(ov_entry and "evaluator" in ov_entry)
+                sc = 1 if has_eval_ov else 0
+                grader_bytes = json.dumps(
+                    {
+                        "product": "xss-agent",
+                        "task_id": item["id"],
+                        "trial_token": tok,
+                        "task_sha256": item["sha256"],
+                        "override_type": ov_entry.get("override_type") if ov_entry else None,
+                        "has_evaluator_override": has_eval_ov,
+                        "graded": True,
+                        "forced_zero": False,
+                        "raw_upstream_score": 0,
+                        "raw_verified_score": sc,
+                        "score": sc,
+                        "upstream_score": 0,
+                    }
+                ).encode("utf-8")
+                (tdir / "grader_result.json").write_bytes(grader_bytes)
                 ev_bytes = json.dumps(
                     {
                         "product": "xss-agent",
@@ -332,6 +352,7 @@ class MacArenaStudyTests(unittest.TestCase):
                         "provider_requests_sha256": hashlib.sha256(prov_bytes).hexdigest(),
                         "start_screenshot_sha256": shot_sha,
                         "final_screenshot_sha256": shot_sha,
+                        "grader_result_sha256": hashlib.sha256(grader_bytes).hexdigest(),
                         "status": "completed",
                         "turns": 5,
                         "actions": 8,
@@ -354,7 +375,7 @@ class MacArenaStudyTests(unittest.TestCase):
                         "status": "completed",
                         "trace_dir": "attempt-1",
                         "trial": {
-                            "score": 1 if idx == 0 else 0,
+                            "score": sc,
                             "upstream_score": 0,
                             "status": "completed",
                             "turns": 5,

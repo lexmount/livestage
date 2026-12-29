@@ -621,6 +621,103 @@ def reconcile_provider_evidence(
             )
 
 
+def reconcile_grader_evidence(
+    grader_data,
+    agent_data,
+    trial,
+    *,
+    grader_sha256,
+    product,
+    task_id,
+    trial_token,
+    task_sha256,
+    max_turns=60,
+    timeout_s=1800,
+    require_proxy=False,
+):
+    """Reconcile trial score and upstream_score against authenticated root-channel grader evidence."""
+    if not isinstance(agent_data, dict):
+        raise ValueError("Agent evidence must be a JSON object")
+    rec_sha = agent_data.get("grader_result_sha256")
+    if (
+        not isinstance(rec_sha, str)
+        or not _HEX64.fullmatch(rec_sha)
+        or rec_sha != grader_sha256
+    ):
+        raise ValueError("Agent evidence grader_result_sha256 mismatch")
+    if not isinstance(grader_data, dict):
+        raise ValueError("Grader evidence must be a JSON object")
+    if (
+        grader_data.get("product") != product
+        or grader_data.get("task_id") != task_id
+        or grader_data.get("trial_token") != trial_token
+        or grader_data.get("task_sha256") != task_sha256
+    ):
+        raise ValueError("Grader evidence trial identity mismatch")
+    graded = grader_data.get("graded")
+    forced_zero = grader_data.get("forced_zero")
+    has_eval_ov = grader_data.get("has_evaluator_override")
+    if (
+        not isinstance(graded, bool)
+        or not isinstance(forced_zero, bool)
+        or not isinstance(has_eval_ov, bool)
+        or graded == forced_zero
+    ):
+        raise ValueError("Invalid grading state flags in grader evidence")
+    ov_type = grader_data.get("override_type")
+    if ov_type is not None and ov_type not in OVERRIDE_TYPES:
+        raise ValueError(f"Invalid override_type in grader evidence: {ov_type!r}")
+    if require_proxy:
+        pinned_ov = overrides().get(task_id)
+        exp_ov_type = pinned_ov.get("override_type") if pinned_ov else None
+        exp_has_eval_ov = bool(pinned_ov and "evaluator" in pinned_ov)
+        if ov_type != exp_ov_type or has_eval_ov != exp_has_eval_ov:
+            raise ValueError(f"Grader override metadata mismatch for {product} {task_id}")
+
+    must_force_zero = (
+        trial["status"] in ("failed", "stopped", "timeout")
+        or trial["turns"] > max_turns
+        or trial["elapsed_ms"] > timeout_s * 1000
+        or (trial["status"] == "max_turns" and trial["turns"] < max_turns)
+        or bool(agent_data.get("profile_violation"))
+    )
+    raw_up = grader_data.get("raw_upstream_score")
+    raw_ver = grader_data.get("raw_verified_score")
+    if must_force_zero:
+        if not forced_zero or graded or raw_up is not None or raw_ver is not None:
+            raise ValueError(
+                f"Forced-zero trial cannot record raw grader credit for {product} {task_id}"
+            )
+        exp_score = 0
+        exp_up = 0
+    else:
+        if forced_zero or not graded:
+            raise ValueError(
+                f"Completed within-budget trial missing grader execution for {product} {task_id}"
+            )
+        if type(raw_ver) is not int or raw_ver not in (0, 1):
+            raise ValueError("Invalid raw_verified_score in grader evidence")
+        if has_eval_ov:
+            if raw_up is not None and (type(raw_up) is not int or raw_up not in (0, 1)):
+                raise ValueError("Invalid raw_upstream_score in grader evidence")
+            exp_score = raw_ver
+            exp_up = raw_up
+        else:
+            if type(raw_up) is not int or raw_up not in (0, 1) or raw_ver != raw_up:
+                raise ValueError(
+                    "Non-overridden trial raw_verified_score must match raw_upstream_score"
+                )
+            exp_score = raw_up
+            exp_up = raw_up
+
+    if grader_data.get("score") != exp_score or grader_data.get("upstream_score") != exp_up:
+        raise ValueError(f"Inconsistent grader outcome fields for {product} {task_id}")
+    if trial["score"] != exp_score or trial["upstream_score"] != exp_up:
+        raise ValueError(
+            f"Trial score differs from verified grader evidence for {product} {task_id}"
+        )
+
+
 def check_clean_vm_state(runs_root):
     """Fail closed on symlinked task folders or unresolved clone/cleanup markers under `runs_root`."""
     root = Path(runs_root)
@@ -838,6 +935,7 @@ def pending(
             raise ValueError(f"Invalid trace path for {product} {uid}")
         req_file = trace_dir / "adapter_request.json"
         prov_file = trace_dir / "provider_requests.json"
+        grader_file = trace_dir / "grader_result.json"
         agent_file = trace_dir / "agent_result.json"
         copy_file = trace_dir / "result.json"
         start_file = trace_dir / "start.png"
@@ -847,6 +945,8 @@ def pending(
             or req_file.is_symlink()
             or not prov_file.is_file()
             or prov_file.is_symlink()
+            or not grader_file.is_file()
+            or grader_file.is_symlink()
             or not agent_file.is_file()
             or agent_file.is_symlink()
             or not copy_file.is_file()
@@ -917,6 +1017,21 @@ def pending(
             task_id=uid,
             trial_token=req_token,
             profile=saved_profile,
+            require_proxy=require_proxy,
+        )
+        grader_bytes = grader_file.read_bytes()
+        grader_sha = hashlib.sha256(grader_bytes).hexdigest()
+        reconcile_grader_evidence(
+            json.loads(grader_bytes),
+            agent_doc,
+            trial,
+            grader_sha256=grader_sha,
+            product=product,
+            task_id=uid,
+            trial_token=req_token,
+            task_sha256=by_id[uid]["sha256"],
+            max_turns=saved_profile["max_turns"],
+            timeout_s=saved_profile["timeout_s"],
             require_proxy=require_proxy,
         )
         if digest in seen_traces or req_token in seen_tokens:

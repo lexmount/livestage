@@ -207,6 +207,32 @@ def _write_completed_trial(
     (tdir / "start.png").write_bytes(b"png")
     (tdir / "final.png").write_bytes(b"png")
     shot_sha = hashlib.sha256(b"png").hexdigest()
+    turns_val = 12
+    forced_zero = (
+        status in ("failed", "stopped", "timeout")
+        or turns_val > profile["max_turns"]
+        or elapsed_ms > profile["timeout_s"] * 1000
+        or (status == "max_turns" and turns_val < profile["max_turns"])
+    )
+    ov_entry = macarena.overrides().get(item["id"])
+    grader_payload = json.dumps(
+        dict(
+            product=product,
+            task_id=item["id"],
+            trial_token=trial_token,
+            task_sha256=item["sha256"],
+            override_type=ov_entry.get("override_type") if ov_entry else None,
+            has_evaluator_override=bool(ov_entry and "evaluator" in ov_entry),
+            graded=not forced_zero,
+            forced_zero=forced_zero,
+            raw_upstream_score=None if forced_zero else score,
+            raw_verified_score=None if forced_zero else score,
+            score=0 if forced_zero else score,
+            upstream_score=0 if forced_zero else score,
+        )
+    ).encode("utf-8")
+    (tdir / "grader_result.json").write_bytes(grader_payload)
+    grader_sha = hashlib.sha256(grader_payload).hexdigest()
     raw_payload = json.dumps(
         dict(
             tag=extra_tag,
@@ -216,8 +242,9 @@ def _write_completed_trial(
             provider_requests_sha256=prov_sha,
             start_screenshot_sha256=shot_sha,
             final_screenshot_sha256=shot_sha,
+            grader_result_sha256=grader_sha,
             status=status,
-            turns=12,
+            turns=turns_val,
             actions=25,
             elapsed_ms=elapsed_ms - 500,
             input_tokens=50000,
@@ -2522,10 +2549,35 @@ class MacArenaInventoryTests(unittest.TestCase):
                 pil_dir.mkdir(parents=True, exist_ok=True)
                 (pil_dir / "__init__.py").write_text(shadow_code, encoding="utf-8")
 
+            # Build a self-contained simulated guest miniconda environment with a clean
+            # PPM-header PIL reader so the test runs identically on CI hosts without Pillow.
+            import venv
+
+            guest_conda_env = root / "guest_miniconda_env"
+            venv.create(guest_conda_env, with_pip=False)
+            guest_conda_py = guest_conda_env / "bin/python3"
+            if not guest_conda_py.is_file():
+                guest_conda_py = guest_conda_env / "bin/python"
+            conda_site = next((guest_conda_env / "lib").glob("python*/site-packages"))
+            clean_pil = conda_site / "PIL"
+            clean_pil.mkdir(parents=True, exist_ok=True)
+            (clean_pil / "__init__.py").write_text(
+                "class _RealPPM:\n"
+                "    def __init__(self, sz):\n"
+                "        self.size = sz\n"
+                "class Image:\n"
+                "    @staticmethod\n"
+                "    def open(p):\n"
+                "        lines = open(p, 'rb').read(64).splitlines()\n"
+                "        w, h = map(int, lines[1].split())\n"
+                "        return _RealPPM((w, h))\n",
+                encoding="utf-8",
+            )
+
             # Confirm the shadow package WOULD hijack an unisolated python3 -c run in fake_home.
             unisolated_cmd = override_cmd.replace(
                 "/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -I -c",
-                f'"{sys.executable}" -c',
+                f'"{guest_conda_py}" -c',
             )
             hijacked = subprocess.run(
                 ["/bin/bash", "--noprofile", "--norc", "-c", unisolated_cmd],
@@ -2547,7 +2599,7 @@ class MacArenaInventoryTests(unittest.TestCase):
             grader_run.mkdir()
             wrapper_py = grader_bin / "python3"
             wrapper_py.write_text(
-                f'#!/bin/sh\nexec "{sys.executable}" -I "$@"\n',
+                f'#!/bin/sh\nexec "{guest_conda_py}" -I "$@"\n',
                 encoding="utf-8",
             )
             wrapper_py.chmod(0o555)
@@ -2593,7 +2645,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         patched_cmd[-1] = patched_cmd[-1].replace(
                             '/bin/cat > "$GRADER_SCRIPT"; ',
                             '/bin/cat | /usr/bin/sed "s|/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3|'
-                            + sys.executable
+                            + str(guest_conda_py)
                             + '|g" > "$GRADER_SCRIPT"; ',
                         )
                         return fake_ssh_popen(patched_cmd, *args, **kwargs)
@@ -6574,7 +6626,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         ],
                     }
 
-                r1_errors: list[BaseException] = []
+                probe_errors: list[BaseException] = []
 
                 with (
                     sandbox_patch,
@@ -6601,122 +6653,111 @@ class MacArenaInventoryTests(unittest.TestCase):
                     mock.patch.object(runner, "probe_guest_cdp", return_value=""),
                     mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
                 ):
+                    attempt_1 = runs_root / "openjiuwen" / t_first["id"] / "attempt.json"
+                    in_prog_1 = runs_root / "openjiuwen" / t_first["id"] / "clone_in_progress.json"
 
-                    def run_runner_1():
+                    def run_concurrent_probes():
                         try:
-                            with mock.patch.object(
-                                sys,
-                                "argv",
+                            if not llm_entered.wait(timeout=30.0):
+                                raise AssertionError("Runner 1 never reached provider request")
+                            self.assertTrue(attempt_1.is_file())
+                            self.assertTrue(in_prog_1.is_file())
+                            self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 2)
+                            self.assertEqual(destroy_calls, [])
+
+                            # 1) Separate OS subprocess attempting reconcile_in_progress_clones
+                            #    on the same runs_root MUST fail immediately via OS flock!
+                            sub_probe = real_run(
                                 [
-                                    "run.py",
-                                    str(upstream),
-                                    str(work),
-                                    str(out_dir),
-                                    "--product",
-                                    "openjiuwen",
-                                    "--product-name",
-                                    "openJiuwen",
-                                    "--product-revision",
-                                    rev_a,
-                                    "--adapter-cmd",
-                                    str(slow_adapter),
-                                    "--ids",
-                                    t_first["id"],
-                                    "--timeout-s",
-                                    "45",
+                                    sys.executable,
+                                    "-c",
+                                    (
+                                        "import importlib.util, pathlib; "
+                                        f"spec = importlib.util.spec_from_file_location('r', {str(MACARENA_SCRIPTS / 'run.py')!r}); "
+                                        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                                        f"m.reconcile_in_progress_clones(pathlib.Path({str(work)!r}), pathlib.Path({str(runs_root)!r}))"
+                                    ),
                                 ],
+                                capture_output=True,
+                                text=True,
+                                timeout=15,
+                            )
+                            self.assertNotEqual(sub_probe.returncode, 0)
+                            self.assertIn(
+                                "already locked by another active runner", sub_probe.stderr
+                            )
+
+                            # 2) Concurrent second runner invocation (for another product and task!)
+                            #    against the same out_dir MUST fail closed before metadata updates or
+                            #    clone reconciliation, leaving Runner 1's active VM untouched!
+                            err_buf = io.StringIO()
+                            with (
+                                ctxlib.redirect_stderr(err_buf),
+                                self.assertRaises(SystemExit) as r2_exit,
                             ):
-                                runner.main()
+                                runner.main(
+                                    [
+                                        str(upstream),
+                                        str(work),
+                                        str(out_dir),
+                                        "--product",
+                                        "deepseek-harness",
+                                        "--product-name",
+                                        "deepseek-harness",
+                                        "--product-revision",
+                                        rev_b,
+                                        "--adapter-cmd",
+                                        str(fast_adapter),
+                                        "--ids",
+                                        t_second["id"],
+                                    ]
+                                )
+                            self.assertNotEqual(r2_exit.exception.code, 0)
+                            self.assertIn(
+                                "already locked by another active runner", err_buf.getvalue()
+                            )
+                            self.assertEqual(destroy_calls, [])
+                            self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 2)
+                            self.assertEqual(
+                                list(json.loads((out_dir / "products.json").read_bytes())),
+                                ["openjiuwen"],
+                            )
                         except BaseException as exc:  # noqa: BLE001
-                            r1_errors.append(exc)
+                            probe_errors.append(exc)
+                        finally:
+                            release_llm.set()
 
-                    t1 = threading.Thread(target=run_runner_1)
-                    t1.start()
+                    # Run Runner 1 on the main thread (avoiding multi-threaded fork+setsid issues
+                    # on macOS Python 3.15) while probe_thread tests concurrent runners mid-trial!
+                    probe_thread = threading.Thread(target=run_concurrent_probes)
+                    probe_thread.start()
                     try:
-                        # Wait deterministically until Runner 1's sandboxed adapter is actively
-                        # blocked inside its authenticated provider request (handles cold macOS dyld).
-                        self.assertTrue(
-                            llm_entered.wait(timeout=30.0),
-                            f"Runner 1 never reached provider request: {r1_errors}",
-                        )
-                        attempt_1 = runs_root / "openjiuwen" / t_first["id"] / "attempt.json"
-                        in_prog_1 = (
-                            runs_root / "openjiuwen" / t_first["id"] / "clone_in_progress.json"
-                        )
-                        self.assertTrue(attempt_1.is_file())
-                        self.assertTrue(in_prog_1.is_file())
-                        self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 2)
-                        self.assertEqual(destroy_calls, [])
-
-                        # 1) Separate OS subprocess attempting reconcile_in_progress_clones or lock
-                        #    on the same runs_root MUST fail immediately via OS flock!
-                        sub_probe = real_run(
+                        runner.main(
                             [
-                                sys.executable,
-                                "-c",
-                                (
-                                    "import importlib.util, pathlib, sys; "
-                                    f"spec = importlib.util.spec_from_file_location('r', {str(MACARENA_SCRIPTS / 'run.py')!r}); "
-                                    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
-                                    f"m.reconcile_in_progress_clones(pathlib.Path({str(work)!r}), pathlib.Path({str(runs_root)!r}))"
-                                ),
-                            ],
-                            capture_output=True,
-                            text=True,
-                            timeout=15,
+                                str(upstream),
+                                str(work),
+                                str(out_dir),
+                                "--product",
+                                "openjiuwen",
+                                "--product-name",
+                                "openJiuwen",
+                                "--product-revision",
+                                rev_a,
+                                "--adapter-cmd",
+                                str(slow_adapter),
+                                "--ids",
+                                t_first["id"],
+                                "--timeout-s",
+                                "30",
+                            ]
                         )
-                        self.assertNotEqual(sub_probe.returncode, 0)
-                        self.assertIn("already locked by another active runner", sub_probe.stderr)
-
-                        # 2) Concurrent second runner invocation (even for another product and task!)
-                        #    against the same out_dir MUST fail closed before metadata updates or
-                        #    clone reconciliation, leaving Runner 1's active VM untouched!
-                        err_buf = io.StringIO()
-                        with (
-                            ctxlib.redirect_stderr(err_buf),
-                            mock.patch.object(
-                                sys,
-                                "argv",
-                                [
-                                    "run.py",
-                                    str(upstream),
-                                    str(work),
-                                    str(out_dir),
-                                    "--product",
-                                    "deepseek-harness",
-                                    "--product-name",
-                                    "deepseek-harness",
-                                    "--product-revision",
-                                    rev_b,
-                                    "--adapter-cmd",
-                                    str(fast_adapter),
-                                    "--ids",
-                                    t_second["id"],
-                                ],
-                            ),
-                            self.assertRaises(SystemExit) as r2_exit,
-                        ):
-                            runner.main()
-                        self.assertNotEqual(r2_exit.exception.code, 0)
-                        self.assertIn(
-                            "already locked by another active runner", err_buf.getvalue()
-                        )
-                        # Runner 1's live VM was NOT deleted by Runner 2, and products.json was untouched!
-                        self.assertEqual(destroy_calls, [])
-                        self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 2)
-                        self.assertEqual(
-                            list(json.loads((out_dir / "products.json").read_bytes())),
-                            ["openjiuwen"],
-                        )
-
-                        # Release Runner 1's LLM barrier so Runner 1 completes immediately.
-                        release_llm.set()
-                        t1.join(timeout=30.0)
                     finally:
                         release_llm.set()
-                        t1.join(timeout=30.0)
-                    self.assertFalse(t1.is_alive())
-                    self.assertEqual(r1_errors, [])
+                        probe_thread.join(timeout=20.0)
+
+                    self.assertFalse(probe_thread.is_alive())
+                    if probe_errors:
+                        raise probe_errors[0]
                     self.assertEqual(len(destroy_calls), 1)
                     self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 1)
                     self.assertFalse(attempt_1.exists())
@@ -6728,11 +6769,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                     self.assertEqual(rec1["trial"]["score"], 1)
 
                     # 3) After Runner 1 finishes and releases the lock, Runner 2 succeeds cleanly.
-                    with mock.patch.object(
-                        sys,
-                        "argv",
+                    runner.main(
                         [
-                            "run.py",
                             str(upstream),
                             str(work),
                             str(out_dir),
@@ -6747,10 +6785,9 @@ class MacArenaInventoryTests(unittest.TestCase):
                             "--ids",
                             t_second["id"],
                             "--timeout-s",
-                            "45",
-                        ],
-                    ):
-                        runner.main()
+                            "30",
+                        ]
+                    )
                     rec2 = json.loads(
                         (
                             runs_root / "deepseek-harness" / t_second["id"] / "result.json"
@@ -7165,3 +7202,355 @@ class MacArenaInventoryTests(unittest.TestCase):
         finally:
             flaky_srv.shutdown()
             flaky_srv.server_close()
+
+    def test_grader_score_reconciliation_bounded_guest_http_pf_flush_and_normalized_evidence(self):
+        import contextlib as ctxlib
+        import http.server
+        import threading
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        t_zero, t_over = items[0], items[1]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=1,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+        plan_data = dict(
+            release=macarena.EDITION,
+            revision=macarena.REVISION,
+            source=macarena.SOURCE,
+            tasks_verified=True,
+            products=["openjiuwen"],
+            overrides=sorted(macarena.overrides()),
+            trials=[
+                dict(
+                    id=item["id"],
+                    category=item["category"],
+                    path=item["path"],
+                    sha256=item["sha256"],
+                    prompt=item["prompt"],
+                )
+                for item in items
+            ],
+        )
+
+        # 1) Verify provision_grader_channel flushes existing PF states and verifies
+        #    the post-flush marker over a fresh root@ SSH connection.
+        captured_ssh: list[tuple[list[str], str]] = []
+        real_run = subprocess.run
+
+        def spy_provision_run(cmd, *args, **kwargs):
+            if cmd and cmd[0] == "/usr/bin/ssh-keygen":
+                key_path = Path(cmd[-1])
+                key_path.write_text("priv", encoding="utf-8")
+                key_path.with_suffix(".pub").write_text("ssh-ed25519 AAAATEST grader\n", encoding="utf-8")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd and cmd[0] == "/usr/bin/ssh":
+                captured_ssh.append((list(cmd), str(kwargs.get("input") or "")))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(cmd, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as gtmp:
+            groot = Path(gtmp).resolve()
+            bkey = groot / "bootstrap_key"
+            bkey.write_text("k", encoding="utf-8")
+            gdir = groot / "grader"
+            gdir.mkdir()
+            with (
+                mock.patch.object(
+                    runner, "discover_host_ip_for_guest", return_value="192.168.64.1"
+                ),
+                mock.patch.object(runner, "discover_host_blocked_cidrs", return_value=()),
+                mock.patch.object(runner.subprocess, "run", side_effect=spy_provision_run),
+            ):
+                runner.provision_grader_channel("192.168.64.10", bkey, gdir)
+        self.assertEqual(len(captured_ssh), 2)
+        self.assertIn("/sbin/pfctl -F states", captured_ssh[0][1])
+        self.assertIn("/var/root/.livestage-pf-flushed", captured_ssh[0][1])
+        self.assertIn("root@192.168.64.10", captured_ssh[1][0])
+        self.assertIn("test -f /var/root/.livestage-pf-flushed", captured_ssh[1][0][-1])
+
+        # 2) Verify guest_http enforces hard size caps and rejects truncated responses.
+        guest_mode = {"kind": "oversized_cl"}
+
+        class BadGuestServer(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if guest_mode["kind"] == "oversized_cl":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "999999999")
+                    self.end_headers()
+                    self.wfile.write(b"tiny")
+                elif guest_mode["kind"] == "oversized_stream":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"X" * 4096)
+                elif guest_mode["kind"] == "truncated":
+                    self.send_response(200)
+                    self.send_header("Content-Length", "500")
+                    self.end_headers()
+                    self.wfile.write(b"short")
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "4")
+                    self.end_headers()
+                    self.wfile.write(b"good")
+
+        bad_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BadGuestServer)
+        bad_port = int(bad_srv.server_address[1])
+        threading.Thread(target=bad_srv.serve_forever, daemon=True).start()
+        try:
+            orig_open = runner._NO_PROXY.open
+
+            def redir_guest(req, timeout=30.0):
+                orig_url = req.full_url if hasattr(req, "full_url") else str(req)
+                new_url = orig_url.replace(":5000", f":{bad_port}")
+                cloned = runner.urllib.request.Request(
+                    new_url,
+                    data=getattr(req, "data", None),
+                    headers=dict(getattr(req, "headers", {})),
+                    method=req.get_method() if hasattr(req, "get_method") else "GET",
+                )
+                return orig_open(cloned, timeout=timeout)
+
+            with mock.patch.object(runner._NO_PROXY, "open", side_effect=redir_guest):
+                for bad_kind, pat in (
+                    ("oversized_cl", "Content-Length .* exceeds"),
+                    ("oversized_stream", "response exceeded"),
+                    ("truncated", "truncated before declared Content-Length"),
+                ):
+                    guest_mode["kind"] = bad_kind
+                    with self.assertRaisesRegex(ValueError, pat):
+                        runner.guest_http("127.0.0.1", "/run_bash_script", max_bytes=1024)
+                guest_mode["kind"] = "ok"
+                self.assertEqual(
+                    runner.guest_http("127.0.0.1", "/run_bash_script", max_bytes=1024), b"good"
+                )
+        finally:
+            bad_srv.shutdown()
+            bad_srv.server_close()
+
+        # 3) Verify offline grader score reconciliation AND normalized agent_result.json fields!
+        class SimpleLLM(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    _ = self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    b'{"id":"cmpl-1","choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+                )
+
+        llm_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SimpleLLM)
+        llm_port = int(llm_srv.server_address[1])
+        threading.Thread(target=llm_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                upstream = root / "upstream"
+                for target in (t_zero, t_over):
+                    tf = upstream / target["path"]
+                    tf.parent.mkdir(parents=True, exist_ok=True)
+                    tf.write_text(
+                        json.dumps(
+                            {
+                                "id": target["id"],
+                                "instruction": target["prompt"],
+                                "before_grading_delay_seconds": 0,
+                                "evaluator": [["echo false", 100]],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                (upstream / "vm_files/server").mkdir(parents=True)
+                (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+                work = root / "work"
+                _write_valid_utm_template(work)
+                (work / "guest_key").write_text("admin-key", encoding="utf-8")
+                out_dir = root / "out"
+                runs_root = out_dir / "runs"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+
+                # Valid completed adapter within budget (grader returns 'false' -> score=0).
+                ok_adapter = bin_dir / "ok_zero.py"
+                ok_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "body = json.dumps({'model': req['model'], 'reasoning_effort': req['reasoning_effort'], 'messages': []}).encode()\n"
+                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']}, method='POST')\n"
+                    "assert opener.open(r, timeout=5).status == 200\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 1, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                ok_adapter.chmod(0o755)
+
+                # Adapter crosses 1000ms budget while writing status='completed' in staged output;
+                # persisted agent_result.json MUST normalize status='timeout', timed_out=True, and elapsed_ms!
+                over_adapter = bin_dir / "over_budget.py"
+                over_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "body = json.dumps({'model': req['model'], 'reasoning_effort': req['reasoning_effort'], 'messages': []}).encode()\n"
+                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']}, method='POST')\n"
+                    "assert opener.open(r, timeout=5).status == 200\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 1500, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                over_adapter.chmod(0o755)
+
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = bin_dir / "stub-sandbox.sh"
+                    stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+                else:
+                    sandbox_patch = ctxlib.nullcontext()
+
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_run(cmd, *args, **kwargs)
+
+                def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
+                    gk = grader_dir / "grader_root_ed25519"
+                    gk.write_text("root-key", encoding="utf-8")
+                    return gk
+
+                by_id = {t["id"]: t for t in plan_data["trials"]}
+                with (
+                    sandbox_patch,
+                    mock.patch.dict(
+                        os.environ,
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{llm_port}/v1"},
+                    ),
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                    mock.patch.object(
+                        runner, "provision_grader_channel", side_effect=fake_grader_provision
+                    ),
+                    mock.patch.object(runner, "guest_http", return_value=b"png"),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(
+                        runner,
+                        "run_grader_bash",
+                        return_value={"status": "success", "output": "false", "returncode": 0},
+                    ),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                ):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile={**profile, "timeout_s": 30},
+                        trial_spec=by_id[t_zero["id"]],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(ok_adapter),
+                    )
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[t_over["id"]],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(over_adapter),
+                    )
+
+                # Check over-budget trial persisted normalized status='timeout' and actual_ms in agent_result.json!
+                over_rec = json.loads(
+                    (runs_root / "openjiuwen" / t_over["id"] / "result.json").read_bytes()
+                )
+                over_ev = json.loads(
+                    (
+                        runs_root
+                        / "openjiuwen"
+                        / t_over["id"]
+                        / over_rec["trace_dir"]
+                        / "agent_result.json"
+                    ).read_bytes()
+                )
+                self.assertEqual(over_rec["trial"]["status"], "timeout")
+                self.assertEqual(over_ev["status"], "timeout")
+                self.assertTrue(over_ev["timed_out"])
+                self.assertEqual(over_ev["elapsed_ms"], over_rec["trial"]["elapsed_ms"])
+
+                # Check within-budget completed failed trial (score=0): changing ONLY score and
+                # upstream_score to 1 in BOTH result.json copies MUST fail closed in pending() & export()!
+                zero_folder = runs_root / "openjiuwen" / t_zero["id"]
+                orig_zero_bytes = (zero_folder / "result.json").read_bytes()
+                zero_rec = json.loads(orig_zero_bytes)
+                zero_ev = json.loads(
+                    (zero_folder / zero_rec["trace_dir"] / "agent_result.json").read_bytes()
+                )
+                # Understated 1ms adapter elapsed_ms was replaced by runner wall_ms in agent_result.json!
+                self.assertEqual(zero_ev["elapsed_ms"], zero_rec["trial"]["elapsed_ms"])
+                self.assertGreater(zero_ev["elapsed_ms"], 1)
+                self.assertEqual(zero_rec["status"], "completed")
+                self.assertEqual(zero_rec["trial"]["score"], 0)
+                self.assertEqual(
+                    macarena.pending(
+                        plan_data,
+                        runs_root,
+                        "openjiuwen",
+                        [t_zero["id"]],
+                        profile={**profile, "timeout_s": 30},
+                        product_meta=product_meta,
+                        require_proxy=True,
+                    ),
+                    [],
+                )
+
+                forged_zero = json.loads(orig_zero_bytes)
+                forged_zero["trial"]["score"] = 1
+                forged_zero["trial"]["upstream_score"] = 1
+                forged_zero_raw = json.dumps(forged_zero).encode("utf-8")
+                (zero_folder / "result.json").write_bytes(forged_zero_raw)
+                (zero_folder / zero_rec["trace_dir"] / "result.json").write_bytes(forged_zero_raw)
+                with self.assertRaisesRegex(
+                    ValueError, "Trial score differs from verified grader evidence"
+                ):
+                    macarena.pending(
+                        plan_data,
+                        runs_root,
+                        "openjiuwen",
+                        [t_zero["id"]],
+                        profile={**profile, "timeout_s": 30},
+                        product_meta=product_meta,
+                        require_proxy=True,
+                    )
+        finally:
+            llm_srv.shutdown()
+            llm_srv.server_close()

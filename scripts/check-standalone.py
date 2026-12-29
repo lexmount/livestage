@@ -242,7 +242,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
 # Exercise the installed MacArena planner, offline resumption and exporter without UTM or network.
 with tempfile.TemporaryDirectory() as tmp:
-    from livestage.macarena import EDITION, REVISION, inventory
+    from livestage.macarena import EDITION, REVISION, inventory, overrides
 
     base = Path(tmp)
     items = inventory()
@@ -333,6 +333,26 @@ with tempfile.TemporaryDirectory() as tmp:
         (trace / "start.png").write_bytes(b"png")
         (trace / "final.png").write_bytes(b"png")
         shot_sha = hashlib.sha256(b"png").hexdigest()
+        sc = 1 if idx else 0
+        ov_entry = overrides().get(item["id"])
+        grader_payload = json.dumps(
+            {
+                "product": "openjiuwen",
+                "task_id": item["id"],
+                "trial_token": tok,
+                "task_sha256": item["sha256"],
+                "override_type": ov_entry.get("override_type") if ov_entry else None,
+                "has_evaluator_override": bool(ov_entry and "evaluator" in ov_entry),
+                "graded": True,
+                "forced_zero": False,
+                "raw_upstream_score": sc,
+                "raw_verified_score": sc,
+                "score": sc,
+                "upstream_score": sc,
+            }
+        ).encode()
+        (trace / "grader_result.json").write_bytes(grader_payload)
+        grader_sha = hashlib.sha256(grader_payload).hexdigest()
 
         agent_payload = json.dumps(
             {
@@ -342,6 +362,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 "provider_requests_sha256": prov_sha,
                 "start_screenshot_sha256": shot_sha,
                 "final_screenshot_sha256": shot_sha,
+                "grader_result_sha256": grader_sha,
                 "status": "completed",
                 "turns": 12,
                 "actions": 20,
