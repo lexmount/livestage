@@ -75,10 +75,67 @@ def inventory():
     return items
 
 
+EXPECTED_OVERRIDE_IDS = frozenset(
+    {
+        "d2b53cf2-aa18-44aa-a8d5-84194a7791d0",
+        "7b655b3b-5c21-41cb-a7ba-52cfe076e92f",
+        "5649b5ef-5592-4c35-bed0-631809292b61",
+        "881123b1-c858-4eef-96bf-0fa6c2394b83",
+        "450f6f33-bf2c-43bf-a349-4363e9b75740",
+    }
+)
+OVERRIDE_TYPES = {
+    "evaluator_only": frozenset({"category", "override_type", "upstream_bug", "evaluator"}),
+    "setup_only": frozenset({"category", "override_type", "upstream_bug", "pre_command"}),
+    "setup_and_evaluator": frozenset(
+        {"category", "override_type", "upstream_bug", "pre_command", "evaluator"}
+    ),
+}
+
+
+def validate_overrides(data, *, inventory_items=None):
+    """Validate that `data` matches the exact reviewed 5-task override set and schema."""
+    inv_by_id = {item["id"]: item for item in (inventory_items or inventory())}
+    if not isinstance(data, dict) or set(data) != EXPECTED_OVERRIDE_IDS:
+        raise ValueError("Unexpected MacArena override set")
+    for uid, entry in data.items():
+        pinned = inv_by_id.get(uid)
+        if pinned is None or not isinstance(entry, dict):
+            raise ValueError(f"Invalid MacArena override entry for {uid}")
+        ov_type = entry.get("override_type")
+        expected_keys = OVERRIDE_TYPES.get(ov_type)
+        if expected_keys is None or set(entry) != expected_keys:
+            raise ValueError(f"Unexpected fields or override_type for {uid}")
+        if entry.get("category") != pinned["category"]:
+            raise ValueError(f"Override category mismatch for {uid}")
+        bug = entry.get("upstream_bug")
+        if not isinstance(bug, str) or not bug.strip():
+            raise ValueError(f"Missing upstream_bug rationale for {uid}")
+        if "pre_command" in expected_keys:
+            pre_cmd = entry.get("pre_command")
+            if not isinstance(pre_cmd, str) or not pre_cmd.strip():
+                raise ValueError(f"Invalid override pre_command for {uid}")
+        if "evaluator" in expected_keys:
+            ev = entry.get("evaluator")
+            if not isinstance(ev, list) or not ev:
+                raise ValueError(f"Invalid override evaluator list for {uid}")
+            for spec in ev:
+                if (
+                    not isinstance(spec, list)
+                    or len(spec) != 2
+                    or not isinstance(spec[0], str)
+                    or not spec[0].strip()
+                    or type(spec[1]) is not int
+                    or spec[1] <= 0
+                ):
+                    raise ValueError(f"Malformed override evaluator clause for {uid}")
+    return data
+
+
 def overrides():
     """Return the five reviewed setup and grader defect overrides for MacArena."""
     path = Path(__file__).with_name("macarena_overrides.json")
-    return json.loads(path.read_bytes())
+    return validate_overrides(json.loads(path.read_bytes()))
 
 
 def check_checkout(root):
@@ -209,6 +266,16 @@ def check_trial(record, *, max_turns=60, timeout_s=1800):
         or record["status"] not in ("max_turns", "failed", "timeout")
     ):
         raise ValueError("Over-turn-budget trial cannot claim completion or task credit")
+    if record["status"] in ("failed", "stopped", "timeout") and (
+        record["score"] != 0 or record["upstream_score"] != 0
+    ):
+        raise ValueError("Failed, stopped, or timed-out trial cannot claim task credit")
+    if (
+        record["status"] == "max_turns"
+        and record["turns"] < max_turns
+        and (record["score"] != 0 or record["upstream_score"] not in (0, None))
+    ):
+        raise ValueError("Turn-capped trial below max_turns cannot claim task credit")
     if record["cache_read_tokens"] > record["input_tokens"]:
         raise ValueError("Cached tokens cannot exceed input tokens")
     if not isinstance(record["trace"], str) or not _HEX64.fullmatch(record["trace"]):
@@ -222,6 +289,8 @@ def reconcile_agent_evidence(
     product=None,
     task_id=None,
     trial_token=None,
+    start_screenshot_sha256=None,
+    final_screenshot_sha256=None,
     max_turns=60,
     timeout_s=1800,
 ):
@@ -237,6 +306,22 @@ def reconcile_agent_evidence(
         not isinstance(rec_tok, str) or not rec_tok.strip() or rec_tok != trial_token
     ):
         raise ValueError("Agent evidence trial_token binding mismatch")
+    if start_screenshot_sha256 is not None:
+        rec_start = agent_data.get("start_screenshot_sha256")
+        if (
+            not isinstance(rec_start, str)
+            or not _HEX64.fullmatch(rec_start)
+            or rec_start != start_screenshot_sha256
+        ):
+            raise ValueError("Agent evidence start_screenshot_sha256 mismatch")
+    if final_screenshot_sha256 is not None:
+        rec_final = agent_data.get("final_screenshot_sha256")
+        if (
+            not isinstance(rec_final, str)
+            or not _HEX64.fullmatch(rec_final)
+            or rec_final != final_screenshot_sha256
+        ):
+            raise ValueError("Agent evidence final_screenshot_sha256 mismatch")
     for field in (
         "turns",
         "actions",
@@ -293,6 +378,16 @@ def reconcile_agent_evidence(
             )
     elif trial["status"] != agent_status:
         raise ValueError("Trial status differs from agent evidence")
+    if trial["status"] in ("failed", "stopped", "timeout") and (
+        trial["score"] != 0 or trial["upstream_score"] != 0
+    ):
+        raise ValueError("Failed, stopped, or timed-out trial cannot claim task credit")
+    if (
+        trial["status"] == "max_turns"
+        and trial["turns"] < max_turns
+        and (trial["score"] != 0 or trial["upstream_score"] not in (0, None))
+    ):
+        raise ValueError("Turn-capped trial below max_turns cannot claim task credit")
 
 
 def reconcile_provider_evidence(
@@ -341,14 +436,18 @@ def reconcile_provider_evidence(
         )
     acc_count = provider_data.get("accepted_count")
     rej_count = provider_data.get("rejected_count")
+    trunc_rej = provider_data.get("truncated_rejected_count", 0)
     reqs = provider_data.get("requests")
     if (
         type(acc_count) is not int
         or acc_count < 0
         or type(rej_count) is not int
         or rej_count < 0
+        or type(trunc_rej) is not int
+        or trunc_rej < 0
+        or trunc_rej > rej_count
         or not isinstance(reqs, list)
-        or len(reqs) != acc_count + rej_count
+        or len(reqs) != acc_count + (rej_count - trunc_rej)
     ):
         raise ValueError("Inconsistent request counts in provider request evidence")
     actual_acc = 0
@@ -378,7 +477,7 @@ def reconcile_provider_evidence(
                 )
         else:
             actual_rej += 1
-    if actual_acc != acc_count or actual_rej != rej_count:
+    if actual_acc != acc_count or actual_rej + trunc_rej != rej_count:
         raise ValueError("Provider request tally mismatch")
     if not proxy_cfg and (acc_count > 0 or len(reqs) > 0):
         raise ValueError("Unproxied trial cannot record gateway requests")
@@ -579,12 +678,19 @@ def pending(
             or saved.get("task_sha256") != by_id[uid]["sha256"]
         ):
             raise ValueError(f"Stale or mismatched trial metadata for {product} {uid}")
-        if saved.get("status") == "infra_failed":
+        top_status = saved.get("status")
+        if top_status == "infra_failed":
+            if "trial" in saved:
+                raise ValueError(f"Conflicting infra_failed receipt for {product} {uid}")
             todo.append(uid)
             continue
-        if saved.get("status") == "post_action_failed":
+        if top_status == "post_action_failed":
             raise ValueError(
                 f"Post-action capture or grading failed for {product} {uid}; refusing automatic retry"
+            )
+        if top_status is not None and top_status not in STOPS:
+            raise ValueError(
+                f"Unknown MacArena result status for {product} {uid}: {top_status!r}"
             )
         saved_profile = check_profile(saved.get("profile"))
         saved_meta = saved.get("product_meta")
@@ -614,6 +720,8 @@ def pending(
         prov_file = trace_dir / "provider_requests.json"
         agent_file = trace_dir / "agent_result.json"
         copy_file = trace_dir / "result.json"
+        start_file = trace_dir / "start.png"
+        final_file = trace_dir / "final.png"
         if (
             not req_file.is_file()
             or req_file.is_symlink()
@@ -623,8 +731,10 @@ def pending(
             or agent_file.is_symlink()
             or not copy_file.is_file()
             or copy_file.is_symlink()
-            or not (trace_dir / "start.png").is_file()
-            or not (trace_dir / "final.png").is_file()
+            or not start_file.is_file()
+            or start_file.is_symlink()
+            or not final_file.is_file()
+            or final_file.is_symlink()
         ):
             raise ValueError(f"Incomplete trial evidence for {product} {uid}")
         req = json.loads(req_file.read_bytes())
@@ -653,6 +763,12 @@ def pending(
             max_turns=saved_profile["max_turns"],
             timeout_s=saved_profile["timeout_s"],
         )
+        if top_status is not None and top_status != trial["status"]:
+            raise ValueError(
+                f"Top-level status {top_status!r} differs from trial status {trial['status']!r} for {product} {uid}"
+            )
+        start_sha = hashlib.sha256(start_file.read_bytes()).hexdigest()
+        final_sha = hashlib.sha256(final_file.read_bytes()).hexdigest()
         agent_bytes = agent_file.read_bytes()
         digest = hashlib.sha256(agent_bytes).hexdigest()
         if digest != trial["trace"]:
@@ -664,6 +780,8 @@ def pending(
             product=product,
             task_id=uid,
             trial_token=req_token,
+            start_screenshot_sha256=start_sha,
+            final_screenshot_sha256=final_sha,
             max_turns=saved_profile["max_turns"],
             timeout_s=saved_profile["timeout_s"],
         )

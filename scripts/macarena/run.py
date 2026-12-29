@@ -881,9 +881,10 @@ class _GuestEgressProxy:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listener.bind((bind_ip, 0))
-        except OSError:
-            listener.bind(("127.0.0.1", 0))
-        listener.listen(16)
+            listener.listen(16)
+        except BaseException:
+            listener.close()
+            raise
         self._sockets.add(listener)
         self._listener = listener
         self.port = int(listener.getsockname()[1])
@@ -1257,6 +1258,31 @@ def _communicate_bounded(
     return b"".join(out_chunks), b"".join(err_chunks), out_over, err_over
 
 
+_GUEST_ROOT_PYTHON_CANDIDATES = " ".join(
+    (
+        "/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3",
+        "/opt/homebrew/Caskroom/miniconda/base/bin/python3",
+        "/opt/homebrew/anaconda3/bin/python3",
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+        "/usr/bin/python3",
+    )
+)
+_RESOLVE_GUEST_PYTHON_SH = (
+    f"SYS_PY={GRADER_BIN_DIR}/python3; "
+    'if [ ! -x "$SYS_PY" ]; then '
+    "SYS_PY=''; "
+    f"for cand in {_GUEST_ROOT_PYTHON_CANDIDATES}; do "
+    'if [ -x "$cand" ] && "$cand" -I -c "import sys" >/dev/null 2>&1; then '
+    'SYS_PY="$cand"; break; '
+    "fi; "
+    "done; "
+    "fi; "
+    '[ -n "$SYS_PY" ] && [ -x "$SYS_PY" ]'
+)
+
+
 def provision_grader_channel(
     ip: str,
     bootstrap_key: Path,
@@ -1365,16 +1391,21 @@ def provision_grader_channel(
         "chmod 0755 /Applications 2>/dev/null || true\n"
         f"mkdir -p {GRADER_WORK_DIR} {GRADER_BIN_DIR}\n"
         f"rm -rf {GRADER_WORK_DIR}/* {GRADER_WORK_DIR}/.[!.]* {GRADER_WORK_DIR}/..?* 2>/dev/null || true\n"
-        f"cat > {GRADER_BIN_DIR}/python3 <<'EOF_PY'\n"
-        "#!/bin/sh\n"
-        "for candidate in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do\n"
-        '  if [ -x "$candidate" ]; then\n'
-        '    exec "$candidate" -I "$@"\n'
+        "VERIFIED_PY=''\n"
+        f"for candidate in {_GUEST_ROOT_PYTHON_CANDIDATES}; do\n"
+        '  if [ -x "$candidate" ] && "$candidate" -I -c "import sys" >/dev/null 2>&1; then\n'
+        '    VERIFIED_PY="$candidate"\n'
+        "    break\n"
         "  fi\n"
         "done\n"
-        'echo "No root-owned python3 interpreter found" >&2\n'
-        "exit 127\n"
-        "EOF_PY\n"
+        'if [ -z "$VERIFIED_PY" ]; then\n'
+        '  echo "No working root-owned python3 interpreter found on guest" >&2\n'
+        "  exit 127\n"
+        "fi\n"
+        "{\n"
+        "  printf '#!/bin/sh\\n'\n"
+        '  printf \'exec "%s" -I "$@"\\n\' "$VERIFIED_PY"\n'
+        f"}} > {GRADER_BIN_DIR}/python3\n"
         f"cp {GRADER_BIN_DIR}/python3 {GRADER_BIN_DIR}/python\n"
         f"chown -R root:wheel {GRADER_WORK_DIR} {GRADER_BIN_DIR}\n"
         f"chmod 0555 {GRADER_WORK_DIR} {GRADER_BIN_DIR} {GRADER_BIN_DIR}/python3 {GRADER_BIN_DIR}/python\n"
@@ -1390,7 +1421,7 @@ def provision_grader_channel(
         'dscl . -passwd /Users/admin "$RAND_PW" 2>/dev/null || true\n'
         "ADMIN_UID=$(/usr/bin/id -u admin)\n"
         "/bin/ps -axo pid= > /var/root/.livestage-baseline-pids\n"
-        '/usr/bin/python3 -I - "$ADMIN_UID" /var/root/.livestage-baseline-launchd.json <<\'EOF_LAUNCHD_SNAP\'\n'
+        f'{GRADER_BIN_DIR}/python3 -I - "$ADMIN_UID" /var/root/.livestage-baseline-launchd.json <<\'EOF_LAUNCHD_SNAP\'\n'
         f"{_GUEST_LAUNCHD_SNAPSHOT_PY}\n"
         "EOF_LAUNCHD_SNAP\n"
         "/usr/bin/touch /var/root/.livestage-trial-start\n"
@@ -2479,7 +2510,8 @@ def quiesce_guest_trial(ip: str, grader_key: Path, timeout: float = 30.0) -> Non
         f"{_REVOKE_ADMIN_SSH_SH}\n"
         "/usr/bin/crontab -u admin -r 2>/dev/null || true\n"
         "ADMIN_UID=$(/usr/bin/id -u admin)\n"
-        '/usr/bin/python3 -I - "$ADMIN_UID" /var/root/.livestage-baseline-pids /var/root/.livestage-baseline-launchd.json <<\'EOF_QUIESCE\'\n'
+        f"{_RESOLVE_GUEST_PYTHON_SH}\n"
+        '"$SYS_PY" -I - "$ADMIN_UID" /var/root/.livestage-baseline-pids /var/root/.livestage-baseline-launchd.json <<\'EOF_QUIESCE\'\n'
         f"{_GUEST_QUIESCE_PY}\n"
         "EOF_QUIESCE\n"
     )
@@ -2743,8 +2775,7 @@ def _cleanup_timed_out_grader(
     cleanup_cmd = (
         "set -eu; "
         f"rm -f {script_path}; "
-        "SYS_PY=/usr/bin/python3; "
-        'if [ ! -x "$SYS_PY" ]; then SYS_PY=$(command -v python3); fi; '
+        f"{_RESOLVE_GUEST_PYTHON_SH}; "
         f'"$SYS_PY" -I -c {sup_quoted} 0 {MAX_GRADER_OUTPUT_BYTES} {grader_token}'
     )
     try:
@@ -2782,8 +2813,7 @@ def run_grader_bash(ip: str, grader_key: Path, script: str, timeout: float = 30)
         '/bin/cat > "$GRADER_SCRIPT"; '
         '/usr/sbin/chown root:wheel "$GRADER_SCRIPT"; '
         '/bin/chmod 0444 "$GRADER_SCRIPT"; '
-        "SYS_PY=/usr/bin/python3; "
-        'if [ ! -x "$SYS_PY" ]; then SYS_PY=$(command -v python3); fi; '
+        f"{_RESOLVE_GUEST_PYTHON_SH}; "
         "ADMIN_UID=$(/usr/bin/id -u admin); "
         f"cd {GRADER_WORK_DIR}; "
         f'"$SYS_PY" -I -c {sup_quoted} {timeout_val!r} {MAX_GRADER_OUTPUT_BYTES} {grader_token} '
@@ -3132,7 +3162,7 @@ def _paths_overlap(left: Path, right: Path) -> bool:
     return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
 
-MAX_PROVIDER_REQUESTS = 4096
+MAX_PROVIDER_REQUESTS = 512
 
 
 def validate_provider_inference_payload(
@@ -3249,6 +3279,9 @@ class _TrialGateway:
         self._proxy_configured = bool(provider_url)
         self._expected_model = ""
         self._expected_effort = ""
+        self._accepted_count = 0
+        self._rejected_count = 0
+        self._overflow_rejected_count = 0
         self._provider_requests: list[dict] = []
         self.ssh_port = 0
         self.http_port = 0
@@ -3312,16 +3345,24 @@ class _TrialGateway:
         error: str = "",
     ) -> dict | None:
         digest = hashlib.sha256(body).hexdigest()
+        bounded_model = model[:128] if isinstance(model, str) else None
+        bounded_effort = reasoning_effort[:64] if isinstance(reasoning_effort, str) else None
         with self._lock:
-            if accepted and len(self._provider_requests) >= MAX_PROVIDER_REQUESTS:
+            if len(self._provider_requests) >= MAX_PROVIDER_REQUESTS:
+                self._rejected_count += 1
+                self._overflow_rejected_count += 1
                 return None
+            if accepted:
+                self._accepted_count += 1
+            else:
+                self._rejected_count += 1
             entry: dict = {
                 "seq": len(self._provider_requests) + 1,
                 "method": method[:16],
                 "path": path[:256],
                 "accepted": bool(accepted),
-                "model": model,
-                "reasoning_effort": reasoning_effort,
+                "model": bounded_model,
+                "reasoning_effort": bounded_effort,
                 "body_sha256": digest,
                 "status_code": int(status_code),
             }
@@ -3341,8 +3382,9 @@ class _TrialGateway:
     ) -> dict:
         with self._lock:
             reqs = [dict(r) for r in self._provider_requests]
-        acc = sum(1 for r in reqs if r["accepted"])
-        rej = len(reqs) - acc
+            acc = self._accepted_count
+            rej = self._rejected_count
+            overflow = self._overflow_rejected_count
         return dict(
             product=product,
             task_id=task_id,
@@ -3352,6 +3394,7 @@ class _TrialGateway:
             expected_reasoning_effort=expected_reasoning_effort,
             accepted_count=acc,
             rejected_count=rej,
+            truncated_rejected_count=overflow,
             requests=reqs,
         )
 
@@ -3566,16 +3609,6 @@ class _TrialGateway:
                     status_code=502,
                 )
                 if entry is None:
-                    gateway._record_provider_request(
-                        method=self.command,
-                        path=req_path,
-                        accepted=False,
-                        model=obs_model,
-                        reasoning_effort=obs_effort,
-                        body=raw_body,
-                        status_code=429,
-                        error=f"Exceeded {MAX_PROVIDER_REQUESTS} provider requests",
-                    )
                     self.send_error(429, "Too many provider requests")
                     return
                 fwd_headers = {
@@ -4196,6 +4229,9 @@ def invoke_adapter(
     }
 
 
+_CLONE_NAME_RE = re.compile(r"^livestage-[A-Za-z0-9_-]{1,64}$")
+
+
 def _destroy_disposable_clone(
     work: Path,
     *,
@@ -4206,18 +4242,29 @@ def _destroy_disposable_clone(
     retries: int = 3,
     retry_delay_s: float = 0.5,
 ) -> None:
-    """Stop, unregister, and delete a disposable UTM clone, failing closed if remnants remain."""
+    """Stop, unregister, and delete a disposable UTM clone under approved UTM roots only."""
     target_vm = clone_uuid or clone_name
     last_err: Exception | None = None
     attempts = max(1, int(retries))
+    if clone_name and not _CLONE_NAME_RE.fullmatch(clone_name):
+        raise ValueError(f"Refusing to delete unexpected clone name: {clone_name!r}")
+    approved_roots = tuple(
+        dict.fromkeys(Path(d).resolve() for d in (work / "templates", *extra_bundle_dirs))
+    )
     candidate_bundles: list[Path] = []
-    if clone_bundle is not None:
-        candidate_bundles.append(clone_bundle)
     if clone_name:
-        for bdir in (work / "templates", *extra_bundle_dirs):
-            cand = Path(bdir) / f"{clone_name}.utm"
+        expected_name = f"{clone_name}.utm"
+        for root_dir in approved_roots:
+            cand = root_dir / expected_name
             if cand not in candidate_bundles:
                 candidate_bundles.append(cand)
+    if clone_bundle is not None:
+        if not clone_name or clone_bundle.name != f"{clone_name}.utm":
+            raise ValueError(f"Refusing to delete bundle outside clone naming convention: {clone_bundle}")
+        if clone_bundle.parent.resolve() not in approved_roots:
+            raise ValueError(f"Refusing to delete bundle outside approved UTM roots: {clone_bundle}")
+        if clone_bundle not in candidate_bundles:
+            candidate_bundles.append(clone_bundle)
 
     for attempt_idx in range(attempts):
         try:
@@ -4302,17 +4349,19 @@ def reconcile_in_progress_clones(work: Path, runs_root: Path) -> None:
                 raise ValueError(f"Invalid symlinked clone_in_progress.json in {task_dir}")
             try:
                 marker_doc = json.loads(in_prog_file.read_bytes())
+                if not isinstance(marker_doc, dict):
+                    raise ValueError("clone_in_progress.json must be a JSON object")
                 cname = str(marker_doc.get("clone_name") or "").strip()
                 cuuid = str(marker_doc.get("clone_uuid") or "").strip()
-                raw_bundle = marker_doc.get("expected_clone_bundle")
-                cbundle = Path(raw_bundle) if isinstance(raw_bundle, str) and raw_bundle else None
-                if not cname and not cuuid:
-                    raise ValueError("Missing clone_name and clone_uuid in clone_in_progress.json")
+                if not cname or not _CLONE_NAME_RE.fullmatch(cname):
+                    raise ValueError(f"Invalid clone_name in clone_in_progress.json: {cname!r}")
+                if cuuid:
+                    cuuid = str(uuid.UUID(cuuid)).upper()
                 _destroy_disposable_clone(
                     work,
                     clone_uuid=cuuid,
                     clone_name=cname,
-                    clone_bundle=cbundle,
+                    clone_bundle=None,
                     extra_bundle_dirs=(work / "templates", _utm_documents_dir()),
                 )
             except Exception as exc:  # noqa: BLE001
@@ -4418,7 +4467,6 @@ def run_single_trial(
                                 product=product,
                                 id=uid,
                                 clone_name=clone_name,
-                                expected_clone_bundle=str(expected_clone_bundle),
                                 pid=os.getpid(),
                             ),
                             indent=2,
@@ -4584,6 +4632,7 @@ def run_single_trial(
                 capture_grader_screenshot(ip, grader_key, timeout=30.0)
             )
 
+            raw_agent_status = str(agent_out.get("status") or "completed")
             if over_time:
                 up_score = 0
                 ver_score = 0
@@ -4591,12 +4640,11 @@ def run_single_trial(
             elif over_turns:
                 up_score = 0
                 ver_score = 0
-                raw_st = str(agent_out.get("status") or "")
-                status = raw_st if raw_st in ("max_turns", "failed") else "max_turns"
-            elif crashed:
+                status = raw_agent_status if raw_agent_status in ("max_turns", "failed") else "max_turns"
+            elif crashed or raw_agent_status in ("failed", "stopped"):
                 up_score = 0
                 ver_score = 0
-                status = "failed"
+                status = "stopped" if (not crashed and raw_agent_status == "stopped") else "failed"
             else:
                 up_score, _ = eval_bash_spec(ip, grader_key, task_def.get("evaluator") or [])
                 if ov and "evaluator" in ov:
@@ -4607,9 +4655,20 @@ def run_single_trial(
                     if up_score is None:
                         raise RuntimeError("Upstream evaluator returned an execution error")
                     ver_score = up_score
-                status = str(agent_out.get("status") or "completed")
+                status = raw_agent_status
+                if status == "max_turns" and int(agent_out.get("turns") or 0) < max_turns:
+                    up_score = 0
+                    ver_score = 0
 
-            agent_bytes = (trace_dir / "agent_result.json").read_bytes()
+            start_sha = hashlib.sha256((trace_dir / "start.png").read_bytes()).hexdigest()
+            final_sha = hashlib.sha256((trace_dir / "final.png").read_bytes()).hexdigest()
+            agent_doc = json.loads((trace_dir / "agent_result.json").read_bytes())
+            agent_doc["start_screenshot_sha256"] = start_sha
+            agent_doc["final_screenshot_sha256"] = final_sha
+            agent_bytes = (json.dumps(agent_doc, indent=2, ensure_ascii=False) + "\n").encode(
+                "utf-8"
+            )
+            _atomic_write_bytes(trace_dir / "agent_result.json", agent_bytes)
             trace_sha = hashlib.sha256(agent_bytes).hexdigest()
             trial = dict(
                 score=int(ver_score),
@@ -4632,6 +4691,7 @@ def run_single_trial(
                 id=uid,
                 category=trial_spec["category"],
                 task_sha256=trial_spec["sha256"],
+                status=status,
                 trace_dir=stamp,
                 trial=trial,
             )

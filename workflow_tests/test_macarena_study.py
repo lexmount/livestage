@@ -119,6 +119,9 @@ class MacArenaStudyTests(unittest.TestCase):
             lambda d: d["rows"].pop(),
             lambda d: first_run(d).update(score=True),
             lambda d: first_run(d).update(turns=61),
+            lambda d: first_run(d).update(status="failed", score=1, upstream_score=1),
+            lambda d: first_run(d).update(status="stopped", score=1, upstream_score=0),
+            lambda d: first_run(d).update(status="max_turns", turns=10, score=1, upstream_score=1),
             lambda d: first_run(d).update(cache_read_tokens=999999),
             lambda d: d["rows"][0].update(prompt="Tampered task instruction"),
             lambda d: d["rows"][1]["runs"]["lexmount-cua"].update(
@@ -315,12 +318,17 @@ class MacArenaStudyTests(unittest.TestCase):
                     }
                 ).encode("utf-8")
                 (tdir / "provider_requests.json").write_bytes(prov_bytes)
+                (tdir / "start.png").write_bytes(b"png")
+                (tdir / "final.png").write_bytes(b"png")
+                shot_sha = hashlib.sha256(b"png").hexdigest()
                 ev_bytes = json.dumps(
                     {
                         "product": "xss-agent",
                         "task_id": item["id"],
                         "trial_token": tok,
                         "provider_requests_sha256": hashlib.sha256(prov_bytes).hexdigest(),
+                        "start_screenshot_sha256": shot_sha,
+                        "final_screenshot_sha256": shot_sha,
                         "status": "completed",
                         "turns": 5,
                         "actions": 8,
@@ -331,8 +339,6 @@ class MacArenaStudyTests(unittest.TestCase):
                     }
                 ).encode("utf-8")
                 (tdir / "agent_result.json").write_bytes(ev_bytes)
-                (tdir / "start.png").write_bytes(b"png")
-                (tdir / "final.png").write_bytes(b"png")
                 rec_bytes = json.dumps(
                     {
                         "release": macarena.EDITION,
@@ -342,6 +348,7 @@ class MacArenaStudyTests(unittest.TestCase):
                         "id": item["id"],
                         "category": item["category"],
                         "task_sha256": item["sha256"],
+                        "status": "completed",
                         "trace_dir": "attempt-1",
                         "trial": {
                             "score": 1 if idx == 0 else 0,

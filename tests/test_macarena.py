@@ -201,6 +201,9 @@ def _write_completed_trial(
     ).encode("utf-8")
     (tdir / "provider_requests.json").write_bytes(prov_payload)
     prov_sha = hashlib.sha256(prov_payload).hexdigest()
+    (tdir / "start.png").write_bytes(b"png")
+    (tdir / "final.png").write_bytes(b"png")
+    shot_sha = hashlib.sha256(b"png").hexdigest()
     raw_payload = json.dumps(
         dict(
             tag=extra_tag,
@@ -208,6 +211,8 @@ def _write_completed_trial(
             task_id=item["id"],
             trial_token=trial_token,
             provider_requests_sha256=prov_sha,
+            start_screenshot_sha256=shot_sha,
+            final_screenshot_sha256=shot_sha,
             status=status,
             turns=12,
             actions=25,
@@ -218,8 +223,6 @@ def _write_completed_trial(
         )
     ).encode("utf-8")
     (tdir / "agent_result.json").write_bytes(raw_payload)
-    (tdir / "start.png").write_bytes(b"png")
-    (tdir / "final.png").write_bytes(b"png")
     rec = dict(
         release=macarena.EDITION,
         product=product,
@@ -228,6 +231,7 @@ def _write_completed_trial(
         id=item["id"],
         category=item["category"],
         task_sha256=item["sha256"],
+        status=status,
         trace_dir="attempt-1",
         trial=dict(
             score=score,
@@ -263,6 +267,23 @@ class MacArenaInventoryTests(unittest.TestCase):
             self.assertEqual(row["source"], item["url"])
             expected_ov = ov[item["id"]]["override_type"] if item["id"] in ov else "none"
             self.assertEqual(row["override"], expected_ov)
+
+        # Malformed, extra, or category-mismatched override entries MUST fail closed.
+        for mutate_ov in (
+            lambda d: d.pop("d2b53cf2-aa18-44aa-a8d5-84194a7791d0"),
+            lambda d: d.__setitem__(items[1]["id"], d["d2b53cf2-aa18-44aa-a8d5-84194a7791d0"]),
+            lambda d: d["d2b53cf2-aa18-44aa-a8d5-84194a7791d0"].__setitem__(
+                "category", "file_management"
+            ),
+            lambda d: d["d2b53cf2-aa18-44aa-a8d5-84194a7791d0"].__setitem__(
+                "override_type", "unknown_mode"
+            ),
+            lambda d: d["d2b53cf2-aa18-44aa-a8d5-84194a7791d0"].__setitem__("evaluator", []),
+        ):
+            bad_ov = json.loads(json.dumps(ov))
+            mutate_ov(bad_ov)
+            with self.assertRaises(ValueError):
+                macarena.validate_overrides(bad_ov, inventory_items=items)
 
     def test_resume_preserves_terminal_failures_and_checks_profile_and_revision(self):
         items = macarena.inventory()
@@ -668,6 +689,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 forged = json.loads(
                     (rel_runs / "openjiuwen" / second["id"] / "result.json").read_bytes()
                 )
+                forged["status"] = "completed"
                 forged["trial"]["status"] = "completed"
                 forged["trial"]["score"] = 1
                 forged["trial"]["upstream_score"] = 1
@@ -2811,7 +2833,7 @@ class MacArenaInventoryTests(unittest.TestCase):
 
         runner = _load_runner()
         items = macarena.inventory()
-        target = items[0]
+        target = items[1]
         profile = dict(
             model="deepseek-v4.1-flash-1214",
             reasoning_effort="high",
@@ -2904,6 +2926,14 @@ class MacArenaInventoryTests(unittest.TestCase):
         up_http_port = int(up_http_srv.server_address[1])
         threading.Thread(target=up_http_srv.serve_forever, daemon=True).start()
 
+        # Unbindable host interface IP MUST fail closed rather than silently falling back to 127.0.0.1!
+        with self.assertRaises(OSError):
+            runner._GuestEgressProxy(
+                bind_ip="192.0.2.250",
+                expected_guest_ip="192.0.2.10",
+                allowed_hosts=("example.com",),
+            )
+
         eg_proxy = runner._GuestEgressProxy(
             bind_ip="127.0.0.1",
             expected_guest_ip="127.0.0.1",
@@ -2967,7 +2997,13 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                 with socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=3) as s:
                     s.sendall(b"GET http://example.com/index.html HTTP/1.1\r\nHost: example.com\r\n\r\n")
-                    body_resp = s.recv(1024).decode("latin-1", errors="replace")
+                    chunks = []
+                    while True:
+                        piece = s.recv(1024)
+                        if not piece:
+                            break
+                        chunks.append(piece)
+                    body_resp = b"".join(chunks).decode("latin-1", errors="replace")
                     self.assertIn("200", body_resp)
                     self.assertIn("example-ok", body_resp)
                 self.assertEqual(http_accepts, ["example.com:/index.html"])
@@ -4739,6 +4775,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     .replace("/bin/launchctl", str(fake_launchctl))
                     .replace("/bin/ps", str(fake_ps))
                     .replace("/usr/bin/crontab", str(fake_crontab))
+                    .replace(f"{runner.GRADER_BIN_DIR}/python3", guest_py)
                     .replace("/usr/bin/python3", guest_py)
                     .replace("/var/run/sshd.pid", str(root / "no_sshd.pid"))
                 )
@@ -5216,7 +5253,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                             "product": "openjiuwen",
                             "id": t_clone_timeout["id"],
                             "clone_name": orphan_name,
-                            "expected_clone_bundle": str(work / "templates" / f"{orphan_name}.utm"),
+                            "expected_clone_bundle": str(upstream),
                         }
                     ),
                     encoding="utf-8",
@@ -5232,7 +5269,63 @@ class MacArenaInventoryTests(unittest.TestCase):
                     )
                 runner.reconcile_in_progress_clones(work, runs_root)
                 self.assertFalse(in_prog_marker.exists())
+                # Poisoned expected_clone_bundle pointing at upstream MUST NEVER delete upstream!
+                self.assertTrue((upstream / "vm_files/server/main.py").is_file())
                 self.assertEqual(len(runner.parse_utmctl_list(base_utm("list"))), 1)
+
+                # Tampering with screenshot content, symlinking screenshots, or writing mismatched
+                # top-level result status MUST fail closed in pending()!
+                good_res_file = runs_root / "openjiuwen" / t_retry_ok["id"] / "result.json"
+                orig_good_res = good_res_file.read_bytes()
+                good_res_doc = json.loads(orig_good_res)
+                good_shot_dir = runs_root / "openjiuwen" / t_retry_ok["id"] / good_res_doc["trace_dir"]
+                orig_final_png = (good_shot_dir / "final.png").read_bytes()
+                (good_shot_dir / "final.png").write_bytes(b"replaced-after-trial")
+                with self.assertRaisesRegex(ValueError, "final_screenshot_sha256 mismatch"):
+                    macarena.pending(
+                        plan_fixture,
+                        runs_root,
+                        "openjiuwen",
+                        [t_retry_ok["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
+                (good_shot_dir / "final.png").unlink()
+                other_png = root / "external.png"
+                other_png.write_bytes(orig_final_png)
+                (good_shot_dir / "final.png").symlink_to(other_png)
+                with self.assertRaisesRegex(ValueError, "Incomplete trial evidence"):
+                    macarena.pending(
+                        plan_fixture,
+                        runs_root,
+                        "openjiuwen",
+                        [t_retry_ok["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
+                (good_shot_dir / "final.png").unlink()
+                (good_shot_dir / "final.png").write_bytes(orig_final_png)
+
+                for bad_top_status, err_pat in (
+                    ("bogus_state", "Unknown MacArena result status"),
+                    ("failed", "Top-level status"),
+                ):
+                    mut_res = json.loads(orig_good_res)
+                    mut_res["status"] = bad_top_status
+                    raw_mut = json.dumps(mut_res).encode("utf-8")
+                    good_res_file.write_bytes(raw_mut)
+                    (good_shot_dir / "result.json").write_bytes(raw_mut)
+                    with self.assertRaisesRegex(ValueError, err_pat):
+                        macarena.pending(
+                            plan_fixture,
+                            runs_root,
+                            "openjiuwen",
+                            [t_retry_ok["id"]],
+                            profile=profile,
+                            product_meta=product_meta,
+                        )
+                good_res_file.write_bytes(orig_good_res)
+                (good_shot_dir / "result.json").write_bytes(orig_good_res)
 
     def test_prompt_manifest_binding_and_runner_authenticated_trace_uniqueness(self):
         import contextlib as ctxlib
@@ -5804,6 +5897,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     forged_ev_raw = json.dumps(forged_ev).encode("utf-8")
                     (bad_tdir / "agent_result.json").write_bytes(forged_ev_raw)
                     forged_rec = json.loads(orig_bad_bytes)
+                    forged_rec["status"] = "completed"
                     forged_rec["trial"]["status"] = "completed"
                     forged_rec["trial"]["score"] = 1
                     forged_rec["trial"]["trace"] = hashlib.sha256(forged_ev_raw).hexdigest()
@@ -5874,6 +5968,47 @@ class MacArenaInventoryTests(unittest.TestCase):
                         product_meta=product_meta,
                         require_proxy=True,
                     )
+
+                # Oversized invalid model strings and repeated rejected requests MUST be bounded
+                # by MAX_PROVIDER_REQUESTS without unbounded memory or evidence growth.
+                with mock.patch.object(runner, "MAX_PROVIDER_REQUESTS", 3):
+                    cap_gw = runner._TrialGateway(
+                        "127.0.0.1",
+                        allow_cdp=False,
+                        provider_url=f"http://127.0.0.1:{up_port}/v1",
+                        api_key="k",
+                        profile=profile,
+                        timeout_s=60,
+                    )
+                    try:
+                        assert cap_gw.api_port is not None
+                        huge_model = "M" * 65536
+                        for _ in range(6):
+                            req_u = runner.urllib.request.Request(
+                                f"http://127.0.0.1:{cap_gw.api_port}/v1/chat/completions",
+                                data=json.dumps(
+                                    {"model": huge_model, "reasoning_effort": "high"}
+                                ).encode("utf-8"),
+                                headers={"Content-Type": "application/json"},
+                                method="POST",
+                            )
+                            with self.assertRaises(runner.urllib.error.HTTPError) as he:
+                                runner._NO_PROXY.open(req_u, timeout=5)
+                            self.assertEqual(he.exception.code, 422)
+                        cap_ev = cap_gw.export_provider_evidence(
+                            product="openjiuwen",
+                            task_id=t_good["id"],
+                            trial_token="cap-tok",
+                            expected_model=profile["model"],
+                            expected_reasoning_effort=profile["reasoning_effort"],
+                        )
+                        self.assertEqual(cap_ev["accepted_count"], 0)
+                        self.assertEqual(cap_ev["rejected_count"], 6)
+                        self.assertEqual(cap_ev["truncated_rejected_count"], 3)
+                        self.assertEqual(len(cap_ev["requests"]), 3)
+                        self.assertEqual(len(cap_ev["requests"][0]["model"]), 128)
+                    finally:
+                        cap_gw.close()
         finally:
             up_srv.shutdown()
             up_srv.server_close()

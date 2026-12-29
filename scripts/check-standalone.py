@@ -327,12 +327,18 @@ with tempfile.TemporaryDirectory() as tmp:
         (trace / "provider_requests.json").write_bytes(prov_payload)
         prov_sha = hashlib.sha256(prov_payload).hexdigest()
 
+        (trace / "start.png").write_bytes(b"png")
+        (trace / "final.png").write_bytes(b"png")
+        shot_sha = hashlib.sha256(b"png").hexdigest()
+
         agent_payload = json.dumps(
             {
                 "product": "openjiuwen",
                 "task_id": item["id"],
                 "trial_token": tok,
                 "provider_requests_sha256": prov_sha,
+                "start_screenshot_sha256": shot_sha,
+                "final_screenshot_sha256": shot_sha,
                 "status": "completed",
                 "turns": 12,
                 "actions": 20,
@@ -343,8 +349,6 @@ with tempfile.TemporaryDirectory() as tmp:
             }
         ).encode()
         (trace / "agent_result.json").write_bytes(agent_payload)
-        (trace / "start.png").write_bytes(b"png")
-        (trace / "final.png").write_bytes(b"png")
 
         digest = hashlib.sha256(agent_payload).hexdigest()
         rec = dict(
@@ -355,6 +359,7 @@ with tempfile.TemporaryDirectory() as tmp:
             id=item["id"],
             category=item["category"],
             task_sha256=item["sha256"],
+            status="completed",
             trace_dir="attempt-1",
             trial=dict(
                 score=1 if idx else 0,
