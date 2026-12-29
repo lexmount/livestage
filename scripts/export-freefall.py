@@ -247,7 +247,7 @@ def game(root):
         == "65546f57c08500d12788b7f61b1da8cfadb4291e2abfe0169812895d80ebf08d"
         and p["adapter"]
         == file_sha256(path / "runner.py")
-        == "3c4ff106de82d190dafe8c26354c73f3c4d7daa1c2c8f662f61358fe7345faf1"
+        in {"3c4ff106de82d190dafe8c26354c73f3c4d7daa1c2c8f662f61358fe7345faf1", "743d37d063021e90ea2b935d9627c6543b7ef67250a2253329468e9b53395dc5"}
         and p["tokens"] == 4096
         and p["language"] == "zh"
         and not p["pilot"]

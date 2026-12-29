@@ -75,13 +75,14 @@ class DesktopFeed:
                 }""",
                         frame,
                     )
-                encoder.write(base64.b64decode(frame, validate=True))
-                await encoder.drain()
+                if encoder is not None:
+                    encoder.write(base64.b64decode(frame, validate=True))
+                    await encoder.drain()
             times.append(time.monotonic())
 
     @asynccontextmanager
     async def capture(self, page, path, ffmpeg, recordings):
-        proc = await asyncio.create_subprocess_exec(
+        proc = None if ffmpeg is None else await asyncio.create_subprocess_exec(
             ffmpeg,
             "-nostdin",
             "-loglevel",
@@ -116,7 +117,7 @@ class DesktopFeed:
         self.updated.clear()
         try:
             async with asyncio.TaskGroup() as tasks:
-                task = tasks.create_task(self.paint(page, proc.stdin, times))
+                task = tasks.create_task(self.paint(page, proc.stdin if proc else None, times))
                 async with asyncio.timeout(12):
                     while len(times) < 2:
                         await asyncio.sleep(0.02)
@@ -124,22 +125,36 @@ class DesktopFeed:
                 yield
                 end = time.monotonic()
                 task.cancel()
+        except BaseException:
+            if self.latest:
+                try:
+                    path.with_name(path.stem + "-error.jpg").write_bytes(
+                        base64.b64decode(self.latest, validate=True)
+                    )
+                except (OSError, ValueError):
+                    pass  # Preserve the primary failure.
+            raise
         finally:
-            proc.stdin.close()
-            try:
-                await asyncio.wait_for(proc.wait(), 30)
-            finally:
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
+            if proc:
+                proc.stdin.close()
+                try:
+                    await asyncio.wait_for(proc.wait(), 30)
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+        if not proc:
+            path = path.with_suffix(".jpg")
+            path.write_bytes(base64.b64decode(self.latest, validate=True))
         gap = max(b - a for a, b in zip(times, times[1:] + [end], strict=True))
-        if proc.returncode or gap > 5 or not path.stat().st_size:
+        if (proc and proc.returncode) or gap > 5 or not path.stat().st_size:
             raise RuntimeError("Interrupted OSWorld recording")
         with path.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
         recordings.append(
             dict(
                 file=path.name,
+                kind="video" if proc else "final-frame",
                 frames=len(times),
                 seconds=end - start,
                 offset=start - times[0],
@@ -162,7 +177,11 @@ def verify_recordings(trace, result):
         ):
             raise ValueError("Missing Freefall observations")
     for i, (clip, phase) in enumerate(zip(files, expected, strict=True)):
-        path = trace / f"desktop-{i}.mp4"
+        kind = clip.get("kind", "video")
+        if kind not in ("video", "final-frame"):
+            raise ValueError("Unknown capture type")
+        suffix = "mp4" if kind == "video" else "jpg"
+        path = trace / f"desktop-{i}.{suffix}"
         if (
             clip["file"] != path.name
             or path.is_symlink()

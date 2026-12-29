@@ -58,9 +58,13 @@ def read(data):
             mode="test",
         )
         if not re.fullmatch("[0-9]+", str(data.get("build", ""))) or not all(
-            re.fullmatch("[a-f0-9]{64}", str(data.get(k, ""))) for k in ("video", "runner")
+            re.fullmatch("[a-f0-9]{64}", str(data.get(k, ""))) for k in (("runner",) if data.get("screenshots") is True and "video" not in data else ("video", "runner"))
         ):
             raise ValueError("Missing run provenance")
+        if data.get("screenshots") is True and not all(
+            re.fullmatch("[0-9a-f]{64}", str(row.get("screenshot", ""))) for row in data["rows"]
+        ):
+            raise ValueError("Missing game screenshots")
     if type(data.get("seed")) is not int or any(data.get(k) != v for k, v in profile.items()):
         raise ValueError("Different Game Bench run")
     return merge(

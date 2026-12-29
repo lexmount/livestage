@@ -330,6 +330,8 @@ def ubuntu(args):
     consecutive = 0
     for key in cases:
         opts = [] if key == "050" else ["--live", args.ffmpeg]
+        if opts and getattr(args, "record_video", False):
+            opts.append("--record-video")
         if not run(
             out,
             "ubuntu-" + key,
@@ -352,6 +354,7 @@ def main():
     p.add_argument("inputs", type=Path)
     p.add_argument("out", type=Path)
     p.add_argument("--worker", type=Path, required=True)
+    p.add_argument("--record-video", action="store_true")
     for key in ("tart", "machines", "ssh", "plan", "judge", "ffmpeg", "checkout"):
         p.add_argument("--" + key, type=Path)
     for key in ("host", "base", "office"):
@@ -441,7 +444,7 @@ def execute(a, root, out, ctl, w, live):
         dest = out / "game"
         if dest.exists():
             raise FileExistsError("Review existing timed game session before restarting")
-        if shutil.disk_usage(out).free < 3 * 1024**3:
+        if a.record_video and shutil.disk_usage(out).free < 3 * 1024**3:
             raise OSError("Game recording needs at least 3 GiB free")
         a.report(phase="running", task="game")
         return run(
@@ -454,6 +457,7 @@ def execute(a, root, out, ctl, w, live):
                 root / "game",
                 dest,
                 "--animated",
+                *(["--record-video"] if a.record_video else []),
                 "--tokens",
                 "4096",
             ],

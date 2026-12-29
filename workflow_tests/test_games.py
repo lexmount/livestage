@@ -138,6 +138,25 @@ class LiveSessionTests(unittest.TestCase):
         )
         self.data["rows"][1]["result"] = "2 / 65\nFruit Slicer\nEnd test\nGave up\n60% done"
 
+    def test_screenshots_can_replace_video_and_must_match(self):
+        from livestage.game_live import digest, verify
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            del self.data["video"]
+            self.data["screenshots"] = True
+            for row in self.data["rows"]:
+                (root / f"{row['id']:02}.txt").write_text(row["result"])
+                image = root / f"{row['id']:02}.jpg"
+                image.write_bytes(str(row["id"]).encode())
+                row["screenshot"] = digest(image)
+            self.assertEqual(verify(root, "test", self.data)["passed"], 1)
+            image.write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "screenshot"):
+                verify(root, "test", self.data)
+
     def test_live_outputs_distinguish_clears_progress_and_timeout(self):
         study = Study(json.dumps(self.data).encode())
         self.assertEqual(study.snapshot()["points"], {"skydive": 2.6})

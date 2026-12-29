@@ -27,6 +27,10 @@ def prepare(checkout, out, *, animated=False):
     # Retain the game's planner prompt, native deadlines, frame transport and scoring.
     changes = [
         (
+            'record_video_dir=str(out / "video"), record_video_size={"width": W, "height": H}',
+            '**({"record_video_dir":str(out / "video"), "record_video_size":{"width":W, "height":H}} if os.getenv("LIVESTAGE_GAME_VIDEO")=="1" else {})',
+        ),
+        (
             "from freefall.providers.openai_responses import OpenAIResponses",
             "from freefall.providers.openai_responses import OpenAIResponses\n"
             "from livestage.osworld_live import osworld_planner\n"
@@ -74,6 +78,17 @@ def prepare(checkout, out, *, animated=False):
         if source.count(before) != 1:
             raise ValueError("Unexpected upstream runner")
         source = source.replace(before, after)
+    start = source.index("        await ctx.route(")
+    end = source.index('        await ctx.close()', start)
+    import textwrap
+
+    source = source[:start] + "        try:\n" + textwrap.indent(source[start:end], "    ") + """
+        except BaseException:
+            if page.url == "http://game-bench.test/":
+                try: await page.screenshot(path=str(out / "error.png"), timeout=3000)
+                except Exception: pass
+            raise
+""" + source[end:]
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     (out / "runner.py").write_text(source)
     (out / "index.html").write_text(html)
@@ -83,6 +98,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("checkout", type=Path)
     p.add_argument("out", type=Path)
+    p.add_argument("--record-video", action="store_true")
     p.add_argument("--pilot", action="store_true", help="One minute of play, no score")
     p.add_argument(
         "--animated",
@@ -114,10 +130,13 @@ def main():
         adapter=hashlib.sha256((out / "runner.py").read_bytes()).hexdigest(),
         language="zh",
         pilot=a.pilot,
+        video=a.record_video,
         replan_check=not a.animated,
     )
     (out / "profile.json").write_text(json.dumps(profile))
     env = dict(HOME=str(Path.home()), PATH=os.defpath, OPENAI_API_KEY=os.environ["OPENAI_API_KEY"])
+    if a.record_video:
+        env["LIVESTAGE_GAME_VIDEO"] = "1"
     subprocess.run(
         [
             sys.executable,

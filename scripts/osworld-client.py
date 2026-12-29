@@ -282,7 +282,7 @@ async def run(a, uid, gate, prepare, released):
     previous = index.read_bytes() if index.exists() else None
     if previous and not pending(plan, a.output, a.product, [uid], confirm_guest=a.confirm_guest):
         raise RuntimeError("Already evaluated")
-    if a.live:
+    if a.live and a.record_video:
         from livestage.osworld_live import video_sync
 
         video_sync(a.live)
@@ -399,7 +399,7 @@ async def run(a, uid, gate, prepare, released):
                 from livestage.osworld_direct import drive
 
                 capture = (
-                    feed.capture(None, work / f"desktop-{len(phases)}.mp4", a.live, recordings)
+                    feed.capture(None, work / f"desktop-{len(phases)}.mp4", a.live if a.record_video else None, recordings)
                     if a.live
                     else contextlib.nullcontext()
                 )
@@ -505,7 +505,7 @@ async def run(a, uid, gate, prepare, released):
 
                 review = Review()
                 capture = (
-                    feed.capture(page, work / f"desktop-{len(phases)}.mp4", a.live, recordings)
+                    feed.capture(page, work / f"desktop-{len(phases)}.mp4", a.live if a.record_video else None, recordings)
                     if a.live
                     else contextlib.nullcontext()
                 )
@@ -761,6 +761,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--live", type=Path, help="Absolute path to FFmpeg for continuous desktop capture"
     )
+    parser.add_argument("--record-video", action="store_true")
     parser.add_argument("host")
     parser.add_argument("plan", type=Path)
     parser.add_argument("output", type=Path)
@@ -774,6 +775,8 @@ if __name__ == "__main__":
     parser.add_argument("--official", action="store_true")
     parser.add_argument("--tokens", type=int, choices=[600, 16384])
     args = parser.parse_args()
+    if args.record_video and (not args.live or "050" in args.ids):
+        parser.error("Video requires a recording-eligible live task")
     if not args.official and (not args.launcher or args.seconds != 600):
         parser.error("The panel requires a launcher and a 600-second budget")
     if args.tokens and not args.official:

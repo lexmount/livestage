@@ -43,6 +43,7 @@ def schedule(jobs, invoke, pipeline=None, *, attempts=2):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--skydive-only", action="store_true")
+    parser.add_argument("--record-video", action="store_true")
     parser.add_argument("--live", type=Path)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("output", type=Path)
@@ -98,6 +99,8 @@ def main():
         ]
         if args.live and ids != ["050"]:
             cmd.extend(["--live", args.live.resolve(strict=True)])
+            if args.record_video:
+                cmd.append("--record-video")
         if product == "freefall" and grant:
             cmd.append("--confirm-guest")
         with tempfile.NamedTemporaryFile(

@@ -2,6 +2,8 @@
 # Freefall drives a fresh KVM guest from its Ubuntu host, without a browser or SSH.
 set -euo pipefail
 umask 077
+video=
+if [[ ${OSWORLD_RECORD_VIDEO:-0} == 1 ]]; then video=--record-video; fi
 case ${1:-} in
   031|032) version=$1 ;;
   *) echo "Usage: bash scripts/osworld-local.sh 031|032 PRIVATE_DIR [TASK_ID ...]" >&2; exit 2 ;;
@@ -34,4 +36,4 @@ if (($# == 0)); then set -- $(seq -f '%03g' 1 108); fi
 bash "$base/scripts/osworld-inputs.sh" "$out" local "$@"
 exec "$worker" -I "$base/scripts/freefall-round.py" ubuntu "$root" "$out/$version" --worker "$worker" \
   --seconds 3600 --host local --plan "$out/plan.json" --checkout "$root/v21" --judge "$root/v21/.venv/bin/python" \
-  --ffmpeg "$ffmpeg" "${cases[@]}"
+  --ffmpeg "$ffmpeg" $video "${cases[@]}"

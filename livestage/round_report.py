@@ -1,5 +1,6 @@
 """Render the paired release once for both the public report and the site."""
 
+import hashlib
 import json
 import shutil
 from html import escape
@@ -118,6 +119,18 @@ def details(s, section, r, t):
     )
 
 
+def setup_table(settings, lang):
+    head = (["方法", "设置", "上游默认值", "实测值"] if lang == "zh"
+            else ["Method", "Setting", "Upstream default", "This run"])
+    rows = []
+    for method, data in settings.items():
+        label = method.title()
+        if data.get("source"):
+            label = f'<a href="{escape(data["source"])}">{label}</a>'
+        rows.extend([[label, *map(escape, row[lang])] for row in data["rows"]])
+    return table(head, rows)
+
+
 def build(site, out, inputs, digest):
     comparison.validate(
         digest == comparison.REVIEWED,
@@ -136,6 +149,7 @@ def build(site, out, inputs, digest):
     for name, (s, section, r) in studies.items():
         comparison.validate(r["comparisonSha256"] == digest, "Comparison changed")
         summary[name] = dict(
+            settings=r["settings"],
             baseline=s.digest,
             trials=len(r["samples"]),
             metric="verified stops"
@@ -267,6 +281,9 @@ def build(site, out, inputs, digest):
         html += '<h2 id="setup">' + nav[2][1] + "</h2>"
         for line in studies["fdb-acoustic"][2]["observation"][lang]:
             html += f"<p>{escape(line)}</p>"
+        html += "<p>" + t("Defaults refer to the version tested. A dash means no matching default or published value.", "默认值以实测版本为准。横线表示没有对应默认值或未公开。") + "</p>"
+        for name, data in summary.items():
+            html += f'<details><summary>{NAMES[name]}</summary>{setup_table(data["settings"], lang)}</details>'
         for en, zh in NOTES:
             html += f"<p>{t(en, zh)}</p>"
         html += (
@@ -378,6 +395,7 @@ def chapter(source, output, study, section, result):
         overview = table(
             [t("Method", "方法"), metric] + (["Points"] if study.kind == "games" else []), rows
         )
+        overview += setup_table(result["settings"], lang)
         overview += (
             f'<p>{t(*NOTES[methods[study.kind]])}</p><p><a href="tasks.html">{t("Compare every trial", "逐题对比")} →</a></p>'
             + note
@@ -411,6 +429,14 @@ if __name__ == "__main__":
 
     source, output = map(Path, sys.argv[1:])
     comparison_file = source.with_name("freefall-031.json")
-    study = comparison.Study(source.read_bytes())
-    section = json.loads(comparison_file.read_bytes())["studies"][source.stem]
-    chapter(source, output, study, section, comparison.compare(study, section))
+    comparison.validate(
+        hashlib.sha256(comparison_file.read_bytes()).hexdigest() == comparison.REVIEWED,
+        "Unreviewed comparison",
+    )
+    paths = [source.with_name(name + ".json") for name in comparison.FILES]
+    for path, args in zip(paths, comparison.load(paths, comparison_file), strict=True):
+        if path == source:
+            chapter(source, output, *args)
+            break
+    else:
+        raise ValueError("Unknown benchmark")

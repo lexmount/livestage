@@ -1,8 +1,10 @@
 # Freefall and lex-freefall
 
-## Full suite
+See [published and proposed settings](run-settings.md) for version-specific defaults, evidence and reuse.
 
-This run covers 1,617 trials across seven benchmark rows. A trial can end
+## Runner profiles
+
+The full schedule covers 1,617 trials across seven benchmark rows. A trial can end
 without a successful action. Missing provider responses caused by transport
 or quota errors have no score. A complete model response that hits its
 output limit stays in the results.
@@ -18,7 +20,7 @@ output limit stays in the results.
 | Full-Duplex-Bench audio | 400 | GPT-Realtime 2.1, recorded loopback and provider events |
 
 The table describes **lex-freefall** on [Freefall 0.3.2](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.2).
-Both desktop models use GPT-6 Luna. All three voice tests use GPT-Realtime 2.1.
+Both desktop models use GPT-6 Luna. The new schedule selects GPT-Realtime 2.1 for all three voice tests. The archived 0.3.2 stop test used Gemini 4 Live.
 The click tests
 also honor requested waits and run with exclusive desktop access.
 These changes affect the whole configuration. They do not isolate a model effect.
@@ -232,7 +234,7 @@ after overlap. A verified stop also requires a matching interruption signal.
 
 Check out [Game Bench](https://github.com/waple0820/skydive-game-bench/tree/41527ffbd3991bb4e8936b626d0ff83b599c741d)
 at the linked revision. The launcher checks both file hashes, runs the Chinese
-page in isolated Chrome, records video and blocks external page requests.
+page in isolated Chrome, saves the final screen and blocks external page requests. Pass `--record-video` to the game lane for a demonstration.
 
 ```sh
 "$W" -I scripts/freefall-games.py "$GAME" "$OUT/game" --pilot

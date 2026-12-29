@@ -200,4 +200,12 @@ def load(paths, file):
         result = compare(study, section, revision=data["revision"])
         result["inputSha256"] = input_digest(study)
         result["comparisonSha256"] = hashlib.sha256(raw).hexdigest()
+        if result["comparisonSha256"] == REVIEWED:
+            from .run_settings import settings_for
+
+            glide = study.data.get("glide_build")
+            if study.kind == "browser":
+                glide = study.data["profiles"]["glide"]["typed"]["build"]
+            game = study.data["runs"]["glide"] if study.kind == "games" else None
+            result["settings"] = settings_for(path.stem, glide, game)
         yield study, section, result
