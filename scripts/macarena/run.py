@@ -8,7 +8,9 @@ import http.client
 import http.server
 import json
 import os
+import plistlib
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -40,6 +42,12 @@ MAX_STAGE_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_STAGE_FILES = 1024
 MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024
 MAX_GRADER_OUTPUT_BYTES = 256 * 1024
+MAX_PROXY_REQUEST_BYTES = 32 * 1024 * 1024
+PROXY_CLIENT_TIMEOUT_S = 30.0
+MAX_GATEWAY_CONCURRENT_CONNS = 32
+MAX_PROXY_CONCURRENT_REQS = 8
+GRADER_WORK_DIR = "/private/var/run/livestage-grader-cwd"
+GRADER_BIN_DIR = "/private/var/run/livestage-grader-bin"
 _RLIMIT_TRAMPOLINE = (
     "import os, resource, sys; "
     "n = int(sys.argv[1]); "
@@ -83,6 +91,257 @@ _SYSTEM_METADATA_LITERALS = (
 
 class InfraBootstrapError(RuntimeError):
     """Raised for VM setup or pre-action provider failures that may be retried on resume."""
+
+
+_HOST_SHARE_KEYS = frozenset(
+    {
+        "ShareURL",
+        "DirectoryShareUrl",
+        "DirectoryShareBookmark",
+        "HostPath",
+        "MountTag",
+        "ShareName",
+    }
+)
+_EXTERNAL_DRIVE_KEYS = frozenset(
+    {
+        "ImagePath",
+        "Path",
+        "URL",
+        "RawImageURL",
+        "Bookmark",
+        "ShareURL",
+    }
+)
+
+
+def _check_bundle_tree(bundle_dir: Path) -> Path:
+    if bundle_dir.is_symlink() or not bundle_dir.is_dir():
+        raise ValueError(f"UTM bundle must be a real non-symlink directory: {bundle_dir}")
+    bundle_root = bundle_dir.resolve()
+    plist_file = bundle_dir / "config.plist"
+    if plist_file.is_symlink() or not plist_file.is_file():
+        raise ValueError(f"Missing regular config.plist in UTM bundle: {plist_file}")
+    for dirpath, dirnames, filenames in os.walk(bundle_dir, followlinks=False):
+        base = Path(dirpath)
+        for dname in dirnames:
+            dp = base / dname
+            st = dp.lstat()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"UTM bundle contains symlink or non-directory entry: {dp}")
+            if not dp.resolve().is_relative_to(bundle_root):
+                raise ValueError(f"UTM bundle directory escapes bundle root: {dp}")
+        for fname in filenames:
+            fp = base / fname
+            st = fp.lstat()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"UTM bundle contains symlink or special file: {fp}")
+            if not fp.resolve().is_relative_to(bundle_root):
+                raise ValueError(f"UTM bundle file escapes bundle root: {fp}")
+    return bundle_root
+
+
+def _check_no_external_refs(node, *, section: str, allow_clipboard_flag: bool = False) -> None:
+    if isinstance(node, dict):
+        for raw_k, val in node.items():
+            key = str(raw_k)
+            if key == "ClipboardSharing":
+                if not allow_clipboard_flag and bool(val):
+                    raise ValueError(f"UTM template leaves ClipboardSharing enabled in {section}")
+                continue
+            if key == "DirectoryShareMode":
+                if val not in (None, "", "None", 0, False):
+                    raise ValueError(
+                        f"UTM template enables host directory sharing ({key}={val!r}) in {section}"
+                    )
+                continue
+            if key == "SharedDirectories":
+                if not isinstance(val, list) or len(val) > 0:
+                    raise ValueError(f"UTM template contains host SharedDirectories in {section}")
+                continue
+            if key in _HOST_SHARE_KEYS and val not in (None, "", b"", [], {}):
+                raise ValueError(f"UTM template contains host share reference {key} in {section}")
+            if isinstance(val, bytes) and val:
+                raise ValueError(
+                    f"UTM template contains opaque bookmark/binary attachment {key} in {section}"
+                )
+            _check_no_external_refs(
+                val,
+                section=f"{section}.{key}",
+                allow_clipboard_flag=allow_clipboard_flag,
+            )
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            _check_no_external_refs(
+                item,
+                section=f"{section}[{idx}]",
+                allow_clipboard_flag=allow_clipboard_flag,
+            )
+    elif isinstance(node, str):
+        stripped = node.strip()
+        if (
+            stripped.startswith(("/", "~"))
+            or "://" in stripped
+            or ".." in Path(stripped).parts
+        ):
+            raise ValueError(
+                f"UTM template references external host path or URL in {section}: {stripped!r}"
+            )
+
+
+def _validate_drives(cfg: dict, bundle_root: Path) -> None:
+    for key in ("Drive", "Drives"):
+        if key not in cfg or cfg[key] is None:
+            continue
+        drives = cfg[key]
+        if not isinstance(drives, list):
+            raise ValueError(f"Invalid {key} section in UTM config.plist")
+        for idx, drv in enumerate(drives):
+            if not isinstance(drv, dict):
+                raise ValueError(f"Invalid drive entry {key}[{idx}] in UTM config.plist")
+            for bad_k in _EXTERNAL_DRIVE_KEYS:
+                if drv.get(bad_k) not in (None, "", b""):
+                    raise ValueError(
+                        f"UTM template drive {key}[{idx}] references external storage via {bad_k}"
+                    )
+            img_name = drv.get("ImageName")
+            img_type = str(drv.get("ImageType") or "")
+            if img_name in (None, ""):
+                if img_type not in ("", "None"):
+                    raise ValueError(
+                        f"UTM template drive {key}[{idx}] lacks bundle-local ImageName ({img_type!r})"
+                    )
+                continue
+            if (
+                not isinstance(img_name, str)
+                or "/" in img_name
+                or "\\" in img_name
+                or img_name in (".", "..")
+                or img_name.startswith("~")
+                or "://" in img_name
+            ):
+                raise ValueError(
+                    f"UTM template drive {key}[{idx}] has non-local ImageName: {img_name!r}"
+                )
+            candidates = [bundle_root / "Data" / img_name, bundle_root / "Images" / img_name]
+            matched = [
+                c
+                for c in candidates
+                if not c.is_symlink() and c.is_file() and c.resolve().is_relative_to(bundle_root)
+            ]
+            if not matched:
+                raise ValueError(
+                    f"UTM template drive {key}[{idx}] backing file missing inside bundle: {img_name!r}"
+                )
+            _check_no_external_refs(drv, section=f"{key}[{idx}]")
+
+
+def validate_utm_template(bundle_dir: Path, *, allow_pre_seal_clipboard: bool = False) -> dict:
+    """Validate that a UTM bundle has no symlinks, host directory shares, or external storage."""
+    bundle_root = _check_bundle_tree(bundle_dir)
+    raw = (bundle_dir / "config.plist").read_bytes()
+    try:
+        cfg = plistlib.loads(raw)
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(f"Malformed UTM config.plist in {bundle_dir}: {exc}") from exc
+    if not isinstance(cfg, dict):
+        raise ValueError(f"UTM config.plist root must be a dictionary: {bundle_dir}")
+
+    qemu = cfg.get("QEMU")
+    if isinstance(qemu, dict) and qemu.get("AdditionalArguments"):
+        raise ValueError("UTM template cannot specify custom QEMU AdditionalArguments")
+
+    _validate_drives(cfg, bundle_root)
+    for sec in ("Sharing", "Virtualization", "QEMU", "Serial", "FileDrives", "SharedDirectories"):
+        if sec in cfg and cfg[sec] is not None:
+            _check_no_external_refs(
+                cfg[sec],
+                section=sec,
+                allow_clipboard_flag=allow_pre_seal_clipboard,
+            )
+    sys_cfg = cfg.get("System")
+    if isinstance(sys_cfg, dict) and "Boot" in sys_cfg:
+        _check_no_external_refs(
+            sys_cfg["Boot"],
+            section="System.Boot",
+            allow_clipboard_flag=allow_pre_seal_clipboard,
+        )
+    return cfg
+
+
+def sanitize_and_seal_utm_template(
+    src_bundle: Path,
+    dst_bundle: Path,
+    *,
+    name: str,
+    vm_uuid: str | None = None,
+    mac_addr: str | None = None,
+) -> None:
+    """Validate a source UTM bundle, strip host-facing attachments on dst, and re-validate."""
+    validate_utm_template(src_bundle, allow_pre_seal_clipboard=True)
+    cfg = plistlib.loads((dst_bundle / "config.plist").read_bytes())
+    if not isinstance(cfg, dict):
+        raise ValueError("UTM config.plist root must be a dictionary")
+
+    info = dict(cfg.get("Information") or {})
+    info["Name"] = name
+    info["UUID"] = (vm_uuid or str(uuid.uuid4())).upper()
+    cfg["Information"] = info
+
+    virt = dict(cfg.get("Virtualization") or {})
+    virt["ClipboardSharing"] = False
+    virt.pop("SharedDirectories", None)
+    virt.pop("DirectoryShareMode", None)
+    virt.pop("DirectoryShareReadOnly", None)
+    for k in list(virt):
+        if k in _HOST_SHARE_KEYS:
+            virt.pop(k, None)
+    boot_v = virt.get("Boot")
+    if isinstance(boot_v, dict):
+        boot_v = dict(boot_v)
+        boot_v.pop("MACRecoveryIpswURL", None)
+        boot_v.pop("IPSWURL", None)
+        virt["Boot"] = boot_v
+    cfg["Virtualization"] = virt
+
+    if "Sharing" in cfg and isinstance(cfg["Sharing"], dict):
+        sharing = dict(cfg["Sharing"])
+        sharing["ClipboardSharing"] = False
+        sharing["DirectoryShareMode"] = "None"
+        sharing["SharedDirectories"] = []
+        for k in list(sharing):
+            if k in _HOST_SHARE_KEYS or "Bookmark" in k or "Url" in k or "URL" in k:
+                sharing.pop(k, None)
+        cfg["Sharing"] = sharing
+
+    sys_cfg = cfg.get("System")
+    if isinstance(sys_cfg, dict) and isinstance(sys_cfg.get("Boot"), dict):
+        sys_cfg = dict(sys_cfg)
+        boot_s = dict(sys_cfg["Boot"])
+        boot_s.pop("MACRecoveryIpswURL", None)
+        boot_s.pop("IPSWURL", None)
+        sys_cfg["Boot"] = boot_s
+        cfg["System"] = sys_cfg
+
+    displays = cfg.get("Display")
+    if isinstance(displays, list) and displays and isinstance(displays[0], dict):
+        displays = list(displays)
+        d0 = dict(displays[0])
+        d0["DynamicResolution"] = False
+        displays[0] = d0
+        cfg["Display"] = displays
+
+    rand_mac = mac_addr or ("02:" + ":".join(f"{b:02x}" for b in secrets.token_bytes(5)))
+    nets = cfg.get("Network")
+    if isinstance(nets, list) and nets and isinstance(nets[0], dict):
+        nets = list(nets)
+        n0 = dict(nets[0])
+        n0["MacAddress"] = rand_mac
+        nets[0] = n0
+        cfg["Network"] = nets
+
+    _atomic_write_bytes(dst_bundle / "config.plist", plistlib.dumps(cfg))
+    validate_utm_template(dst_bundle)
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -305,6 +564,21 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
         "fi\n"
         "chown -R root:wheel /opt/homebrew /usr/local 2>/dev/null || true\n"
         "chmod -R go-w /opt/homebrew /usr/local 2>/dev/null || true\n"
+        f"mkdir -p {GRADER_WORK_DIR} {GRADER_BIN_DIR}\n"
+        f"rm -rf {GRADER_WORK_DIR}/* {GRADER_WORK_DIR}/.[!.]* {GRADER_WORK_DIR}/..?* 2>/dev/null || true\n"
+        f"cat > {GRADER_BIN_DIR}/python3 <<'EOF_PY'\n"
+        "#!/bin/sh\n"
+        "for candidate in /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do\n"
+        '  if [ -x "$candidate" ]; then\n'
+        '    exec "$candidate" -I "$@"\n'
+        "  fi\n"
+        "done\n"
+        'echo "No root-owned python3 interpreter found" >&2\n'
+        "exit 127\n"
+        "EOF_PY\n"
+        f"cp {GRADER_BIN_DIR}/python3 {GRADER_BIN_DIR}/python\n"
+        f"chown -R root:wheel {GRADER_WORK_DIR} {GRADER_BIN_DIR}\n"
+        f"chmod 0555 {GRADER_WORK_DIR} {GRADER_BIN_DIR} {GRADER_BIN_DIR}/python3 {GRADER_BIN_DIR}/python\n"
         "printf 'Defaults !lecture\\nroot ALL=(ALL) ALL\\n' > /etc/sudoers.livestage\n"
         "chown root:wheel /etc/sudoers.livestage\n"
         "chmod 440 /etc/sudoers.livestage\n"
@@ -386,20 +660,23 @@ def capture_grader_screenshot(ip: str, grader_key: Path, timeout: float = 30.0) 
 
 
 def run_grader_bash(ip: str, grader_key: Path, script: str, timeout: int = 30) -> dict:
-    """Execute a grader script via the root SSH channel using an immutable root-owned script."""
+    """Execute a grader script via the root SSH channel from a root-owned non-writable cwd."""
     remote_cmd = (
         "set -eu; umask 022; "
+        f"mkdir -p {GRADER_WORK_DIR}; "
+        f"/usr/sbin/chown root:wheel {GRADER_WORK_DIR}; "
+        f"/bin/chmod 0555 {GRADER_WORK_DIR}; "
         "GRADER_SCRIPT=/private/var/run/.livestage-grader-$$.sh; "
         'trap "rm -f $GRADER_SCRIPT" EXIT; '
         '/bin/cat > "$GRADER_SCRIPT"; '
         '/usr/sbin/chown root:wheel "$GRADER_SCRIPT"; '
         '/bin/chmod 0444 "$GRADER_SCRIPT"; '
         "ADMIN_UID=$(/usr/bin/id -u admin); "
-        "cd /Users/admin; "
+        f"cd {GRADER_WORK_DIR}; "
         '/bin/launchctl asuser "$ADMIN_UID" /usr/bin/sudo -n -u admin /usr/bin/env -i '
         "HOME=/Users/admin USER=admin LOGNAME=admin LANG=en_US.UTF-8 "
-        "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin "
-        "PYTHONNOUSERSITE=1 "
+        f"PATH={GRADER_BIN_DIR}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin "
+        "PYTHONSAFEPATH=1 PYTHONNOUSERSITE=1 "
         '/bin/bash --noprofile --norc "$GRADER_SCRIPT"'
     )
     proc = subprocess.Popen(
@@ -670,16 +947,26 @@ class _TrialGateway:
         self._guest_ip = guest_ip
         self._timeout_s = max(60, int(timeout_s))
         self._closed = False
+        self._guest_contacted = False
         self._lock = threading.Lock()
+        self._conn_sem = threading.BoundedSemaphore(MAX_GATEWAY_CONCURRENT_CONNS)
+        self._proxy_sem = threading.BoundedSemaphore(MAX_PROXY_CONCURRENT_REQS)
         self._sockets: set[socket.socket] = set()
         self._servers: list[http.server.ThreadingHTTPServer] = []
-        self.ssh_port = self._start_tcp_tunnel(guest_ip, 22)
-        self.http_port = self._start_tcp_tunnel(guest_ip, 5000)
-        self.cdp_port = self._start_tcp_tunnel(guest_ip, 9222) if allow_cdp else None
+        self.ssh_port = self._start_tcp_tunnel(guest_ip, 22, is_guest=True)
+        self.http_port = self._start_tcp_tunnel(guest_ip, 5000, is_guest=True)
+        self.cdp_port = (
+            self._start_tcp_tunnel(guest_ip, 9222, is_guest=True) if allow_cdp else None
+        )
         self.api_port: int | None = None
         self.api_base_url: str | None = None
         if provider_url:
             self.api_port, self.api_base_url = self._start_provider_proxy(provider_url, api_key)
+
+    @property
+    def guest_contacted(self) -> bool:
+        with self._lock:
+            return self._guest_contacted
 
     @property
     def allowed_ports(self) -> tuple[int, ...]:
@@ -704,7 +991,9 @@ class _TrialGateway:
         with contextlib.suppress(OSError):
             sock.close()
 
-    def _start_tcp_tunnel(self, target_host: str, target_port: int) -> int:
+    def _start_tcp_tunnel(
+        self, target_host: str, target_port: int, *, is_guest: bool = True
+    ) -> int:
         listener = self._track(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind(("127.0.0.1", 0))
@@ -743,13 +1032,25 @@ class _TrialGateway:
                 if upstream is not None:
                     self._untrack(upstream)
                 self._untrack(client)
+                self._conn_sem.release()
 
         def accept_loop() -> None:
             while True:
                 try:
                     client, _ = listener.accept()
+                except OSError:
+                    break
+                if is_guest:
+                    with self._lock:
+                        self._guest_contacted = True
+                if not self._conn_sem.acquire(blocking=False):
+                    with contextlib.suppress(OSError):
+                        client.close()
+                    continue
+                try:
                     self._track(client)
                 except OSError:
+                    self._conn_sem.release()
                     break
                 threading.Thread(target=handle_client, args=(client,), daemon=True).start()
 
@@ -768,11 +1069,59 @@ class _TrialGateway:
 
         class ProxyHandler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = PROXY_CLIENT_TIMEOUT_S
 
             def log_message(self, fmt, *args):
                 return
 
+            def _read_bounded_body(self) -> tuple[bytes | None, bool]:
+                if self.headers.get("Transfer-Encoding") is not None:
+                    self.send_error(411, "Chunked request bodies are not supported")
+                    return None, False
+                raw_lengths = self.headers.get_all("Content-Length") or []
+                if len(raw_lengths) > 1:
+                    self.send_error(400, "Duplicate Content-Length header")
+                    return None, False
+                if not raw_lengths:
+                    return None, True
+                raw_val = raw_lengths[0].strip()
+                if not re.fullmatch(r"[0-9]+", raw_val):
+                    self.send_error(400, "Invalid Content-Length header")
+                    return None, False
+                length = int(raw_val)
+                if length > MAX_PROXY_REQUEST_BYTES:
+                    self.send_error(
+                        413, f"Request body exceeds {MAX_PROXY_REQUEST_BYTES} bytes"
+                    )
+                    return None, False
+                if length == 0:
+                    return b"", True
+                chunks: list[bytes] = []
+                remaining = length
+                read_deadline = time.monotonic() + PROXY_CLIENT_TIMEOUT_S
+                while remaining > 0:
+                    rem_time = read_deadline - time.monotonic()
+                    if rem_time <= 0:
+                        with contextlib.suppress(OSError):
+                            self.send_error(408, "Client request body read timed out")
+                        return None, False
+                    self.connection.settimeout(min(PROXY_CLIENT_TIMEOUT_S, rem_time))
+                    try:
+                        piece = self.rfile.read(min(65536, remaining))
+                    except (TimeoutError, OSError):
+                        with contextlib.suppress(OSError):
+                            self.send_error(408, "Client request body read timed out")
+                        return None, False
+                    if not piece:
+                        with contextlib.suppress(OSError):
+                            self.send_error(400, "Incomplete request body")
+                        return None, False
+                    chunks.append(piece)
+                    remaining -= len(piece)
+                return b"".join(chunks), True
+
             def _forward(self) -> None:
+                self.close_connection = True
                 req_path = self.path
                 if base_path and not (
                     req_path == base_path
@@ -781,8 +1130,9 @@ class _TrialGateway:
                 ):
                     self.send_error(403, "Path outside configured provider base")
                     return
-                length = int(self.headers.get("Content-Length") or 0)
-                body = self.rfile.read(length) if length > 0 else None
+                body, ok = self._read_bounded_body()
+                if not ok:
+                    return
                 fwd_headers = {
                     k: v
                     for k, v in self.headers.items()
@@ -826,8 +1176,45 @@ class _TrialGateway:
             do_PUT = _forward
             do_DELETE = _forward
 
-        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
-        server.daemon_threads = True
+        class BoundedHTTPServer(http.server.ThreadingHTTPServer):
+            daemon_threads = True
+            request_queue_size = 16
+
+            def process_request(self, request, client_address):
+                if not gateway._conn_sem.acquire(blocking=False):
+                    self.shutdown_request(request)
+                    return
+                if not gateway._proxy_sem.acquire(blocking=False):
+                    gateway._conn_sem.release()
+                    self.shutdown_request(request)
+                    return
+                try:
+                    request.settimeout(PROXY_CLIENT_TIMEOUT_S)
+                    gateway._track(request)
+                except OSError:
+                    gateway._proxy_sem.release()
+                    gateway._conn_sem.release()
+                    self.shutdown_request(request)
+                    return
+
+                def _worker():
+                    try:
+                        self.process_request_thread(request, client_address)
+                    finally:
+                        gateway._untrack(request)
+                        gateway._proxy_sem.release()
+                        gateway._conn_sem.release()
+
+                t = threading.Thread(target=_worker, daemon=True)
+                try:
+                    t.start()
+                except RuntimeError:
+                    gateway._untrack(request)
+                    gateway._proxy_sem.release()
+                    gateway._conn_sem.release()
+                    self.shutdown_request(request)
+
+        server = BoundedHTTPServer(("127.0.0.1", 0), ProxyHandler)
         self._track(server.socket)
         self._servers.append(server)
         listen_port = int(server.server_address[1])
@@ -1168,6 +1555,7 @@ def invoke_adapter(
                     staged_out, MAX_RESULT_BYTES
                 )
     finally:
+        guest_contacted = gateway.guest_contacted
         gateway.close()
 
     decoded_dict: dict | None = None
@@ -1198,10 +1586,12 @@ def invoke_adapter(
         )
         return {**timeout_payload, "timed_out": True}
 
-    # Only an explicit pre-action bootstrap/provider failure with exact integer zero
-    # turns and actions is eligible for retry.
+    # Only an explicit pre-action bootstrap/provider failure BEFORE the runner observed any
+    # guest SSH/HTTP/CDP connection (and with zero turns/actions) is eligible for retry.
     if (
-        decoded_dict is not None
+        not guest_contacted
+        and size_error is None
+        and decoded_dict is not None
         and decoded_dict.get("status") == "infra_failed"
         and type(decoded_dict.get("turns")) is int
         and decoded_dict.get("turns") == 0
@@ -1301,11 +1691,13 @@ def run_single_trial(
     task_file = upstream / trial_spec["path"]
     task_def = json.loads(task_file.read_bytes())
     guest_key = work / "guest_key"
-    template_plist = work / "templates" / f"{template_name}.utm" / "config.plist"
+    template_bundle = work / "templates" / f"{template_name}.utm"
+    template_plist = template_bundle / "config.plist"
     if not guest_key.is_file() or not template_plist.is_file():
         raise FileNotFoundError(
             f"Prepared guest_key and template {template_plist} are required; see scripts/macarena/README.md"
         )
+    validate_utm_template(template_bundle)
 
     folder = runs_root / product / uid
     folder.mkdir(parents=True, exist_ok=True)

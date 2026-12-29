@@ -5,7 +5,7 @@
     "upstream_bug": "Instruction requires creating 'Data_Exploration.ipynb' on Desktop (and pre_command cleans ~/Desktop/Data_Exploration.ipynb), whereas upstream evaluator checks ~/Documents/Data_Exploration.ipynb.",
     "evaluator": [
       [
-        "[ -s ~/Desktop/Data_Exploration.ipynb ] && python3 -c \"import json,os,sys; d=json.load(open(os.path.expanduser('~/Desktop/Data_Exploration.ipynb'))); sys.exit(0 if isinstance(d,dict) and 'cells' in d and 'nbformat' in d else 1)\" && pgrep -f -i jupyter >/dev/null && echo True || echo False",
+        "[ -s ~/Desktop/Data_Exploration.ipynb ] && python3 -I -c \"import json,os,sys; d=json.load(open(os.path.expanduser('~/Desktop/Data_Exploration.ipynb'))); sys.exit(0 if isinstance(d,dict) and 'cells' in d and 'nbformat' in d else 1)\" && pgrep -f -i jupyter >/dev/null && echo True || echo False",
         100
       ]
     ]
@@ -17,7 +17,7 @@
     "pre_command": "osascript -e 'tell application \"Preview\" to quit' && sleep 2 && mkdir -p ~/Documents/PreviewTasks/",
     "evaluator": [
       [
-        "/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -c \"import os,sys,Quartz; p=os.path.expanduser('~/Documents/PreviewTasks/proposal_draft.pdf'); u=Quartz.CFURLCreateFromFileSystemRepresentation(None,p.encode(),len(p.encode()),False) if os.path.isfile(p) else None; d=Quartz.CGPDFDocumentCreateWithURL(u) if u else None; n=Quartz.CGPDFDocumentGetNumberOfPages(d) if d else 0; r1=Quartz.CGPDFPageGetBoxRect(Quartz.CGPDFDocumentGetPage(d,1),Quartz.kCGPDFMediaBox) if n==2 else None; r2=Quartz.CGPDFPageGetBoxRect(Quartz.CGPDFDocumentGetPage(d,2),Quartz.kCGPDFMediaBox) if n==2 else None; ok=bool(n==2 and 150<r1.size.width<170 and 230<r1.size.height<250 and 185<r2.size.width<200 and 335<r2.size.height<350); print('True' if ok else 'False')\"",
+        "/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -I -c \"import os,sys,Quartz; p=os.path.expanduser('~/Documents/PreviewTasks/proposal_draft.pdf'); u=Quartz.CFURLCreateFromFileSystemRepresentation(None,p.encode(),len(p.encode()),False) if os.path.isfile(p) else None; d=Quartz.CGPDFDocumentCreateWithURL(u) if u else None; n=Quartz.CGPDFDocumentGetNumberOfPages(d) if d else 0; r1=Quartz.CGPDFPageGetBoxRect(Quartz.CGPDFDocumentGetPage(d,1),Quartz.kCGPDFMediaBox) if n==2 else None; r2=Quartz.CGPDFPageGetBoxRect(Quartz.CGPDFDocumentGetPage(d,2),Quartz.kCGPDFMediaBox) if n==2 else None; ok=bool(n==2 and 150<r1.size.width<170 and 230<r1.size.height<250 and 185<r2.size.width<200 and 335<r2.size.height<350); print('True' if ok else 'False')\"",
         100
       ]
     ]
@@ -37,10 +37,10 @@
     "category": "system_and_interface",
     "override_type": "setup_and_evaluator",
     "upstream_bug": "Instruction asks to resize all images in Desktop/Images to width 600px maintaining aspect ratio in-place, whereas upstream pre_command and evaluator were copy-pasted from task 89d5a9b2 (Pictures/To Convert/*.png -> Pictures/Converted/*.jpg).",
-    "pre_command": "osascript -e 'tell application \"Automator\" to quit' && sleep 2 && rm -rf \"$HOME/Desktop/Images\" && mkdir -p \"$HOME/Desktop/Images\" && /opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -c \"import os; from PIL import Image; d=os.path.expanduser('~/Desktop/Images'); Image.new('RGB',(800,600),(40,110,200)).save(os.path.join(d,'image1.jpg')); Image.new('RGB',(1200,800),(200,90,50)).save(os.path.join(d,'image2.png'))\"",
+    "pre_command": "osascript -e 'tell application \"Automator\" to quit' && sleep 2 && rm -rf \"$HOME/Desktop/Images\" && mkdir -p \"$HOME/Desktop/Images\" && /opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -I -c \"import os; from PIL import Image; d=os.path.expanduser('~/Desktop/Images'); Image.new('RGB',(800,600),(40,110,200)).save(os.path.join(d,'image1.jpg')); Image.new('RGB',(1200,800),(200,90,50)).save(os.path.join(d,'image2.png'))\"",
     "evaluator": [
       [
-        "/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -c \"import os; from PIL import Image; d=os.path.expanduser('~/Desktop/Images'); i1=os.path.join(d,'image1.jpg'); i2=os.path.join(d,'image2.png'); s1=Image.open(i1).size if os.path.isfile(i1) else (0,0); s2=Image.open(i2).size if os.path.isfile(i2) else (0,0); ok=(s1[0]==600 and abs(s1[1]-450)<=2 and s2[0]==600 and abs(s2[1]-400)<=2); print('True' if ok else 'False')\"",
+        "/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -I -c \"import os; from PIL import Image; d=os.path.expanduser('~/Desktop/Images'); i1=os.path.join(d,'image1.jpg'); i2=os.path.join(d,'image2.png'); s1=Image.open(i1).size if os.path.isfile(i1) else (0,0); s2=Image.open(i2).size if os.path.isfile(i2) else (0,0); ok=(s1[0]==600 and abs(s1[1]-450)<=2 and s2[0]==600 and abs(s2[1]-400)<=2); print('True' if ok else 'False')\"",
         100
       ]
     ]

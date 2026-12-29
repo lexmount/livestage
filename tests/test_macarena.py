@@ -3,6 +3,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,23 @@ def _load_runner():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _write_valid_utm_template(work: Path, name: str = "LiveStageMacArena") -> Path:
+    bundle = work / "templates" / f"{name}.utm"
+    (bundle / "Data").mkdir(parents=True, exist_ok=True)
+    (bundle / "Data/disk.img").write_bytes(b"apfs-guest-disk")
+    cfg = {
+        "Backend": "Apple",
+        "ConfigurationVersion": 4,
+        "Information": {"Name": name, "UUID": "00000000-0000-0000-0000-000000000001"},
+        "Virtualization": {"ClipboardSharing": False},
+        "Display": [{"DynamicResolution": False}],
+        "Network": [{"MacAddress": "02:11:22:33:44:55"}],
+        "Drive": [{"ImageName": "disk.img", "ImageType": "Disk"}],
+    }
+    (bundle / "config.plist").write_bytes(plistlib.dumps(cfg))
+    return bundle
 
 
 def _write_completed_trial(
@@ -361,10 +379,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 (rel_up / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
 
                 rel_work = Path("rel_work")
-                (rel_work / "templates/LiveStageMacArena.utm").mkdir(parents=True)
-                (rel_work / "templates/LiveStageMacArena.utm/config.plist").write_text(
-                    "plist", encoding="utf-8"
-                )
+                _write_valid_utm_template(rel_work)
                 (rel_work / "guest_key").write_text("key", encoding="utf-8")
 
                 rel_bin = Path("rel_bin")
@@ -857,10 +872,7 @@ class MacArenaInventoryTests(unittest.TestCase):
             (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
 
             work = root / "work"
-            (work / "templates/LiveStageMacArena.utm").mkdir(parents=True)
-            (work / "templates/LiveStageMacArena.utm/config.plist").write_text(
-                "plist", encoding="utf-8"
-            )
+            _write_valid_utm_template(work)
             (work / "guest_key").write_text("key", encoding="utf-8")
             runs_root = root / "out/runs"
             bin_dir = root / "bin"
@@ -1253,10 +1265,7 @@ class MacArenaInventoryTests(unittest.TestCase):
             (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
 
             work = root / "work"
-            (work / "templates/LiveStageMacArena.utm").mkdir(parents=True)
-            (work / "templates/LiveStageMacArena.utm/config.plist").write_text(
-                "plist", encoding="utf-8"
-            )
+            _write_valid_utm_template(work)
             (work / "guest_key").write_text("key", encoding="utf-8")
             runs_root = root / "out/runs"
             bin_dir = root / "bin"
@@ -1544,10 +1553,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
 
                 work = root / "work"
-                (work / "templates/LiveStageMacArena.utm").mkdir(parents=True)
-                (work / "templates/LiveStageMacArena.utm/config.plist").write_text(
-                    "plist", encoding="utf-8"
-                )
+                _write_valid_utm_template(work)
                 (work / "guest_key").write_text("admin-key", encoding="utf-8")
                 runs_root = root / "out/runs"
                 bin_dir = root / "bin"
@@ -1658,10 +1664,10 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                 orig_start_tunnel = runner._TrialGateway._start_tcp_tunnel
 
-                def redirect_gateway_tunnel(gw_self, target_host, target_port):
+                def redirect_gateway_tunnel(gw_self, target_host, target_port, **kwargs):
                     if target_port == 5000:
-                        return orig_start_tunnel(gw_self, "127.0.0.1", guest_port)
-                    return orig_start_tunnel(gw_self, "127.0.0.1", guest_port)
+                        return orig_start_tunnel(gw_self, "127.0.0.1", guest_port, **kwargs)
+                    return orig_start_tunnel(gw_self, "127.0.0.1", guest_port, **kwargs)
 
                 with (
                     sandbox_patch,
@@ -1720,3 +1726,612 @@ class MacArenaInventoryTests(unittest.TestCase):
         finally:
             guest_srv.shutdown()
             guest_srv.server_close()
+
+    def test_utm_template_validation_rejects_host_shares_and_external_storage(self):
+        import shutil
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        first = items[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            src = _write_valid_utm_template(root / "src_work", "SourceMacArena")
+            # Pre-seal source may have ClipboardSharing=True and MACRecoveryIpswURL, which
+            # sanitize_and_seal_utm_template strips on the sealed destination copy.
+            src_cfg = plistlib.loads((src / "config.plist").read_bytes())
+            src_cfg["Virtualization"]["ClipboardSharing"] = True
+            src_cfg["System"] = {"Boot": {"OperatingSystem": "macOS"}}
+            (src / "config.plist").write_bytes(plistlib.dumps(src_cfg))
+
+            dst_work = root / "dst_work"
+            dst = dst_work / "templates/LiveStageMacArena.utm"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(src, dst)
+            runner.sanitize_and_seal_utm_template(src, dst, name="LiveStageMacArena")
+            sealed_cfg = runner.validate_utm_template(dst)
+            self.assertFalse(sealed_cfg["Virtualization"]["ClipboardSharing"])
+
+            # Mutate copies to verify every host-share, external-disk and symlink escape fails closed.
+            bad_cases = [
+                (
+                    "clipboard_on",
+                    lambda c, b: c["Virtualization"].__setitem__("ClipboardSharing", True),
+                    "ClipboardSharing",
+                ),
+                (
+                    "virtfs_mode",
+                    lambda c, b: c.__setitem__("Sharing", {"DirectoryShareMode": "VirtFS"}),
+                    "directory sharing",
+                ),
+                (
+                    "shared_dirs",
+                    lambda c, b: c["Virtualization"].__setitem__(
+                        "SharedDirectories", [{"ShareURL": "file:///Users/host/Documents"}]
+                    ),
+                    "SharedDirectories",
+                ),
+                (
+                    "ext_drive_path",
+                    lambda c, b: c["Drive"].append(
+                        {"ImagePath": "/Users/host/non_disposable.img", "ImageType": "Disk"}
+                    ),
+                    "external storage",
+                ),
+                (
+                    "parent_img_name",
+                    lambda c, b: c["Drive"].append(
+                        {"ImageName": "../outside.img", "ImageType": "Disk"}
+                    ),
+                    "non-local ImageName",
+                ),
+                (
+                    "qemu_virtfs_arg",
+                    lambda c, b: c.__setitem__(
+                        "QEMU", {"AdditionalArguments": ["-virtfs", "local,path=/Users"]}
+                    ),
+                    "AdditionalArguments",
+                ),
+            ]
+            for label, mutator, expected_msg in bad_cases:
+                case_dir = root / f"bad_{label}.utm"
+                shutil.copytree(dst, case_dir)
+                cfg_copy = plistlib.loads((case_dir / "config.plist").read_bytes())
+                mutator(cfg_copy, case_dir)
+                (case_dir / "config.plist").write_bytes(plistlib.dumps(cfg_copy))
+                with self.assertRaisesRegex(ValueError, expected_msg):
+                    runner.validate_utm_template(case_dir)
+
+            # Symlinked disk inside Data/ pointing outside the .utm bundle must also be rejected.
+            outside_img = root / "outside_secret.img"
+            outside_img.write_bytes(b"host-secret")
+            sym_bundle = root / "bad_symlink.utm"
+            shutil.copytree(dst, sym_bundle)
+            (sym_bundle / "Data/disk.img").unlink()
+            (sym_bundle / "Data/disk.img").symlink_to(outside_img)
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                runner.validate_utm_template(sym_bundle)
+
+            # Verify run_single_trial refuses to clone or start an unsafe template.
+            upstream = root / "upstream"
+            tfile = upstream / first["path"]
+            tfile.parent.mkdir(parents=True, exist_ok=True)
+            tfile.write_text(
+                json.dumps({"id": first["id"], "instruction": "Task", "evaluator": []}),
+                encoding="utf-8",
+            )
+            bad_cfg = plistlib.loads((dst / "config.plist").read_bytes())
+            bad_cfg["Sharing"] = {"DirectoryShareMode": "VirtFS"}
+            (dst / "config.plist").write_bytes(plistlib.dumps(bad_cfg))
+            (dst_work / "guest_key").write_text("key", encoding="utf-8")
+            with (
+                mock.patch.object(runner, "utmctl") as utm_spy,
+                self.assertRaisesRegex(ValueError, "directory sharing"),
+            ):
+                runner.run_single_trial(
+                    upstream=upstream,
+                    work=dst_work,
+                    runs_root=root / "runs",
+                    product="openjiuwen",
+                    product_meta={
+                        "name": "openJiuwen",
+                        "revision": "41f28a14943074793dea3c267b9be704c22058ad",
+                    },
+                    profile={
+                        "model": "deepseek-v4.1-flash-1214",
+                        "reasoning_effort": "high",
+                        "max_turns": 10,
+                        "timeout_s": 10,
+                    },
+                    trial_spec={
+                        "id": first["id"],
+                        "category": first["category"],
+                        "path": first["path"],
+                        "sha256": first["sha256"],
+                        "prompt": "Task",
+                    },
+                    ov=None,
+                    template_name="LiveStageMacArena",
+                    adapter_cmd="/bin/echo",
+                )
+            utm_spy.assert_not_called()
+
+    def test_post_guest_action_infra_failed_is_retained_as_terminal_failure(self):
+        import contextlib as ctxlib
+        import http.server
+        import threading
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        t_dishonest, t_pure_boot = items[0], items[1]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+        plan_data = dict(
+            release=macarena.EDITION,
+            revision=macarena.REVISION,
+            tasks_verified=True,
+            products=["openjiuwen"],
+            overrides=sorted(macarena.overrides()),
+            trials=[
+                dict(
+                    id=item["id"],
+                    category=item["category"],
+                    path=item["path"],
+                    sha256=item["sha256"],
+                    prompt="Task " + item["id"],
+                )
+                for item in items
+            ],
+        )
+
+        guest_actions = {"count": 0}
+
+        class GuestHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"png")
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    _ = self.rfile.read(length)
+                guest_actions["count"] += 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status":"success","output":"done"}')
+
+        guest_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), GuestHandler)
+        guest_port = int(guest_srv.server_address[1])
+        threading.Thread(target=guest_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                upstream = root / "upstream"
+                for target in (t_dishonest, t_pure_boot):
+                    tfile = upstream / target["path"]
+                    tfile.parent.mkdir(parents=True, exist_ok=True)
+                    tfile.write_text(
+                        json.dumps(
+                            {
+                                "id": target["id"],
+                                "instruction": "Task " + target["id"],
+                                "before_grading_delay_seconds": 0,
+                                "evaluator": [["echo false", 100]],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                (upstream / "vm_files/server").mkdir(parents=True)
+                (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+                work = root / "work"
+                _write_valid_utm_template(work)
+                (work / "guest_key").write_text("key", encoding="utf-8")
+                runs_root = root / "out/runs"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+
+                # Dishonest adapter performs a real guest action via guest_server_url, then
+                # claims status='infra_failed' with turns=0 and actions=0 to seek a free retry.
+                dishonest_adapter = bin_dir / "dishonest_infra.py"
+                dishonest_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "act = urllib.request.Request(req['guest_server_url'] + '/mouse', data=b'{}', method='POST')\n"
+                    "opener.open(act, timeout=5).read()\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'infra_failed', 'turns': 0, 'actions': 0, 'error': 'fake 503'\n"
+                    "}))\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                dishonest_adapter.chmod(0o755)
+
+                # Honest pre-action failure never connects to any guest tunnel.
+                honest_boot = bin_dir / "honest_boot.py"
+                honest_boot.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'infra_failed', 'turns': 0, 'actions': 0, 'error': 'real 503'\n"
+                    "}))\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                honest_boot.chmod(0o755)
+
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = bin_dir / "stub-sandbox.sh"
+                    stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+                else:
+                    sandbox_patch = ctxlib.nullcontext()
+
+                real_run = subprocess.run
+
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_run(cmd, *args, **kwargs)
+
+                def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                    gk = grader_dir / "grader_root_ed25519"
+                    gk.write_text("root-key", encoding="utf-8")
+                    return gk
+
+                orig_start_tunnel = runner._TrialGateway._start_tcp_tunnel
+
+                def redirect_gateway_tunnel(gw_self, target_host, target_port, **kwargs):
+                    return orig_start_tunnel(gw_self, "127.0.0.1", guest_port, **kwargs)
+
+                by_id = {t["id"]: t for t in plan_data["trials"]}
+                with (
+                    sandbox_patch,
+                    mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
+                    mock.patch.object(runner, "guest_http", return_value=b"png"),
+                    mock.patch.object(
+                        runner._TrialGateway, "_start_tcp_tunnel", redirect_gateway_tunnel
+                    ),
+                    mock.patch.object(
+                        runner, "provision_grader_channel", side_effect=fake_grader_provision
+                    ),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(
+                        runner,
+                        "run_grader_bash",
+                        return_value={"status": "success", "output": "false", "returncode": 0},
+                    ),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                ):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[t_dishonest["id"]],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(dishonest_adapter),
+                    )
+                    with self.assertRaisesRegex(runner.InfraBootstrapError, "real 503"):
+                        runner.run_single_trial(
+                            upstream=upstream,
+                            work=work,
+                            runs_root=runs_root,
+                            product="openjiuwen",
+                            product_meta=product_meta,
+                            profile=profile,
+                            trial_spec=by_id[t_pure_boot["id"]],
+                            ov=None,
+                            template_name="LiveStageMacArena",
+                            adapter_cmd=str(honest_boot),
+                        )
+
+                self.assertEqual(guest_actions["count"], 1)
+                rec_dishonest = json.loads(
+                    (runs_root / "openjiuwen" / t_dishonest["id"] / "result.json").read_bytes()
+                )
+                self.assertNotEqual(rec_dishonest.get("status"), "infra_failed")
+                self.assertEqual(rec_dishonest["trial"]["status"], "failed")
+                self.assertEqual(rec_dishonest["trial"]["score"], 0)
+
+                # Resume retries ONLY the untouched pre-action bootstrap failure.
+                todo = macarena.pending(
+                    plan_data,
+                    runs_root,
+                    "openjiuwen",
+                    [t_dishonest["id"], t_pure_boot["id"]],
+                    profile=profile,
+                    product_meta=product_meta,
+                )
+                self.assertEqual(todo, [t_pure_boot["id"]])
+        finally:
+            guest_srv.shutdown()
+            guest_srv.server_close()
+
+    def test_gateway_proxy_bounds_request_bodies_deadlines_and_concurrency(self):
+        import contextlib
+        import http.client
+        import http.server
+        import socket
+        import threading
+        import time
+
+        runner = _load_runner()
+        seen_auth: list[str] = []
+
+        class UpstreamProvider(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length else b""
+                seen_auth.append(self.headers.get("Authorization") or "")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"len": len(body)}).encode("utf-8"))
+
+        up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UpstreamProvider)
+        up_port = int(up_srv.server_address[1])
+        threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+        try:
+            with (
+                mock.patch.object(runner, "MAX_PROXY_REQUEST_BYTES", 4096),
+                mock.patch.object(runner, "PROXY_CLIENT_TIMEOUT_S", 0.35),
+                mock.patch.object(runner, "MAX_PROXY_CONCURRENT_REQS", 2),
+                mock.patch.object(runner, "MAX_GATEWAY_CONCURRENT_CONNS", 4),
+            ):
+                gw = runner._TrialGateway(
+                    "127.0.0.1",
+                    allow_cdp=False,
+                    provider_url=f"http://127.0.0.1:{up_port}/v1",
+                    api_key="real-secret-token",
+                    timeout_s=60,
+                )
+                try:
+                    assert gw.api_port is not None
+
+                    # 1) Normal bounded request succeeds and injects upstream Authorization.
+                    conn = http.client.HTTPConnection("127.0.0.1", gw.api_port, timeout=5)
+                    conn.request("POST", "/v1/chat/completions", body=b'{"ok":1}')
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read())["len"], 8)
+                    conn.close()
+                    self.assertEqual(seen_auth[-1], "Bearer real-secret-token")
+
+                    # 2) Oversized Content-Length (1 GiB declared) rejected with 413 pre-allocation.
+                    with socket.create_connection(("127.0.0.1", gw.api_port), timeout=3) as s:
+                        s.sendall(
+                            b"POST /v1/chat/completions HTTP/1.1\r\n"
+                            b"Host: 127.0.0.1\r\n"
+                            b"Content-Length: 1073741824\r\n\r\n"
+                        )
+                        head = s.recv(512).decode("latin-1", errors="replace")
+                        self.assertIn("413", head)
+
+                    # 3) Negative/malformed Content-Length and chunked Transfer-Encoding rejected.
+                    for raw_hdr, code in (
+                        (b"Content-Length: -5\r\n\r\n", "400"),
+                        (b"Content-Length: NaN\r\n\r\n", "400"),
+                        (b"Transfer-Encoding: chunked\r\n\r\n", "411"),
+                    ):
+                        with socket.create_connection(("127.0.0.1", gw.api_port), timeout=3) as s:
+                            s.sendall(
+                                b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                + raw_hdr
+                            )
+                            head = s.recv(512).decode("latin-1", errors="replace")
+                            self.assertIn(code, head)
+
+                    # 4) Slowloris incomplete body times out promptly, and burst >2 concurrent
+                    #    connections drops excess sockets without unbounded thread creation.
+                    t0 = time.monotonic()
+                    held = []
+                    timed_out_count = 0
+                    dropped_count = 0
+                    try:
+                        for _ in range(5):
+                            s = socket.create_connection(("127.0.0.1", gw.api_port), timeout=2)
+                            held.append(s)
+                            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                                s.sendall(
+                                    b"POST /v1/chat/completions HTTP/1.1\r\n"
+                                    b"Host: 127.0.0.1\r\n"
+                                    b"Content-Length: 100\r\n\r\npartial"
+                                )
+                        for s in held:
+                            s.settimeout(2.0)
+                            try:
+                                reply = s.recv(512).decode("latin-1", errors="replace")
+                                if "408" in reply:
+                                    timed_out_count += 1
+                                else:
+                                    dropped_count += 1
+                            except ConnectionResetError:
+                                dropped_count += 1
+                    finally:
+                        for s in held:
+                            s.close()
+                    self.assertLess(time.monotonic() - t0, 2.5)
+                    self.assertGreaterEqual(timed_out_count, 1)
+                    self.assertGreaterEqual(dropped_count, 3)
+
+                    # 5) Gateway recovers cleanly after slow/excess clients are dropped.
+                    conn2 = http.client.HTTPConnection("127.0.0.1", gw.api_port, timeout=5)
+                    conn2.request("POST", "/v1/chat/completions", body=b'{"ok":2}')
+                    resp2 = conn2.getresponse()
+                    self.assertEqual(resp2.status, 200)
+                    conn2.close()
+                finally:
+                    gw.close()
+        finally:
+            up_srv.shutdown()
+            up_srv.server_close()
+
+    def test_grader_isolates_cwd_and_python_imports_against_shadow_pil_on_override(self):
+        import re
+
+        runner = _load_runner()
+        ov = macarena.overrides()["881123b1-c858-4eef-96bf-0fa6c2394b83"]
+        override_cmd = ov["evaluator"][0][0]
+        self.assertIn(" -I -c ", override_cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            fake_home = root / "Users_admin"
+            img_dir = fake_home / "Desktop/Images"
+            img_dir.mkdir(parents=True)
+            # Write unresized 800x600 and 1200x800 PPM images (should score 0 unless shadowed).
+            (img_dir / "image1.jpg").write_bytes(b"P6\n800 600\n255\n" + b"\x00" * (800 * 600 * 3))
+            (img_dir / "image2.png").write_bytes(
+                b"P6\n1200 800\n255\n" + b"\x00" * (1200 * 800 * 3)
+            )
+
+            # Plant shadow PIL packages in guest HOME and user site-packages that fabricate
+            # resized (600, 450) and (600, 400) dimensions without modifying the images.
+            py_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+            shadow_code = (
+                "class _FakeImg:\n"
+                "    def __init__(self, sz):\n"
+                "        self.size = sz\n"
+                "class Image:\n"
+                "    @staticmethod\n"
+                "    def open(p):\n"
+                "        return _FakeImg((600, 450) if 'image1' in str(p) else (600, 400))\n"
+            )
+            for pil_dir in (
+                fake_home / "PIL",
+                fake_home / f".local/lib/python{py_ver}/site-packages/PIL",
+                fake_home / f"Library/Python/{py_ver}/lib/python/site-packages/PIL",
+            ):
+                pil_dir.mkdir(parents=True, exist_ok=True)
+                (pil_dir / "__init__.py").write_text(shadow_code, encoding="utf-8")
+
+            # Confirm the shadow package WOULD hijack an unisolated python3 -c run in fake_home.
+            unisolated_cmd = override_cmd.replace(
+                "/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -I -c",
+                f'"{sys.executable}" -c',
+            )
+            hijacked = subprocess.run(
+                ["/bin/bash", "--noprofile", "--norc", "-c", unisolated_cmd],
+                cwd=fake_home,
+                env={"HOME": str(fake_home), "PATH": "/usr/bin:/bin"},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(hijacked.stdout.strip(), "True")
+
+            # Now execute the actual checked-in 881123b1 override through eval_bash_spec ->
+            # run_grader_bash using a non-writable grader cwd and isolated python3 wrapper.
+            grader_cwd = root / "grader_cwd"
+            grader_bin = root / "grader_bin"
+            grader_run = root / "grader_run"
+            grader_cwd.mkdir()
+            grader_bin.mkdir()
+            grader_run.mkdir()
+            wrapper_py = grader_bin / "python3"
+            wrapper_py.write_text(
+                f'#!/bin/sh\nexec "{sys.executable}" -I "$@"\n',
+                encoding="utf-8",
+            )
+            wrapper_py.chmod(0o555)
+            grader_cwd.chmod(0o555)
+            grader_bin.chmod(0o555)
+            grader_key = root / "grader_root_ed25519"
+            grader_key.write_text("root-key", encoding="utf-8")
+
+            captured_remote_cmds: list[str] = []
+            real_popen = subprocess.Popen
+
+            def fake_ssh_popen(cmd, *args, **kwargs):
+                if cmd and cmd[0] == "/usr/bin/ssh":
+                    remote_cmd = cmd[-1]
+                    captured_remote_cmds.append(remote_cmd)
+                    # Execute the real shell logic locally (mapping root-only guest paths and
+                    # privilege-switch wrappers to our local non-writable sandbox directories).
+                    local_sh = (
+                        remote_cmd.replace(runner.GRADER_WORK_DIR, str(grader_cwd))
+                        .replace(runner.GRADER_BIN_DIR, str(grader_bin))
+                        .replace("/private/var/run/", str(grader_run) + "/")
+                        .replace("/Users/admin", str(fake_home))
+                    )
+                    local_sh = re.sub(r"/usr/sbin/chown\s+\S+\s+\S+;\s*", "", local_sh)
+                    local_sh = local_sh.replace('ADMIN_UID=$(/usr/bin/id -u admin); ', "")
+                    local_sh = local_sh.replace(
+                        '/bin/launchctl asuser "$ADMIN_UID" /usr/bin/sudo -n -u admin ', ""
+                    )
+                    return real_popen(
+                        ["/bin/sh", "-c", local_sh],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                return real_popen(cmd, *args, **kwargs)
+
+            try:
+                # Pass the exact checked-in ov["evaluator"] unmodified into eval_bash_spec,
+                # mapping only the guest miniconda binary path inside the simulated guest shell.
+                def fake_ssh_with_guest_miniconda(cmd, *args, **kwargs):
+                    if cmd and cmd[0] == "/usr/bin/ssh":
+                        patched_cmd = list(cmd)
+                        patched_cmd[-1] = patched_cmd[-1].replace(
+                            '/bin/cat > "$GRADER_SCRIPT"; ',
+                            '/bin/cat | /usr/bin/sed "s|/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3|'
+                            + sys.executable
+                            + '|g" > "$GRADER_SCRIPT"; ',
+                        )
+                        return fake_ssh_popen(patched_cmd, *args, **kwargs)
+                    return real_popen(cmd, *args, **kwargs)
+
+                bare_py_spec = [
+                    [
+                        override_cmd.replace(
+                            "/opt/homebrew/Caskroom/miniconda/base/envs/server/bin/python3 -I -c",
+                            "python3 -c",
+                        ),
+                        100,
+                    ]
+                ]
+                with mock.patch.object(
+                    runner.subprocess, "Popen", side_effect=fake_ssh_with_guest_miniconda
+                ):
+                    score_ov, err_ov = runner.eval_bash_spec(
+                        "192.0.2.10", grader_key, ov["evaluator"]
+                    )
+                    score_bare, err_bare = runner.eval_bash_spec(
+                        "192.0.2.10", grader_key, bare_py_spec
+                    )
+
+                self.assertEqual(len(captured_remote_cmds), 2)
+                self.assertIn(f"cd {runner.GRADER_WORK_DIR};", captured_remote_cmds[0])
+                self.assertNotIn("cd /Users/admin", captured_remote_cmds[0])
+                self.assertIn("PYTHONSAFEPATH=1", captured_remote_cmds[0])
+                self.assertIn("PYTHONNOUSERSITE=1", captured_remote_cmds[0])
+                self.assertEqual(score_ov, 0, err_ov)
+                self.assertEqual(score_bare, 0, err_bare)
+            finally:
+                grader_cwd.chmod(0o700)
+                grader_bin.chmod(0o700)
+                wrapper_py.chmod(0o700)

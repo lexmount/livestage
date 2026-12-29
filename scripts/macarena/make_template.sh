@@ -7,7 +7,12 @@
 set -eu
 umask 077
 export PATH="/Applications/UTM.app/Contents/MacOS:$PATH"
-PLIST=/usr/libexec/PlistBuddy
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -x "$HERE/../../.venv/bin/python" ]; then
+  PY="$HERE/../../.venv/bin/python"
+else
+  PY=python3
+fi
 
 guest_ip() {
   i=0
@@ -37,6 +42,8 @@ if [ "${1:-}" = "finish" ]; then
   [ "$#" -ge 2 ] && [ "$#" -le 3 ] || exit 2
   WORK=$2
   NAME=${3:-LiveStageMacArena}
+  VM="$WORK/templates/$NAME.utm"
+  "$PY" -I -c "import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location('r', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.validate_utm_template(pathlib.Path(sys.argv[2]))" "$HERE/run.py" "$VM"
   guest_ip
   ssh_guest 'test "$(/usr/sbin/sysctl -n hw.model)" != "" && sudo -n sh -c "mkdir -p /etc/ssh/sshd_config.d /etc/sudoers.d && printf \"PermitRootLogin prohibit-password\n\" > /etc/ssh/sshd_config.d/99-livestage-grader.conf && chmod 644 /etc/ssh/sshd_config.d/99-livestage-grader.conf && printf \"admin ALL=(ALL) NOPASSWD: ALL\n\" > /etc/sudoers.d/livestage-bootstrap && chmod 440 /etc/sudoers.d/livestage-bootstrap && chown -R root:wheel /opt/homebrew /usr/local 2>/dev/null || true && chmod -R go-w /opt/homebrew /usr/local 2>/dev/null || true" && rm -rf "$HOME/vm_files"; osascript -e "tell application \"System Settings\" to quit" || true'
   sleep 2
@@ -44,6 +51,7 @@ if [ "${1:-}" = "finish" ]; then
   i=0
   while [ "$i" -lt 45 ]; do
     if utmctl status "$NAME" | grep -qi stopped; then
+      "$PY" -I -c "import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location('r', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.validate_utm_template(pathlib.Path(sys.argv[2]))" "$HERE/run.py" "$VM"
       echo "Template $NAME sealed and stopped."
       exit 0
     fi
@@ -64,16 +72,11 @@ if [ -e "$VM" ]; then
   echo "Template already exists: $VM" >&2
   exit 1
 fi
+# Reject source bundles with symlinks, host shares, or external storage BEFORE copying.
+"$PY" -I -c "import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location('r', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.validate_utm_template(pathlib.Path(sys.argv[2]), allow_pre_seal_clipboard=True)" "$HERE/run.py" "$SRC"
 mkdir -p "$WORK/templates"
 cp -cR "$SRC" "$VM"
-MAC=$(python3 -c 'import secrets; b=secrets.token_bytes(5); print("02:" + ":".join(f"{x:02x}" for x in b))')
-"$PLIST" \
-  -c "Set :Information:Name $NAME" \
-  -c "Set :Information:UUID $(uuidgen)" \
-  -c "Set :Virtualization:ClipboardSharing false" \
-  -c "Set :Display:0:DynamicResolution false" \
-  -c "Set :Network:0:MacAddress $MAC" \
-  "$VM/config.plist"
+"$PY" -I -c "import importlib.util, pathlib, sys; spec = importlib.util.spec_from_file_location('r', sys.argv[1]); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); m.sanitize_and_seal_utm_template(pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), name=sys.argv[4])" "$HERE/run.py" "$SRC" "$VM" "$NAME"
 
 if [ ! -f "$WORK/guest_key" ]; then
   ssh-keygen -q -t ed25519 -N "" -C livestage-macarena-guest -f "$WORK/guest_key"
