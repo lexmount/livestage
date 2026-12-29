@@ -1,33 +1,61 @@
-# Freefall evaluation settings
+# Lex-Freefall evaluation settings
 
-LiveStage lists Freefall once per benchmark. A change to the model, budget or
-adapter creates a new result version under the same method ID, `freefall`.
-Choose the configuration before scoring and keep the entire run, including
-failures. Never combine the best trials from different configurations.
+LiveStage lists Skydive, Lex-Freefall and Glide. Lexmount tunes Lex-Freefall
+(`lex-freefall`) from [Freefall 0.4.0](https://github.com/walidboulanouar/freefall/tree/e2644207c196d70f737a4a4260e30a34baefe470).
+The legacy key `freefall` identifies historical evidence. Its version and
+model settings stay with each result. The [pilot manifest](next-run.json)
+defines two configurations of the same participant.
 
-## Next comparison
+## OSWorld v2.1 selection
 
-[Proposed settings](next-run.json) start from [Freefall 0.4.0](https://github.com/walidboulanouar/freefall/blob/e2644207c196d70f737a4a4260e30a34baefe470/src/freefall/config.py).
-Apply the Freefall overrides first and then the benchmark budget.
+Start with 013. The 12 locked tasks cover earlier successes, partial scores,
+timeouts and empty replies. Tasks 009, 033 and 095 use the online policy.
+The other nine use only local services during the trial. Each trial boots a
+new KVM guest from the read-only image. Provisioning precedes guest egress
+restrictions. The agent receives screenshots, the instruction and replies
+to its own questions. It controls only the guest GUI.
 
-| Setting | Upstream default | Selected for LiveStage |
+| Role | B | A |
 | --- | --- | --- |
-| Planner | GPT-6.1 Terra via OpenRouter | GPT-6.1 Terra via Token VA Responses |
-| Structured decisions | GPT-6 Luna | GPT-6 Luna via OpenAI Decisions |
-| Voice interaction | Gemini Live 1 | GPT-Realtime 2.1 on all three voice tests |
-| Spoken web instructions | GPT-4o mini Transcribe | Same |
-| Capture | 4 FPS, one frame per turn | Same, subject to task restrictions |
-| Output per planning call | 600 tokens | 600 for MiniWoB++, 4,096 for OSWorld, MacArena and Game Bench |
-| Execution | Dry run and confirmations on | Actions enabled in disposable guests, confirmations off, risk checks on |
+| Planner and actions | DeepSeek Flash, thinking enabled, high | GPT-6.1 Terra, Token VA Responses |
+| Decisions | GPT-6 Luna, Token VA Decisions | Same |
+| User simulator | DeepSeek Flash, high | Same |
+| Model judge, when required | DeepSeek Flash, low | Same |
 
-These are proposed benchmark settings. The pinned 0.3.x launchers do not
-implement the 0.4.0 profile. Check the resolved model and endpoint for every
-role on a non-scored fixture. Use separate credentials for the planner and
-Decisions. Verify actual audio output, guest input and grading before scoring.
-Stop on a missing route, quota error or unexpected model. Keep the installed
-personal app unchanged.
+Token VA requests use the `lex-openai/` prefix. DeepSeek requests go to
+its official Chat Completions endpoint. The upstream task grades the guest.
+No model substitutes for a programmatic check. The planner samples at 4 Hz,
+uses one 1280 × 720 frame per turn plus requested crops, and receives up to
+4,096 output tokens per request. Stop at 500 turns, 500 input receipts or
+3,600 seconds across phases. A denied key stays blocked. Unknown focus
+allows two replans. Luna checks have a 30-second deadline.
 
-## OSWorld v2.1
+### Reproduce the pilot
+
+Prepare the [Ubuntu host](osworld.md) and check out both repositories there.
+Run `bash scripts/setup-lex-pilot.sh /path/to/freefall` once in the LiveStage
+checkout. Use a clean pilot directory. Keep completed trials when replacing
+the worker. Use the same LiveStage revision on the controller. Export
+`TOKEN_VA_BASE_URL`, `TOKEN_VA_API_KEY` and `DEEPSEEK_API_KEY` on the controller
+only. SSH carries a temporary relay credential. No product API key goes to
+the guest.
+
+```sh
+uv venv --python 3.13 .venv/pilot
+uv pip install --python .venv/pilot/bin/python . httpx==0.29.0
+P=.venv/pilot/bin/python
+"$P" -I scripts/lex-pilot.py B 013 --host "$HOST"
+"$P" -I scripts/lex-selection.py --host "$HOST" --output "$PRIVATE" --pairs 1
+"$P" -I scripts/lex-selection.py --host "$HOST" --output "$PRIVATE" --pairs 12
+```
+
+Review the first trial before expanding. Rerun the same command to resume.
+The worker checks saved evidence before requesting a model. It preserves
+zeroes and stores interrupted traces separately. Compare the complete groups
+by mean score, then full-credit rate. A tie leaves selection open. Only
+the winning group's first valid trials qualify for reuse. Report the other
+96 tasks separately as a holdout. The voice candidates are GPT-Realtime 2.1
+and GPT-4o mini Transcribe. Neither runs in this pilot.
 
 Compare mean partial credit and full credit separately on all 108 tasks.
 The [CUA report](https://github.com/lexmount/lexmount-CUA/blob/605fff0d197c0a747cd721871f56b1f5f0d7d8c6/docs/eval_reports/2e4f752-eval-report.md)

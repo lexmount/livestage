@@ -1,0 +1,133 @@
+"""Lex-Freefall OSWorld pilot. The guest only sees GUI inputs."""
+
+import hashlib
+import json
+import os
+
+REVISION = "e2644207c196d70f737a4a4260e30a34baefe470"
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def protocol(root, candidate, uid):
+    plan = json.loads((root / "docs/next-run.json").read_bytes())
+    budget = plan["benchmarks"]["osworld-v21"]
+    if uid not in budget["selection"] or plan["upstream"]["revision"] != REVISION:
+        raise ValueError("Outside the locked pilot")
+    method = plan["methods"]["lex-freefall"]
+    sources = [
+        "scripts/osworld-client.py",
+        "scripts/osworld-host.sh",
+        "scripts/osworld-guest.py",
+        "scripts/lex-pilot.py",
+        "livestage/osworld_live.py",
+        "livestage/osworld_direct.py",
+        "livestage/freefall_profile.py",
+        "livestage/lex_pilot.py",
+        "livestage/osworld.py",
+    ]
+    return dict(
+        method="lex-freefall",
+        candidate=candidate,
+        task=uid,
+        upstream=plan["upstream"],
+        overrides=method["overrides"],
+        planner=method["candidates"][candidate],
+        routes=plan["routes"],
+        budget={
+            k: budget[k]
+            for k in ("plan_sha256", "seconds_per_task", "freefall_turns", "freefall_max_tokens")
+        },
+        network="online" if uid in budget["online"] else "offline",
+        grading="osworld-v2.1-upstream",
+        sources={p: digest(root / p) for p in sources},
+    )
+
+
+def fingerprint(config):
+    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+
+
+def planner(config, endpoint, telemetry):
+    from freefall.providers.deepseek import DeepSeekProvider
+    from freefall.providers.openai_responses import OpenAIResponses
+
+    from .osworld_live import osworld_planner
+
+    route = config["planner"]
+    if config["candidate"] == "A":
+        return osworld_planner(OpenAIResponses, telemetry)(route["model"], base_url=endpoint)
+
+    class Flash(DeepSeekProvider):
+        def payload(self, *args, **kwargs):
+            body = super().payload(*args, **kwargs)
+            body.update(thinking=route["thinking"], reasoning_effort=route["reasoning_effort"])
+            return body
+
+    return osworld_planner(Flash, telemetry)(route["model"], os.environ["OPENAI_API_KEY"], endpoint)
+
+
+def backend(request):
+    import httpx
+
+    if request["kind"] == "chat":
+        messages = request["messages"]
+    elif request["kind"] == "text":
+        messages = []
+        if request.get("system"):
+            messages.append(dict(role="system", content=request["system"]))
+        parts = [dict(type="text", text=request["prompt"])]
+        for suffix, data in request["images"]:
+            mime = {".jpg": "jpeg", ".jpeg": "jpeg", ".png": "png", ".webp": "webp"}[suffix.lower()]
+            parts.append(
+                dict(type="image_url", image_url={"url": f"data:image/{mime};base64,{data}"})
+            )
+        messages.append(dict(role="user", content=parts))
+    else:
+        raise ValueError("Unknown OSWorld evaluator call")
+    options = request.get("options") or {}
+    limit = (
+        options.get("max_output_tokens")
+        or options.get("max_tokens")
+        or request.get("default_max_tokens")
+        or 4096
+    )
+    response = httpx.post(
+        os.environ["OPENAI_BASE_URL"] + "/" + request["role"],
+        headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
+        json={"messages": messages, "max_tokens": limit},
+        timeout=240,
+    )
+    response.raise_for_status()
+    choice = response.json()["choices"][0]
+    if choice["finish_reason"] != "stop" or not choice["message"]["content"].strip():
+        raise ValueError("Incomplete model evaluation")
+    return choice["message"]["content"]
+
+
+def evidence(trace):
+    return {
+        p.name: digest(p)
+        for p in trace.iterdir()
+        if p.is_file() and p.name not in {"env.log", "result.json"}
+    }
+
+
+def cached(path, config):
+    if not path.exists():
+        return False
+    result = json.loads(path.read_bytes())
+    trace = path.parent / result["trace"]
+    if (
+        result["protocol"] != config
+        or not path.samefile(trace / "result.json")
+        or result["evidence"] != evidence(trace)
+        or not result["recordings"]
+        or not result["requests"]
+        or result["decision_failures"]
+    ):
+        raise ValueError("Stale or incomplete pilot evidence")
+    return True

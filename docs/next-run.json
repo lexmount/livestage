@@ -20,13 +20,15 @@
       "risk_fast_path": true,
       "confirmations": true,
       "dry_run": true
-    }
+    },
+    "python_sha256": "d8b9faa67fd7d5b9a66cf148db57a6619877118b2a7af2fc43947d678203ea71"
   },
   "routes": {
     "decider": {
       "api": "decisions",
       "provider": "token_va",
-      "model": "lex-openai/gpt-6-luna"
+      "model": "lex-openai/gpt-6-luna",
+      "deadline_seconds": 30
     },
     "stt": {
       "provider": "openai",
@@ -120,7 +122,13 @@
     "macarena": {
       "tasks": 49,
       "seconds_per_task": 1800,
-      "freefall_max_tokens": 4096
+      "freefall_max_tokens": 4096,
+      "revision": "dcdc7d366da12641578ab90f085d69db91651c58",
+      "pilot": [
+        "dcd13aac-8c9a-4bff-b182-b5e2045b4d39",
+        "4f0d1950-473a-4aa8-b2e1-8bfe4a944e5c",
+        "e7480f08-f2f3-486d-a507-63749992b401"
+      ]
     },
     "miniwob": {
       "trials": 260,

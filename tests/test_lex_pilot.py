@@ -1,0 +1,229 @@
+import base64
+import io
+import json
+import os
+import runpy
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from livestage.lex_pilot import cached, evidence, fingerprint, protocol
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = runpy.run_path(str(ROOT / "scripts/lex-pilot.py"))
+GUEST = runpy.run_path(str(ROOT / "scripts/osworld-guest.py"))
+
+
+class PilotTests(unittest.TestCase):
+    def test_bounded_inventory_and_roles(self):
+        data = json.loads((ROOT / "docs/next-run.json").read_bytes())
+        self.assertEqual(set(data["methods"]), {"lex-freefall", "glide", "skydive"})
+        sample = data["benchmarks"]["osworld-v21"]
+        self.assertEqual(len(set(sample["selection"])), 12)
+        self.assertTrue({"013", "038", "044"} <= set(sample["selection"]))
+        self.assertEqual(len(set(sample["online"]) & set(sample["selection"])), 3)
+        with self.assertRaises(ValueError):
+            protocol(ROOT, "B", "050")
+        for candidate in ("B", "A"):
+            config = protocol(ROOT, candidate, "013")
+            for role, effort in [("judge", "low"), ("simulator", "high")]:
+                body = {"messages": [], "max_tokens": 4096}
+                self.assertEqual(
+                    CLI["route"]("/v1/" + role, body, config), ("deepseek", "chat/completions")
+                )
+                self.assertEqual(
+                    (body["model"], body["thinking"]["type"], body["reasoning_effort"]),
+                    ("deepseek-flash", "enabled", effort),
+                )
+            body = {"model": "gpt-6-luna"}
+            self.assertEqual(CLI["route"]("/v1/decisions", body, config), ("token_va", "decisions"))
+            self.assertEqual(body["model"], "lex-openai/gpt-6-luna")
+        with self.assertRaises(ValueError):
+            CLI["route"](
+                "/v1/chat/completions",
+                dict(
+                    model="deepseek-flash",
+                    thinking={"type": "disabled"},
+                    max_tokens=4096,
+                    stream=True,
+                ),
+                protocol(ROOT, "B", "013"),
+            )
+
+    def test_restart_keeps_zero_and_rejects_modified_evidence(self):
+        config = protocol(ROOT, "B", "013")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            index = root / "result.json"
+            trace = root / "attempt"
+            trace.mkdir()
+            (trace / "desktop-0.jpg").write_bytes(b"capture")
+            self.assertFalse(cached(index, config))
+            result = dict(
+                trace=trace.name,
+                protocol=config,
+                score=0,
+                requests=[{"status": 200}],
+                decision_failures=[],
+                recordings=[{"kind": "final-frame"}],
+                evidence=evidence(trace),
+            )
+            (trace / "result.json").write_text(json.dumps(result))
+            os.link(trace / "result.json", index)
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertTrue(cached(index, config))
+            for field in (
+                "task",
+                "upstream",
+                "sources",
+                "routes",
+                "planner",
+                "budget",
+                "network",
+                "grading",
+            ):
+                other = deepcopy(config)
+                other[field] = None
+                self.assertNotEqual(fingerprint(config), fingerprint(other))
+                with self.assertRaises(ValueError):
+                    cached(index, other)
+            (trace / "desktop-0.jpg").write_bytes(b"broken")
+            with self.assertRaises(ValueError):
+                cached(index, config)
+
+    def test_network_restricted_to_guest(self):
+        for mode in ("offline", "online"):
+            code = GUEST["network_policy"](mode, "172.18.0.1", 40213)
+            compile(code, "guest", "exec")
+            self.assertIn("172.18.0.1 --dport 40213", code)
+            self.assertIn("LEX_EGRESS -j REJECT", code)
+            self.assertEqual("--dports 80,443" in code, mode == "online")
+            if mode == "online":
+                self.assertLess(code.index("192.168.0.0/16"), code.index("--dports 80,443"))
+
+
+class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_queue_zoom_notes_empty_turn_and_acknowledged_click(self):
+        try:
+            from freefall import __version__
+        except ImportError:
+            self.skipTest("Requires the Freefall 0.4.0 worker")
+        if __version__ != "0.4.0":
+            self.skipTest("Requires Freefall 0.4.0")
+        from freefall.decide.base import Answer
+        from freefall.providers.deepseek import DeepSeekProvider
+        from PIL import Image
+
+        from livestage.osworld_direct import drive
+
+        screenshots = []
+
+        def frame(color):
+            buf = io.BytesIO()
+            Image.new("RGB", (1920, 1080), color).save(buf, "JPEG")
+            return base64.b64encode(buf.getvalue()).decode()
+
+        feed = SimpleNamespace(latest=frame("white"))
+        sent = []
+
+        async def rpc(action):
+            sent.append(action)
+            feed.latest = frame("green")
+            return {"frame": feed.latest}
+
+        replies = iter(
+            [
+                "",
+                'note "cyan"\ntask add "check status"\ninspect 100 100 200 200\n',
+                "click 500 500\n",
+                'done "Complete"\n',
+            ]
+        )
+
+        async def stream(self, messages, *, images, **kw):
+            screenshots.append((messages[-1].content, len(images)))
+            self.timing.output_tokens = 1
+            output = next(replies, 'done "Complete"\n')
+            if output:
+                yield output
+
+        async def decide(self, questions, **kw):
+            return [
+                Answer(q.name, q.kind, probability=float(q.name == "step_done"), score=0)
+                for q in questions
+            ]
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"OPENAI_API_KEY": "fixture", "HOME": tmp}),
+            patch.object(DeepSeekProvider, "stream", stream),
+            patch("freefall.decide.openai_decisions.OpenAIDecisions.decide", decide),
+        ):
+            observations = []
+            steps = []
+            await drive(
+                dict(frame=feed.latest, instruction="Check the status in the guest", keyboard=[]),
+                feed,
+                rpc,
+                Path(tmp),
+                steps,
+                0,
+                0,
+                observations,
+                [],
+                Mock(),
+                4096,
+                "fixture",
+                True,
+                3600,
+                pilot=protocol(ROOT, "B", "013"),
+            )
+            self.assertEqual(sent, ["click 960 540"])
+            self.assertEqual(len(steps), 1)
+            self.assertGreaterEqual(observations[0]["changes"], 1)
+            self.assertTrue(
+                any(
+                    "cyan" in text and "check status" in text and images > 1
+                    for text, images in screenshots
+                )
+            )
+            self.assertIn("previous reply contained no text", screenshots[1][0])
+
+
+class SelectionTests(unittest.TestCase):
+    def test_first_valid_group_only_no_per_task_selection(self):
+        selection = runpy.run_path(str(ROOT / "scripts/lex-selection.py"))
+        report = selection["report"]
+        rows = [
+            dict(
+                candidate=name,
+                task=uid,
+                key=name + uid,
+                score=score,
+                seconds=1,
+                turns=2,
+                actions=3,
+                tokens=4,
+            )
+            for uid in selection["POOL"]
+            for name, score in [("B", 0 if uid == "013" else 1), ("A", 1 if uid == "013" else 0)]
+        ]
+        self.assertEqual(report(rows[:-1])["reuse"], [])
+        result = report(rows)
+        self.assertEqual(result["winner"], "B")
+        self.assertEqual(result["remaining"], 96)
+        self.assertIn("B013", result["reuse"])
+        self.assertNotIn("A013", result["reuse"])
+        with self.assertRaises(ValueError):
+            report(rows + [rows[0]])
+        for row in rows:
+            row["score"] = (
+                0.5 if row["candidate"] == "A" else int(selection["POOL"].index(row["task"]) < 6)
+            )
+        self.assertEqual(report(rows)["winner"], "B")
+        for row in rows:
+            row["score"] = 0
+        self.assertIsNone(report(rows)["winner"])

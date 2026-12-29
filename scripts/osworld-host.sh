@@ -19,7 +19,7 @@ standby_slot() {
 }
 for attempt in {1..1500}; do
   if flock -n 9 || flock -n 7 || standby_slot; then
-    exec timeout -s INT -k 30s 160m v21/.venv/bin/python -u osworld-guest.py "$1"
+    exec timeout -s INT -k 30s 160m v21/.venv/bin/python -u "$(dirname "$0")/osworld-guest.py" "$1"
   fi
   sleep 2
 done

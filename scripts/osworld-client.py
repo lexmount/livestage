@@ -152,7 +152,7 @@ class DecisionCounts:
             if fields["retry"]:
                 self.counts["retries"] += 1
             print("Decision request", reason, fields["elapsed_ms"], "ms", flush=True)
-        elif type_ == "decision_error":
+        elif type_ in {"decision_error", "decider_fallback"}:
             self.counts["errors"] += 1
         elif type_ == "decision":
             for answer in fields["answers"]:
@@ -270,6 +270,7 @@ async def run(a, uid, gate, prepare, released):
         sys.path.insert(0, str(a.launcher.resolve().parent))
         import ubuntu_executor as remote
 
+    pilot = getattr(a, "pilot", None)
     plan = json.loads(a.plan.read_bytes())
     if not os.getenv("OPENAI_API_KEY"):
         raise RuntimeError("Set OPENAI_API_KEY for the OSWorld evaluator")
@@ -291,7 +292,7 @@ async def run(a, uid, gate, prepare, released):
         if not a.official or not sys.platform.startswith("linux"):
             raise ValueError("Local execution requires the Ubuntu Freefall worker")
         host_root = a.checkout.resolve().parent
-        for script in ("osworld-host.sh", "osworld-guest.py"):
+        for script in () if pilot else ("osworld-host.sh", "osworld-guest.py"):
             if (host_root / script).read_bytes() != (here / script).read_bytes():
                 raise ValueError(f"Install the matching {script} on the OSWorld host")
     else:
@@ -317,6 +318,9 @@ async def run(a, uid, gate, prepare, released):
     )
     if a.host == "local":
         command = ["bash", "osworld-host.sh", uid]
+        if pilot:
+            command[1] = str(here / "osworld-host.sh")
+            env["LEX_NETWORK"] = pilot["network"]
         env.update(flags)
         env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
     else:
@@ -356,7 +360,12 @@ async def run(a, uid, gate, prepare, released):
             if "model_request" not in response:
                 return response
             request = response["model_request"]
-            answer = await asyncio.to_thread(judge, a, request)
+            if pilot:
+                from livestage.lex_pilot import backend
+
+                answer = await asyncio.to_thread(backend, request)
+            else:
+                answer = await asyncio.to_thread(judge, a, request)
             print(uid, "official model", request["kind"], flush=True)
             proc.stdin.write((json.dumps(answer) + "\n").encode())
             await proc.stdin.drain()
@@ -399,7 +408,12 @@ async def run(a, uid, gate, prepare, released):
                 from livestage.osworld_direct import drive
 
                 capture = (
-                    feed.capture(None, work / f"desktop-{len(phases)}.mp4", a.live if a.record_video else None, recordings)
+                    feed.capture(
+                        None,
+                        work / f"desktop-{len(phases)}.mp4",
+                        a.live if a.record_video else None,
+                        recordings,
+                    )
                     if a.live
                     else contextlib.nullcontext()
                 )
@@ -420,6 +434,7 @@ async def run(a, uid, gate, prepare, released):
                         uid,
                         bool(a.live),
                         a.seconds,
+                        **({"pilot": pilot} if pilot else {}),
                     )
                     return status, time.monotonic() - start
             failure = []
@@ -505,7 +520,12 @@ async def run(a, uid, gate, prepare, released):
 
                 review = Review()
                 capture = (
-                    feed.capture(page, work / f"desktop-{len(phases)}.mp4", a.live if a.record_video else None, recordings)
+                    feed.capture(
+                        page,
+                        work / f"desktop-{len(phases)}.mp4",
+                        a.live if a.record_video else None,
+                        recordings,
+                    )
                     if a.live
                     else contextlib.nullcontext()
                 )
@@ -714,7 +734,59 @@ async def run(a, uid, gate, prepare, released):
         delivered = sum(cmd != "screen" and not cmd.startswith("ask ") for _, cmd, _ in steps)
         if score["actions"] != delivered:
             raise RuntimeError("Guest action count differs from acknowledged inputs")
-        print(result, flush=True)
+        if pilot:
+            import httpx
+
+            from livestage.lex_pilot import evidence
+
+            audit = httpx.get(
+                os.environ["OPENAI_BASE_URL"] + "/audit",
+                timeout=40,
+                headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
+            )
+            audit.raise_for_status()
+            requests = audit.json()
+            failures = [
+                k
+                for k in decisions.counts
+                if k
+                not in {
+                    "step_done",
+                    "needs_replan",
+                    "replan_requested",
+                    "retries",
+                    "CancelledError",
+                }
+            ]
+            result.update(
+                product="lex-freefall",
+                model=pilot["planner"]["model"],
+                decider=pilot["routes"]["decider"]["model"],
+                protocol=pilot,
+                requests=requests,
+                decision_failures=failures,
+                decision_policy="strict-luna-30s",
+                turns=sum(x["turns"] for x in observations),
+                evidence=evidence(work),
+            )
+            if (
+                failures
+                or not requests
+                or any(
+                    r["status"] != 200
+                    or (
+                        r.get("resolved")
+                        and r["resolved"]
+                        not in {r["model"], r["model"].removeprefix("lex-openai/")}
+                    )
+                    for r in requests
+                )
+            ):
+                (work / "invalid.json").write_text(json.dumps(result))
+                raise RuntimeError(f"Incomplete provider protocol: {failures}")
+            print(uid, status, score["score"], result["turns"], delivered, flush=True)
+        else:
+            print(result, flush=True)
         (work / "result.json").write_text(json.dumps(result, allow_nan=False))
         if previous is None:
             os.link(work / "result.json", index)
@@ -726,7 +798,9 @@ async def run(a, uid, gate, prepare, released):
             os.replace(work / "promote", index)
     finally:
         try:
-            await close_guest(proc, graded=(work / "result.json").is_file())
+            await close_guest(
+                proc, graded=(work / "result.json").is_file() or (work / "invalid.json").is_file()
+            )
         finally:
             receiver.cancel()
             await asyncio.gather(receiver, return_exceptions=True)

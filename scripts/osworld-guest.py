@@ -23,9 +23,11 @@ import time
 from pathlib import Path
 
 root = Path.cwd()
+simulating = False
 
 
 def model_request(**data):
+    data["role"] = "simulator" if simulating else "judge"
     reply({"model_request": data})
     response = json.loads(sys.stdin.readline())
     if not isinstance(response, str) or not response.strip():
@@ -447,6 +449,8 @@ shutil.rmtree("/tmp/LIBERO.git")
 
         # Verify input readiness without clicking or changing the task desktop.
         execute("import pyautogui as g; assert tuple(g.size()) == (1920, 1080)")
+        if mode := os.getenv("LEX_NETWORK"):
+            execute(network_policy(mode, guest["Gateway"], upstream))
         if os.getenv("OSWORLD_LIVE") == "1":
             if not env.controller.recording_enabled or getattr(task, "disable_recording", False):
                 raise ValueError("Task prohibits recording")
@@ -484,6 +488,40 @@ GUEST_KEYS = (
         if (modifier, key) != ("alt", "f2")
     }
 )
+
+
+def network_policy(mode, gateway, port):
+    import ipaddress
+
+    if mode not in {"offline", "online"}:
+        raise ValueError("Unexpected pilot network")
+    # Applied inside the disposable guest after provisioning. Keep the controller
+    # return path and the benchmark web relay, never expose the host LAN.
+    rules = [
+        "-A OUTPUT -o lo -j ACCEPT",
+        "-A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT",
+        f"-A OUTPUT -p tcp -d {ipaddress.IPv4Address(gateway)} --dport {int(port)} -j ACCEPT",
+    ]
+    if mode == "online":
+        rules += ["-A OUTPUT -p udp --dport 53 -j ACCEPT", "-A OUTPUT -p tcp --dport 53 -j ACCEPT"]
+        rules += [
+            f"-A OUTPUT -d {cidr} -j REJECT"
+            for cidr in (
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "100.64.0.0/10",
+            )
+        ]
+        rules += ["-A OUTPUT -p tcp -m multiport --dports 80,443 -j ACCEPT"]
+    rules.append("-A OUTPUT -j REJECT")
+    commands = ["iptables -N LEX_EGRESS"]
+    commands += ["iptables " + rule.replace("-A OUTPUT", "-A LEX_EGRESS") for rule in rules]
+    commands.append("iptables -I OUTPUT 1 -j LEX_EGRESS")
+    commands += ["ip6tables -I OUTPUT 1 ! -o lo -j REJECT"]
+    return f"""import subprocess
+subprocess.run(["sudo","-S","bash","-ec",{chr(10).join(commands)!r}],input="osworld-public-evaluation"+chr(10),text=True,check=True)"""
 
 
 def interact(task, env, snap, execute):
@@ -542,7 +580,12 @@ def interact(task, env, snap, execute):
             if isinstance(cmd, str) and cmd.startswith("ask "):
                 if simulator is None or not cmd[4:].strip() or len(cmd) > 4100:
                     raise ValueError("Unexpected simulator question")
-                answer = simulator.respond(cmd[4:])
+                global simulating
+                simulating = True
+                try:
+                    answer = simulator.respond(cmd[4:])
+                finally:
+                    simulating = False
                 reply(dict(answer=answer, frame=snap()))
                 continue
             if cmd == "grade":
@@ -763,7 +806,7 @@ def stream_desktop(controller, stop, frame_requests):
                 with contextlib.suppress(queue.Empty):
                     frame_requests.get_nowait().put(frame)
             elif event and event["type"] == "stream_error":
-                raise RuntimeError("Desktop stream lost")
+                raise RuntimeError(f"Desktop stream lost: {str(event.get('error'))[:180]}")
 
 
 @contextlib.contextmanager
