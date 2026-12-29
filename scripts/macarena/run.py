@@ -130,6 +130,32 @@ _EXTERNAL_DRIVE_KEYS = frozenset(
         "ShareURL",
     }
 )
+_VALIDATED_UTM_SECTIONS = frozenset(
+    {
+        "Backend",
+        "ConfigurationVersion",
+        "Information",
+        "System",
+        "Virtualization",
+        "Sharing",
+        "SharedDirectory",
+        "SharedDirectories",
+        "Display",
+        "Displays",
+        "Drive",
+        "Drives",
+        "Network",
+        "Networks",
+        "Serial",
+        "Serials",
+        "Input",
+        "Sound",
+        "QEMU",
+        "FileDrives",
+    }
+)
+MAX_TLS_CLIENT_HELLO_BYTES = 65536
+MAX_TLS_CLIENT_HELLO_RECORDS = 32
 DEFAULT_PRIVATE_IPV4_CIDRS = (
     "0.0.0.0/8",
     "10.0.0.0/8",
@@ -243,6 +269,7 @@ def _validate_drives(cfg: dict, bundle_root: Path) -> None:
                     raise ValueError(
                         f"UTM template drive {key}[{idx}] lacks bundle-local ImageName ({img_type!r})"
                     )
+                _check_no_external_refs(drv, section=f"{key}[{idx}]")
                 continue
             if (
                 not isinstance(img_name, str)
@@ -342,6 +369,18 @@ def validate_utm_template(bundle_dir: Path, *, allow_pre_seal_clipboard: bool = 
     if not isinstance(cfg, dict):
         raise ValueError(f"UTM config.plist root must be a dictionary: {bundle_dir}")
 
+    unknown_sections = set(cfg) - _VALIDATED_UTM_SECTIONS
+    if unknown_sections:
+        raise ValueError(
+            f"Unvalidated UTM config sections: {sorted(str(k) for k in unknown_sections)!r}"
+        )
+    backend = cfg.get("Backend")
+    if backend is not None and backend not in ("Apple", "QEMU"):
+        raise ValueError(f"Unsupported UTM Backend {backend!r} in {bundle_dir}")
+    cfg_ver = cfg.get("ConfigurationVersion")
+    if cfg_ver is not None and (type(cfg_ver) is not int or cfg_ver < 1):
+        raise ValueError(f"Invalid UTM ConfigurationVersion {cfg_ver!r} in {bundle_dir}")
+
     info = cfg.get("Information")
     if not isinstance(info, dict):
         raise ValueError(f"Missing Information section in UTM config.plist: {bundle_dir}")
@@ -365,14 +404,60 @@ def validate_utm_template(bundle_dir: Path, *, allow_pre_seal_clipboard: bool = 
         raise ValueError(
             f"UTM bundle stem {bundle_dir.stem!r} differs from Information.Name {raw_name!r}"
         )
+    _check_no_external_refs(
+        info,
+        section="Information",
+        allow_clipboard_flag=allow_pre_seal_clipboard,
+    )
 
     qemu = cfg.get("QEMU")
-    if isinstance(qemu, dict) and qemu.get("AdditionalArguments"):
-        raise ValueError("UTM template cannot specify custom QEMU AdditionalArguments")
+    if qemu is not None:
+        if not isinstance(qemu, dict):
+            raise ValueError("Invalid QEMU section in UTM config.plist")
+        if qemu.get("AdditionalArguments"):
+            raise ValueError("UTM template cannot specify custom QEMU AdditionalArguments")
 
     _validate_drives(cfg, bundle_root)
     _validate_networks(cfg)
-    for sec in ("Sharing", "QEMU", "Serial", "FileDrives", "SharedDirectories"):
+    for empty_list_sec in ("SharedDirectory", "SharedDirectories", "FileDrives"):
+        if empty_list_sec in cfg and cfg[empty_list_sec] is not None:
+            val = cfg[empty_list_sec]
+            if not isinstance(val, list) or len(val) > 0:
+                raise ValueError(
+                    f"UTM template contains host attachments in {empty_list_sec}"
+                )
+    for serial_sec in ("Serial", "Serials"):
+        if serial_sec in cfg and cfg[serial_sec] is not None:
+            serials = cfg[serial_sec]
+            if not isinstance(serials, list):
+                raise ValueError(f"Invalid {serial_sec} section in UTM config.plist")
+            for idx, entry in enumerate(serials):
+                if not isinstance(entry, dict):
+                    raise ValueError(
+                        f"Invalid serial entry {serial_sec}[{idx}] in UTM config.plist"
+                    )
+                smode = entry.get("Mode")
+                if smode not in (None, "", "Builtin", "None"):
+                    raise ValueError(
+                        f"UTM template {serial_sec}[{idx}] uses disallowed Mode={smode!r}"
+                    )
+                _check_no_external_refs(
+                    entry,
+                    section=f"{serial_sec}[{idx}]",
+                    allow_clipboard_flag=allow_pre_seal_clipboard,
+                )
+    if "Input" in cfg and cfg["Input"] is not None:
+        inp = cfg["Input"]
+        if not isinstance(inp, dict):
+            raise ValueError("Invalid Input section in UTM config.plist")
+        if bool(inp.get("UsbSharing")) or int(inp.get("MaximumUsbShare") or 0) > 0:
+            raise ValueError("UTM template enables host USB sharing in Input")
+        _check_no_external_refs(
+            inp,
+            section="Input",
+            allow_clipboard_flag=allow_pre_seal_clipboard,
+        )
+    for sec in ("Sharing", "QEMU", "Display", "Displays", "Sound"):
         if sec in cfg and cfg[sec] is not None:
             _check_no_external_refs(
                 cfg[sec],
@@ -401,26 +486,34 @@ def validate_utm_template(bundle_dir: Path, *, allow_pre_seal_clipboard: bool = 
             section="Virtualization",
             allow_clipboard_flag=allow_pre_seal_clipboard,
         )
-    sys_cfg = cfg.get("System")
-    if isinstance(sys_cfg, dict):
-        if "MacPlatform" in sys_cfg and sys_cfg["MacPlatform"] is not None:
+    if "System" in cfg and cfg["System"] is not None:
+        sys_cfg = cfg["System"]
+        if not isinstance(sys_cfg, dict):
+            raise ValueError("Invalid System section in UTM config.plist")
+        sys_rest = dict(sys_cfg)
+        if "MacPlatform" in sys_rest and sys_rest["MacPlatform"] is not None:
             _validate_platform_identity(
-                sys_cfg["MacPlatform"],
+                sys_rest.pop("MacPlatform"),
                 section="System.MacPlatform",
                 allowed_keys=frozenset({"HardwareModel", "MachineIdentifier"}),
             )
-        if "GenericPlatform" in sys_cfg and sys_cfg["GenericPlatform"] is not None:
+        if "GenericPlatform" in sys_rest and sys_rest["GenericPlatform"] is not None:
             _validate_platform_identity(
-                sys_cfg["GenericPlatform"],
+                sys_rest.pop("GenericPlatform"),
                 section="System.GenericPlatform",
                 allowed_keys=frozenset({"MachineIdentifier"}),
             )
-        if "Boot" in sys_cfg and sys_cfg["Boot"] is not None:
+        if "Boot" in sys_rest and sys_rest["Boot"] is not None:
             _validate_boot_section(
-                sys_cfg["Boot"],
+                sys_rest.pop("Boot"),
                 section="System.Boot",
                 allow_clipboard_flag=allow_pre_seal_clipboard,
             )
+        _check_no_external_refs(
+            sys_rest,
+            section="System",
+            allow_clipboard_flag=allow_pre_seal_clipboard,
+        )
     return cfg
 
 
@@ -459,6 +552,15 @@ def sanitize_and_seal_utm_template(
         boot_v.pop("IPSWURL", None)
         virt["Boot"] = boot_v
     cfg["Virtualization"] = virt
+
+    cfg.pop("SharedDirectory", None)
+    cfg.pop("SharedDirectories", None)
+    cfg.pop("FileDrives", None)
+    if "Input" in cfg and isinstance(cfg["Input"], dict):
+        inp_copy = dict(cfg["Input"])
+        inp_copy["UsbSharing"] = False
+        inp_copy.pop("MaximumUsbShare", None)
+        cfg["Input"] = inp_copy
 
     if "Sharing" in cfg and isinstance(cfg["Sharing"], dict):
         sharing = dict(cfg["Sharing"])
@@ -776,46 +878,79 @@ def build_guest_pf_conf(
     return "\n".join(lines) + "\n"
 
 
+def _reassemble_tls_client_hello(records: bytes) -> bytes | None:
+    """Reassemble a complete TLS ClientHello handshake message across one or more TLS records."""
+    pos = 0
+    rec_count = 0
+    hs_buf = bytearray()
+    target_len: int | None = None
+    while pos < len(records):
+        if rec_count >= MAX_TLS_CLIENT_HELLO_RECORDS or len(records) - pos < 5:
+            return None
+        if records[pos] != 0x16 or records[pos + 1] != 0x03:
+            return None
+        rec_len = int.from_bytes(records[pos + 3 : pos + 5], "big")
+        if rec_len <= 0 or rec_len > 16384 or pos + 5 + rec_len > len(records):
+            return None
+        hs_buf.extend(records[pos + 5 : pos + 5 + rec_len])
+        pos += 5 + rec_len
+        rec_count += 1
+        if len(hs_buf) > MAX_TLS_CLIENT_HELLO_BYTES:
+            return None
+        if target_len is None and len(hs_buf) >= 4:
+            if hs_buf[0] != 0x01:
+                return None
+            hs_len = int.from_bytes(hs_buf[1:4], "big")
+            if hs_len < 38 or 4 + hs_len > MAX_TLS_CLIENT_HELLO_BYTES:
+                return None
+            target_len = 4 + hs_len
+        if target_len is not None and len(hs_buf) >= target_len:
+            if len(hs_buf) != target_len or pos != len(records):
+                return None
+            return bytes(hs_buf)
+    return None
+
+
 def _extract_tls_sni(record: bytes) -> str | None:
-    """Extract the RFC 6066 Server Name Indication hostname from a first TLS ClientHello record."""
-    if len(record) < 43 or record[0] != 0x16:
-        return None
-    rec_len = int.from_bytes(record[3:5], "big")
-    if len(record) < 5 + rec_len:
-        return None
-    payload = record[5 : 5 + rec_len]
-    if len(payload) < 42 or payload[0] != 0x01:
+    """Extract the RFC 6066 Server Name Indication hostname from single- or multi-record TLS ClientHello bytes."""
+    payload = _reassemble_tls_client_hello(record)
+    if payload is None or len(payload) < 42 or payload[0] != 0x01:
         return None
     hs_len = int.from_bytes(payload[1:4], "big")
-    end = min(len(payload), 4 + hs_len)
+    if len(payload) != 4 + hs_len:
+        return None
+    end = len(payload)
     pos = 38
     if pos >= end:
         return None
     sid_len = payload[pos]
     pos += 1 + sid_len
-    if pos + 2 > end:
+    if sid_len > 32 or pos + 2 > end:
         return None
     cs_len = int.from_bytes(payload[pos : pos + 2], "big")
     pos += 2 + cs_len
-    if pos + 1 > end:
+    if cs_len == 0 or cs_len % 2 != 0 or pos + 1 > end:
         return None
     comp_len = payload[pos]
     pos += 1 + comp_len
-    if pos + 2 > end:
+    if comp_len == 0 or pos + 2 > end:
         return None
     ext_total = int.from_bytes(payload[pos : pos + 2], "big")
     pos += 2
-    ext_end = min(end, pos + ext_total)
-    while pos + 4 <= ext_end:
+    if pos + ext_total != end:
+        return None
+    while pos + 4 <= end:
         ext_type = int.from_bytes(payload[pos : pos + 2], "big")
         ext_len = int.from_bytes(payload[pos + 2 : pos + 4], "big")
         pos += 4
-        if pos + ext_len > ext_end:
+        if pos + ext_len > end:
             return None
         if ext_type == 0x0000 and ext_len >= 5:
             list_len = int.from_bytes(payload[pos : pos + 2], "big")
+            if 2 + list_len != ext_len:
+                return None
             q = pos + 2
-            q_end = min(pos + ext_len, q + list_len)
+            q_end = pos + ext_len
             while q + 3 <= q_end:
                 name_type = payload[q]
                 name_len = int.from_bytes(payload[q + 1 : q + 3], "big")
@@ -824,7 +959,7 @@ def _extract_tls_sni(record: bytes) -> str | None:
                     return None
                 if name_type == 0x00:
                     try:
-                        return payload[q : q + name_len].decode("ascii").strip().lower()
+                        return payload[q : q + name_len].decode("ascii").strip().lower().rstrip(".")
                     except UnicodeDecodeError:
                         return None
                 q += name_len
@@ -942,6 +1077,43 @@ class _GuestEgressProxy:
             buf.extend(chunk)
         return bytes(buf)
 
+    def _read_tls_client_hello_records(
+        self, sock: socket.socket, deadline: float
+    ) -> bytes | None:
+        raw_records = bytearray()
+        hs_buf = bytearray()
+        rec_count = 0
+        target_len: int | None = None
+        while True:
+            if rec_count >= MAX_TLS_CLIENT_HELLO_RECORDS:
+                return None
+            tls_hdr = self._read_exact(sock, 5, deadline)
+            if tls_hdr is None or tls_hdr[0] != 0x16 or tls_hdr[1] != 0x03:
+                return None
+            rec_len = int.from_bytes(tls_hdr[3:5], "big")
+            if rec_len <= 0 or rec_len > 16384:
+                return None
+            if len(hs_buf) + rec_len > MAX_TLS_CLIENT_HELLO_BYTES:
+                return None
+            tls_body = self._read_exact(sock, rec_len, deadline)
+            if tls_body is None:
+                return None
+            raw_records.extend(tls_hdr)
+            raw_records.extend(tls_body)
+            hs_buf.extend(tls_body)
+            rec_count += 1
+            if target_len is None and len(hs_buf) >= 4:
+                if hs_buf[0] != 0x01:
+                    return None
+                hs_len = int.from_bytes(hs_buf[1:4], "big")
+                if hs_len < 38 or 4 + hs_len > MAX_TLS_CLIENT_HELLO_BYTES:
+                    return None
+                target_len = 4 + hs_len
+            if target_len is not None and len(hs_buf) >= target_len:
+                if len(hs_buf) != target_len:
+                    return None
+                return bytes(raw_records)
+
     def _handle_client(self, client: socket.socket) -> None:
         upstream: socket.socket | None = None
         try:
@@ -983,20 +1155,11 @@ class _GuestEgressProxy:
                     return
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 tls_deadline = time.monotonic() + 5.0
-                tls_hdr = self._read_exact(client, 5, tls_deadline)
-                if tls_hdr is None or tls_hdr[0] != 0x16:
-                    return
-                rec_len = int.from_bytes(tls_hdr[3:5], "big")
-                if rec_len <= 0 or rec_len > 16384:
-                    return
-                tls_body = self._read_exact(client, rec_len, tls_deadline)
-                if tls_body is None:
-                    return
-                first_record = tls_hdr + tls_body
-                if _extract_tls_sni(first_record) != host_clean:
+                hello_records = self._read_tls_client_hello_records(client, tls_deadline)
+                if hello_records is None or _extract_tls_sni(hello_records) != host_clean:
                     return
                 upstream = self._dial_allowed_upstream(host_clean, 443)
-                upstream.sendall(first_record)
+                upstream.sendall(hello_records)
                 client.settimeout(None)
 
                 def pump(src: socket.socket, dst: socket.socket) -> None:

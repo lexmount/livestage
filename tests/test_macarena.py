@@ -8004,3 +8004,157 @@ class MacArenaInventoryTests(unittest.TestCase):
                 self.assertIn(
                     "Guest process quiescence verification failed", q_run.stderr, bad_case
                 )
+
+    def test_fragmented_tls_client_hello_and_strict_utm_section_validation(self) -> None:
+        import shutil
+        import socket
+        import threading
+
+        runner = _load_runner()
+
+        # 1) Build a real-structure TLS ClientHello handshake payload and fragment it across
+        #    4 separate TLS 0x16 records (splitting both the 4-byte handshake header and SNI).
+        def build_client_hello_handshake(hostname: str) -> bytes:
+            host_b = hostname.encode("ascii")
+            sni_entry = b"\x00" + len(host_b).to_bytes(2, "big") + host_b
+            sni_list = len(sni_entry).to_bytes(2, "big") + sni_entry
+            sni_ext = b"\x00\x00" + len(sni_list).to_bytes(2, "big") + sni_list
+            alpn_ext = b"\x00\x10\x00\x05\x00\x03\x02h2"
+            exts = sni_ext + alpn_ext
+            body = (
+                b"\x03\x03"
+                + (b"\x11" * 32)
+                + b"\x00"
+                + b"\x00\x02\x13\x01"
+                + b"\x01\x00"
+                + len(exts).to_bytes(2, "big")
+                + exts
+            )
+            return b"\x01" + len(body).to_bytes(3, "big") + body
+
+        def split_tls_records(hs_msg: bytes, cuts: tuple[int, ...]) -> bytes:
+            out = bytearray()
+            prev = 0
+            for cut in (*cuts, len(hs_msg)):
+                part = hs_msg[prev:cut]
+                out.extend(b"\x16\x03\x01" + len(part).to_bytes(2, "big") + part)
+                prev = cut
+            return bytes(out)
+
+        good_hs = build_client_hello_handshake("example.com")
+        frag_good = split_tls_records(good_hs, (2, 25, len(good_hs) - 11))
+        self.assertEqual(runner._extract_tls_sni(frag_good), "example.com")
+
+        bad_hs = build_client_hello_handshake("api.openai.com")
+        frag_bad = split_tls_records(bad_hs, (2, 25, len(bad_hs) - 12))
+        self.assertEqual(runner._extract_tls_sni(frag_bad), "api.openai.com")
+
+        received_up: list[bytes] = []
+        up_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        up_srv.bind(("127.0.0.1", 0))
+        up_srv.listen(4)
+        up_port = int(up_srv.getsockname()[1])
+
+        def accept_up():
+            while True:
+                try:
+                    conn, _ = up_srv.accept()
+                except OSError:
+                    break
+                buf = bytearray()
+                conn.settimeout(1.0)
+                with conn:
+                    while len(buf) < len(frag_good):
+                        try:
+                            chunk = conn.recv(4096)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    received_up.append(bytes(buf))
+                    with mock.patch.dict(os.environ, {}):
+                        try:
+                            conn.sendall(b"TLS-UPSTREAM-OK")
+                        except OSError:
+                            pass
+
+        threading.Thread(target=accept_up, daemon=True).start()
+        eg_proxy = runner._GuestEgressProxy(
+            bind_ip="127.0.0.1",
+            expected_guest_ip="127.0.0.1",
+            allowed_hosts=("example.com",),
+        )
+        try:
+            def fake_dial(hostname: str, port: int) -> socket.socket:
+                s = socket.create_connection(("127.0.0.1", up_port), timeout=3.0)
+                return eg_proxy._track(s)
+
+            with mock.patch.object(eg_proxy, "_dial_allowed_upstream", side_effect=fake_dial):
+                # Fragmented domain-fronted ClientHello (api.openai.com across 4 records) -> dropped!
+                with socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=3) as s:
+                    s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                    self.assertIn("200", s.recv(512).decode("latin-1", errors="replace"))
+                    s.sendall(frag_bad)
+                    s.settimeout(1.5)
+                    self.assertEqual(s.recv(64), b"")
+                self.assertEqual(len(received_up), 0)
+
+                # Fragmented allowlisted ClientHello (example.com across 4 records) -> forwarded intact!
+                with socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=3) as s:
+                    s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                    self.assertIn("200", s.recv(512).decode("latin-1", errors="replace"))
+                    s.sendall(frag_good)
+                    s.settimeout(3.0)
+                    echo = s.recv(64)
+                    self.assertEqual(echo, b"TLS-UPSTREAM-OK")
+                self.assertEqual(received_up, [frag_good])
+        finally:
+            eg_proxy.close()
+            up_srv.close()
+
+        # 2) Strict UTM schema validation rejects unknown top-level sections, legacy singular
+        #    SharedDirectory attachments, USB sharing, host PTY serials, and System paths.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            base_bundle = _write_valid_utm_template(root / "work", "LiveStageMacArena")
+            bad_mutations = [
+                (
+                    "unknown_top_section",
+                    lambda c: c.__setitem__(
+                        "CustomAttachments", [{"HostPath": "/Users/host/secret"}]
+                    ),
+                    "Unvalidated UTM config sections",
+                ),
+                (
+                    "legacy_singular_shared_directory",
+                    lambda c: c.__setitem__(
+                        "SharedDirectory", [{"DirectoryURL": "file:///Users/host"}]
+                    ),
+                    "SharedDirectory",
+                ),
+                (
+                    "usb_sharing_enabled",
+                    lambda c: c.__setitem__("Input", {"UsbSharing": True}),
+                    "USB sharing",
+                ),
+                (
+                    "ptty_serial",
+                    lambda c: c.__setitem__("Serial", [{"Mode": "Ptty"}]),
+                    "disallowed Mode",
+                ),
+                (
+                    "system_kernel_path",
+                    lambda c: c["System"].__setitem__("KernelPath", "/Users/host/vmlinuz"),
+                    "external host path",
+                ),
+            ]
+            for name, mut, pat in bad_mutations:
+                bdir = root / f"bad_{name}.utm"
+                shutil.copytree(base_bundle, bdir)
+                cfg = plistlib.loads((bdir / "config.plist").read_bytes())
+                cfg["Information"]["Name"] = f"bad_{name}"
+                mut(cfg)
+                (bdir / "config.plist").write_bytes(plistlib.dumps(cfg))
+                with self.assertRaisesRegex(ValueError, pat):
+                    runner.validate_utm_template(bdir)
