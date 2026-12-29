@@ -179,22 +179,30 @@ def check_trial(record, *, max_turns=60, timeout_s=1800):
     ):
         if type(record[field]) is not int or record[field] < 0:
             raise ValueError(f"Invalid integer field: {field}")
-    if record["turns"] > max_turns:
-        raise ValueError("Turn count exceeds configured turn budget")
-    if record["status"] == "timeout":
-        if record["score"] != 0:
-            raise ValueError("Timed-out trial cannot receive task credit")
-        if record["elapsed_ms"] <= 0:
-            raise ValueError("Elapsed duration out of range")
-    elif not 0 < record["elapsed_ms"] <= timeout_s * 1000:
+    if record["elapsed_ms"] <= 0:
         raise ValueError("Elapsed duration out of range")
+    over_turns = record["turns"] > max_turns
+    over_time = record["elapsed_ms"] > timeout_s * 1000
+    if record["status"] == "timeout" or over_time:
+        if (
+            record["status"] != "timeout"
+            or record["score"] != 0
+            or record["upstream_score"] != 0
+        ):
+            raise ValueError("Timed-out trial cannot claim completion or task credit")
+    if over_turns and (
+        record["score"] != 0
+        or record["upstream_score"] != 0
+        or record["status"] not in ("max_turns", "failed", "timeout")
+    ):
+        raise ValueError("Over-turn-budget trial cannot claim completion or task credit")
     if record["cache_read_tokens"] > record["input_tokens"]:
         raise ValueError("Cached tokens cannot exceed input tokens")
     if not isinstance(record["trace"], str) or not _HEX64.fullmatch(record["trace"]):
         raise ValueError("Missing 64-character SHA-256 trace digest")
 
 
-def reconcile_agent_evidence(agent_data, trial, *, timeout_s=1800):
+def reconcile_agent_evidence(agent_data, trial, *, max_turns=60, timeout_s=1800):
     """Reconcile authenticated agent_result.json fields with the recorded trial."""
     if not isinstance(agent_data, dict):
         raise ValueError("Agent evidence must be a JSON object")
@@ -227,13 +235,14 @@ def reconcile_agent_evidence(agent_data, trial, *, timeout_s=1800):
     timed_out_flag = agent_data.get("timed_out")
     if timed_out_flag is not None and not isinstance(timed_out_flag, bool):
         raise ValueError("Invalid timed_out flag in agent evidence")
-    over_budget = (
+    over_time = (
         agent_status == "timeout"
         or bool(timed_out_flag)
         or (rep_ms is not None and rep_ms > timeout_s * 1000)
         or trial["elapsed_ms"] > timeout_s * 1000
     )
-    if over_budget:
+    over_turns = trial["turns"] > max_turns
+    if over_time:
         if (
             trial["status"] != "timeout"
             or trial["score"] != 0
@@ -241,6 +250,15 @@ def reconcile_agent_evidence(agent_data, trial, *, timeout_s=1800):
         ):
             raise ValueError(
                 "Agent evidence records a timeout or over-budget run; trial cannot claim credit"
+            )
+    elif over_turns:
+        if (
+            trial["status"] not in ("max_turns", "failed", "timeout")
+            or trial["score"] != 0
+            or trial["upstream_score"] != 0
+        ):
+            raise ValueError(
+                "Agent evidence exceeds turn budget; trial cannot claim completion or credit"
             )
     elif trial["status"] != agent_status:
         raise ValueError("Trial status differs from agent evidence")
@@ -418,6 +436,7 @@ def pending(
         reconcile_agent_evidence(
             json.loads(agent_bytes),
             trial,
+            max_turns=saved_profile["max_turns"],
             timeout_s=saved_profile["timeout_s"],
         )
         if digest in seen_traces:

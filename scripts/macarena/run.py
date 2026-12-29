@@ -4,14 +4,18 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
+import http.server
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -292,15 +296,199 @@ def _paths_overlap(left: Path, right: Path) -> bool:
     return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
 
+class _TrialGateway:
+    """Loopback-only TCP/HTTP forwarder binding a trial solely to its guest VM and provider."""
+
+    def __init__(self, guest_ip: str, *, allow_cdp: bool, provider_url: str, api_key: str):
+        self._guest_ip = guest_ip
+        self._closed = False
+        self._lock = threading.Lock()
+        self._sockets: set[socket.socket] = set()
+        self._servers: list[http.server.ThreadingHTTPServer] = []
+        self.ssh_port = self._start_tcp_tunnel(guest_ip, 22)
+        self.http_port = self._start_tcp_tunnel(guest_ip, 5000)
+        self.cdp_port = self._start_tcp_tunnel(guest_ip, 9222) if allow_cdp else None
+        self.api_port: int | None = None
+        self.api_base_url: str | None = None
+        if provider_url:
+            self.api_port, self.api_base_url = self._start_provider_proxy(provider_url, api_key)
+
+    @property
+    def allowed_ports(self) -> tuple[int, ...]:
+        ports = [self.ssh_port, self.http_port]
+        if self.cdp_port is not None:
+            ports.append(self.cdp_port)
+        if self.api_port is not None:
+            ports.append(self.api_port)
+        return tuple(ports)
+
+    def _track(self, sock: socket.socket) -> socket.socket:
+        with self._lock:
+            if self._closed:
+                sock.close()
+                raise OSError("Gateway closed")
+            self._sockets.add(sock)
+        return sock
+
+    def _untrack(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._sockets.discard(sock)
+        with contextlib.suppress(OSError):
+            sock.close()
+
+    def _start_tcp_tunnel(self, target_host: str, target_port: int) -> int:
+        listener = self._track(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(32)
+        port = int(listener.getsockname()[1])
+
+        def pump(src: socket.socket, dst: socket.socket) -> None:
+            try:
+                while True:
+                    chunk = src.recv(16384)
+                    if not chunk:
+                        break
+                    dst.sendall(chunk)
+            except OSError:
+                pass
+            finally:
+                with contextlib.suppress(OSError):
+                    dst.shutdown(socket.SHUT_WR)
+
+        def handle_client(client: socket.socket) -> None:
+            upstream = None
+            try:
+                upstream = self._track(
+                    socket.create_connection((target_host, target_port), timeout=15.0)
+                )
+                t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
+                t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+                t1.start()
+                t2.start()
+                t1.join()
+                t2.join()
+            except OSError:
+                pass
+            finally:
+                if upstream is not None:
+                    self._untrack(upstream)
+                self._untrack(client)
+
+        def accept_loop() -> None:
+            while True:
+                try:
+                    client, _ = listener.accept()
+                    self._track(client)
+                except OSError:
+                    break
+                threading.Thread(target=handle_client, args=(client,), daemon=True).start()
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+        return port
+
+    def _start_provider_proxy(self, provider_url: str, api_key: str) -> tuple[int, str]:
+        parsed = urllib.parse.urlparse(provider_url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError(f"Invalid model provider URL: {provider_url!r}")
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/") or ""
+        use_tls = parsed.scheme == "https"
+        gateway = self
+
+        class ProxyHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def _forward(self) -> None:
+                req_path = self.path
+                if base_path and not (
+                    req_path == base_path
+                    or req_path.startswith(base_path + "/")
+                    or req_path.startswith(base_path + "?")
+                ):
+                    self.send_error(403, "Path outside configured provider base")
+                    return
+                length = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(length) if length > 0 else None
+                fwd_headers = {
+                    k: v
+                    for k, v in self.headers.items()
+                    if k.lower()
+                    not in ("host", "authorization", "connection", "transfer-encoding")
+                }
+                fwd_headers["Host"] = host if parsed.port is None else f"{host}:{port}"
+                fwd_headers["Connection"] = "close"
+                if api_key:
+                    fwd_headers["Authorization"] = f"Bearer {api_key}"
+                conn_cls = http.client.HTTPSConnection if use_tls else http.client.HTTPConnection
+                conn = conn_cls(host, port, timeout=300)
+                try:
+                    conn.request(self.command, req_path, body=body, headers=fwd_headers)
+                    if conn.sock is not None:
+                        gateway._track(conn.sock)
+                    resp = conn.getresponse()
+                    self.send_response_only(resp.status, resp.reason)
+                    for hk, hv in resp.getheaders():
+                        if hk.lower() in ("transfer-encoding", "connection"):
+                            continue
+                        self.send_header(hk, hv)
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.flush()
+                    while True:
+                        chunk = resp.read(4096)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except OSError:
+                    pass
+                finally:
+                    if conn.sock is not None:
+                        gateway._untrack(conn.sock)
+                    conn.close()
+
+            do_GET = _forward
+            do_POST = _forward
+            do_PUT = _forward
+            do_DELETE = _forward
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+        server.daemon_threads = True
+        self._track(server.socket)
+        self._servers.append(server)
+        listen_port = int(server.server_address[1])
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return listen_port, f"http://127.0.0.1:{listen_port}{base_path}"
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            socks = list(self._sockets)
+            self._sockets.clear()
+        for srv in self._servers:
+            with contextlib.suppress(Exception):
+                srv.shutdown()
+        for sock in socks:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+
+
 def build_seatbelt_policy(
     *,
     sandbox_dir: Path,
     allowed_roots: tuple[Path, ...],
     protected_roots: tuple[Path, ...],
     real_home: Path,
-    extra_tcp_ports: tuple[int, ...] = (),
+    allowed_localhost_ports: tuple[int, ...] = (),
 ) -> str:
-    """Build a default-deny macOS Seatbelt profile isolating filesystem, network and sessions."""
+    """Build a default-deny macOS Seatbelt profile isolating filesystem, IPC and network."""
     sbox = sandbox_dir.resolve()
     home = real_home.resolve()
     secret_dirs = tuple(
@@ -341,12 +529,13 @@ def build_seatbelt_policy(
     runtime_read_rules = "\n  ".join(f"(subpath {_sbpl_quote(p)})" for p in unique_runtime)
     deny_final_rules = "\n  ".join(f"(subpath {_sbpl_quote(p)})" for p in forbidden)
 
-    ports = sorted({22, 443, 5000, 9222, *(p for p in extra_tcp_ports if 1 <= int(p) <= 65535)})
-    tcp_rules = "\n  ".join(f'(remote tcp "*:{port}")' for port in ports)
+    ports = sorted({int(p) for p in allowed_localhost_ports if 1 <= int(p) <= 65535})
+    port_rules = "".join(f'\n  (remote tcp "localhost:{port}")' for port in ports)
 
     # True default-deny Seatbelt profile: blocks host AppleEvents/osascript, host app launch,
     # unlisted Mach services, session detachment (setpgid=82, setsid=147), writes outside sbox,
-    # reads outside system/runtime roots, and outbound network outside guest/API ports.
+    # reads outside system/runtime roots, and ALL network traffic except the runner's per-trial
+    # loopback forwarder ports (no blanket localhost:* and no wildcard external TCP).
     return (
         "(version 1)\n"
         "(deny default)\n"
@@ -369,8 +558,7 @@ def build_seatbelt_policy(
         '  (global-name "com.apple.system.opendirectoryd.libinfo")\n'
         '  (global-name "com.apple.trustd")\n'
         '  (global-name "com.apple.trustd.agent")\n'
-        '  (global-name "com.apple.SecurityServer")\n'
-        '  (global-name "com.apple.dnssd.service"))\n'
+        '  (global-name "com.apple.SecurityServer"))\n'
         "(allow file-ioctl\n"
         '  (literal "/dev/null")\n'
         '  (literal "/dev/zero")\n'
@@ -387,16 +575,12 @@ def build_seatbelt_policy(
         f"  {sys_read_rules}\n"
         f"  {runtime_read_rules})\n"
         f"(deny file-read*\n  {deny_final_rules})\n"
-        '(allow network-bind (local ip "localhost:*"))\n'
-        "(allow network-outbound\n"
-        '  (remote unix-socket (path-literal "/private/var/run/mDNSResponder"))\n'
-        f"  (remote unix-socket (subpath {_sbpl_quote(sbox)}))\n"
-        '  (remote ip "localhost:*")\n'
-        f"  {tcp_rules})\n"
+        f"(allow network-bind\n  (local unix-socket (subpath {_sbpl_quote(sbox)})))\n"
+        f"(allow network-outbound\n  (remote unix-socket (subpath {_sbpl_quote(sbox)})){port_rules})\n"
     )
 
 
-def _valid_structured_output(data: dict, *, max_turns: int, returncode: int) -> bool:
+def _valid_structured_output(data: dict, *, returncode: int) -> bool:
     """Return True if adapter output is a complete valid record usable verbatim."""
     status = data.get("status")
     effective_status = "completed" if status is None or status == "" else status
@@ -408,10 +592,9 @@ def _valid_structured_output(data: dict, *, max_turns: int, returncode: int) -> 
         val = data.get(key)
         if val is not None and (type(val) is not int or val < 0):
             return False
-    turns = data.get("turns") or 0
     in_tok = data.get("input_tokens") or 0
     ca_tok = data.get("cache_read_tokens") or 0
-    if turns > max_turns or ca_tok > in_tok:
+    if ca_tok > in_tok:
         return False
     rep_ms = data.get("elapsed_ms")
     if rep_ms is not None and (type(rep_ms) is not int or rep_ms <= 0):
@@ -435,7 +618,7 @@ def invoke_adapter(
     protected_roots: tuple[Path, ...],
     adapter_roots: tuple[Path, ...] = (),
 ) -> dict:
-    """Invoke an external product adapter inside an OS-enforced filesystem sandbox."""
+    """Invoke an external product adapter inside an OS-enforced filesystem & network sandbox."""
     if not SANDBOX_EXEC.is_file() or not os.access(SANDBOX_EXEC, os.X_OK):
         raise InfraBootstrapError(
             f"MacArena live execution requires macOS Seatbelt ({SANDBOX_EXEC}) to isolate adapters"
@@ -453,14 +636,12 @@ def invoke_adapter(
     max_turns = profile["max_turns"]
     timeout_s = profile["timeout_s"]
 
-    extra_ports: tuple[int, ...] = ()
-    base_url = os.environ.get("LIVESTAGE_MODEL_BASE_URL") or ""
-    if base_url:
-        parsed_url = urllib.parse.urlparse(base_url)
-        if parsed_url.port:
-            extra_ports = (parsed_url.port,)
-        elif parsed_url.scheme == "http":
-            extra_ports = (80,)
+    raw_api_key = (
+        os.environ.get("LIVESTAGE_MODEL_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    )
+    provider_url = os.environ.get("LIVESTAGE_MODEL_BASE_URL") or (
+        "https://api.deepseek.com/v1" if raw_api_key else ""
+    )
 
     request_copy = trace_dir / "adapter_request.json"
     output_file = trace_dir / "agent_result.json"
@@ -468,107 +649,122 @@ def invoke_adapter(
     grace_s = min(5, max(1, timeout_s // 20))
     trial_token = uuid.uuid4().hex
 
-    with (
-        tempfile.TemporaryDirectory(prefix="livestage-macarena-sbox-") as raw_sbox,
-        tempfile.TemporaryDirectory(prefix="livestage-macarena-pol-") as raw_pol,
-    ):
-        sbox = Path(raw_sbox).resolve()
-        pol_dir = Path(raw_pol).resolve()
-        sbox_home = sbox / "home"
-        sbox_tmp = sbox / "tmp"
-        sbox_cwd = sbox / "cwd"
-        sbox_home.mkdir()
-        sbox_tmp.mkdir()
-        sbox_cwd.mkdir()
+    gateway = _TrialGateway(
+        guest_ip,
+        allow_cdp=bool(guest_cdp),
+        provider_url=provider_url,
+        api_key=raw_api_key,
+    )
+    try:
+        with (
+            tempfile.TemporaryDirectory(prefix="livestage-macarena-sbox-") as raw_sbox,
+            tempfile.TemporaryDirectory(prefix="livestage-macarena-pol-") as raw_pol,
+        ):
+            sbox = Path(raw_sbox).resolve()
+            pol_dir = Path(raw_pol).resolve()
+            sbox_home = sbox / "home"
+            sbox_tmp = sbox / "tmp"
+            sbox_cwd = sbox / "cwd"
+            sbox_home.mkdir()
+            sbox_tmp.mkdir()
+            sbox_cwd.mkdir()
 
-        staged_key = sbox / "guest_key"
-        staged_key.write_bytes(guest_key.read_bytes())
-        staged_key.chmod(0o600)
-        staged_req = sbox / "request.json"
-        staged_out = sbox / "result.json"
+            staged_key = sbox / "guest_key"
+            staged_key.write_bytes(guest_key.read_bytes())
+            staged_key.chmod(0o600)
+            staged_req = sbox / "request.json"
+            staged_out = sbox / "result.json"
 
-        req_payload = (
-            json.dumps(
-                dict(
-                    product=product,
-                    product_name=product_meta["name"],
-                    product_revision=product_meta["revision"],
-                    product_repository=product_meta.get("repository"),
-                    task_id=task_id,
-                    instruction=instruction,
-                    guest_ip=guest_ip,
-                    guest_user="admin",
-                    guest_ssh_key=str(staged_key),
-                    guest_cdp_url=guest_cdp or None,
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    max_turns=max_turns,
-                    timeout_s=timeout_s,
-                    output_path=str(staged_out),
-                ),
-                indent=2,
-                ensure_ascii=False,
+            req_payload = (
+                json.dumps(
+                    dict(
+                        product=product,
+                        product_name=product_meta["name"],
+                        product_revision=product_meta["revision"],
+                        product_repository=product_meta.get("repository"),
+                        task_id=task_id,
+                        instruction=instruction,
+                        guest_ip="127.0.0.1",
+                        guest_ssh_port=gateway.ssh_port,
+                        guest_server_url=f"http://127.0.0.1:{gateway.http_port}",
+                        guest_user="admin",
+                        guest_ssh_key=str(staged_key),
+                        guest_cdp_url=(
+                            f"http://127.0.0.1:{gateway.cdp_port}" if gateway.cdp_port else None
+                        ),
+                        model=model,
+                        reasoning_effort=reasoning_effort,
+                        max_turns=max_turns,
+                        timeout_s=timeout_s,
+                        output_path=str(staged_out),
+                    ),
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n"
             )
-            + "\n"
-        )
-        staged_req.write_text(req_payload, encoding="utf-8")
-        request_copy.write_text(req_payload, encoding="utf-8")
+            staged_req.write_text(req_payload, encoding="utf-8")
+            request_copy.write_text(req_payload, encoding="utf-8")
 
-        policy_text = build_seatbelt_policy(
-            sandbox_dir=sbox,
-            allowed_roots=allowed_roots,
-            protected_roots=(*protected_roots, pol_dir, ROOT),
-            real_home=real_home,
-            extra_tcp_ports=extra_ports,
-        )
-        policy_file = pol_dir / "adapter.sb"
-        policy_file.write_text(policy_text, encoding="utf-8")
-
-        env = {
-            "HOME": str(sbox_home),
-            "TMPDIR": str(sbox_tmp),
-            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            "LANG": "en_US.UTF-8",
-            "LIVESTAGE_ADAPTER_REQUEST": str(staged_req),
-            "LIVESTAGE_ADAPTER_OUTPUT": str(staged_out),
-            "LIVESTAGE_TRIAL_TOKEN": trial_token,
-        }
-        for key in ("LIVESTAGE_MODEL_API_KEY", "LIVESTAGE_MODEL_BASE_URL", "OPENAI_API_KEY"):
-            if os.environ.get(key):
-                env[key] = os.environ[key]
-
-        started = time.monotonic()
-        timed_out = False
-        returncode = None
-        with log_file.open("wb") as log_handle:
-            proc = subprocess.Popen(
-                [
-                    str(SANDBOX_EXEC),
-                    "-f",
-                    str(policy_file),
-                    exec_path,
-                    str(staged_req),
-                    str(staged_out),
-                ],
-                cwd=sbox_cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
+            policy_text = build_seatbelt_policy(
+                sandbox_dir=sbox,
+                allowed_roots=allowed_roots,
+                protected_roots=(*protected_roots, pol_dir, ROOT),
+                real_home=real_home,
+                allowed_localhost_ports=gateway.allowed_ports,
             )
-            try:
-                returncode = proc.wait(timeout=timeout_s + grace_s)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _terminate_process_group(proc.pid, proc, trial_token)
-            finally:
-                _terminate_process_group(proc.pid, proc, trial_token)
-        wall_ms = max(1, round((time.monotonic() - started) * 1000))
+            policy_file = pol_dir / "adapter.sb"
+            policy_file.write_text(policy_text, encoding="utf-8")
 
-        staged_bytes = None
-        if staged_out.is_file() and not staged_out.is_symlink():
-            staged_bytes = staged_out.read_bytes()
+            env = {
+                "HOME": str(sbox_home),
+                "TMPDIR": str(sbox_tmp),
+                "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+                "LANG": "en_US.UTF-8",
+                "LIVESTAGE_ADAPTER_REQUEST": str(staged_req),
+                "LIVESTAGE_ADAPTER_OUTPUT": str(staged_out),
+                "LIVESTAGE_TRIAL_TOKEN": trial_token,
+            }
+            if gateway.api_base_url:
+                env["LIVESTAGE_MODEL_BASE_URL"] = gateway.api_base_url
+                env["OPENAI_BASE_URL"] = gateway.api_base_url
+                env["LIVESTAGE_MODEL_API_KEY"] = "livestage-sandbox-proxy"
+                env["OPENAI_API_KEY"] = "livestage-sandbox-proxy"
+
+            started = time.monotonic()
+            timed_out = False
+            returncode = None
+            with log_file.open("wb") as log_handle:
+                proc = subprocess.Popen(
+                    [
+                        str(SANDBOX_EXEC),
+                        "-f",
+                        str(policy_file),
+                        exec_path,
+                        str(staged_req),
+                        str(staged_out),
+                    ],
+                    cwd=sbox_cwd,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                try:
+                    returncode = proc.wait(timeout=timeout_s + grace_s)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    _terminate_process_group(proc.pid, proc, trial_token)
+                finally:
+                    _terminate_process_group(proc.pid, proc, trial_token)
+            wall_ms = max(1, round((time.monotonic() - started) * 1000))
+
+            staged_bytes = None
+            if staged_out.is_file() and not staged_out.is_symlink():
+                staged_bytes = staged_out.read_bytes()
+    finally:
+        gateway.close()
 
     decoded_dict: dict | None = None
     if staged_bytes is not None:
@@ -582,8 +778,10 @@ def invoke_adapter(
         elapsed_ms = max(wall_ms, timeout_s * 1000 + 1)
         in_tok = _nonneg_int(salvaged.get("input_tokens"))
         timeout_payload = dict(
+            task_id=task_id,
+            trial_token=trial_token,
             status="timeout",
-            turns=_nonneg_int(salvaged.get("turns"), cap=max_turns),
+            turns=_nonneg_int(salvaged.get("turns")),
             actions=_nonneg_int(salvaged.get("actions")),
             elapsed_ms=elapsed_ms,
             input_tokens=in_tok,
@@ -596,12 +794,15 @@ def invoke_adapter(
         )
         return {**timeout_payload, "timed_out": True}
 
-    # Only an explicit pre-action bootstrap/provider failure (0 turns, 0 actions) is retryable.
+    # Only an explicit pre-action bootstrap/provider failure with exact integer zero
+    # turns and actions is eligible for retry.
     if (
         decoded_dict is not None
         and decoded_dict.get("status") == "infra_failed"
-        and _nonneg_int(decoded_dict.get("turns")) == 0
-        and _nonneg_int(decoded_dict.get("actions")) == 0
+        and type(decoded_dict.get("turns")) is int
+        and decoded_dict.get("turns") == 0
+        and type(decoded_dict.get("actions")) is int
+        and decoded_dict.get("actions") == 0
     ):
         reason = str(
             decoded_dict.get("error") or _read_bounded_tail(log_file) or "bootstrap failure"
@@ -613,30 +814,38 @@ def invoke_adapter(
         and decoded_dict is not None
         and _valid_structured_output(
             decoded_dict,
-            max_turns=max_turns,
             returncode=0 if returncode is None else returncode,
         )
     ):
         output_file.write_bytes(staged_bytes)
         reported_ms = decoded_dict.get("elapsed_ms")
         actual_ms = max(wall_ms, reported_ms) if reported_ms is not None else wall_ms
-        over_budget = (
+        over_time = (
             actual_ms > timeout_s * 1000
             or decoded_dict.get("status") == "timeout"
             or bool(decoded_dict.get("timed_out"))
         )
-        return {**decoded_dict, "elapsed_ms": actual_ms, "timed_out": over_budget}
+        over_turns = int(decoded_dict.get("turns") or 0) > max_turns
+        return {
+            **decoded_dict,
+            "elapsed_ms": actual_ms,
+            "timed_out": over_time,
+            "over_turns": over_turns,
+        }
 
     # Any other crash, nonzero exit, or missing/malformed result during an established trial
-    # is preserved as a terminal failed (or timed-out) product attempt, never infra_failed.
+    # is preserved as a terminal zero-credit failed (or timed-out) attempt, never infra_failed.
     in_tok = _nonneg_int(salvaged.get("input_tokens"))
     actual_ms = max(wall_ms, _nonneg_int(salvaged.get("elapsed_ms")))
-    over_budget = actual_ms > timeout_s * 1000
+    over_time = actual_ms > timeout_s * 1000
+    turns_val = _nonneg_int(salvaged.get("turns"))
     crash_payload = dict(
-        status="timeout" if over_budget else "failed",
+        task_id=task_id,
+        trial_token=trial_token,
+        status="timeout" if over_time else "failed",
         exit_code=returncode,
         error=_read_bounded_tail(log_file),
-        turns=_nonneg_int(salvaged.get("turns"), cap=max_turns),
+        turns=turns_val,
         actions=_nonneg_int(salvaged.get("actions")),
         elapsed_ms=actual_ms,
         input_tokens=in_tok,
@@ -647,7 +856,12 @@ def invoke_adapter(
         json.dumps(crash_payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    return {**crash_payload, "timed_out": over_budget}
+    return {
+        **crash_payload,
+        "timed_out": over_time,
+        "over_turns": turns_val > max_turns,
+        "crashed": True,
+    }
 
 
 def utmctl(*args: str) -> str:
@@ -814,11 +1028,24 @@ def run_single_trial(
 
         (trace_dir / "final.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
 
-        over_budget = bool(agent_out.get("timed_out"))
-        if over_budget:
+        over_time = bool(agent_out.get("timed_out"))
+        over_turns = bool(agent_out.get("over_turns")) or (
+            int(agent_out.get("turns") or 0) > max_turns
+        )
+        crashed = bool(agent_out.get("crashed"))
+        if over_time:
             up_score = 0
             ver_score = 0
             status = "timeout"
+        elif over_turns:
+            up_score = 0
+            ver_score = 0
+            raw_st = str(agent_out.get("status") or "")
+            status = raw_st if raw_st in ("max_turns", "failed") else "max_turns"
+        elif crashed:
+            up_score = 0
+            ver_score = 0
+            status = "failed"
         else:
             raw_wait = task_def.get("before_grading_delay_seconds")
             wait_s = float(5 if raw_wait is None else raw_wait)

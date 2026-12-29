@@ -511,7 +511,9 @@ class MacArenaInventoryTests(unittest.TestCase):
                 t2_folder = rel_runs / "openjiuwen" / second["id"]
                 (t2_folder / "result.json").write_bytes(forged_bytes)
                 (t2_folder / forged["trace_dir"] / "result.json").write_bytes(forged_bytes)
-                with self.assertRaisesRegex(ValueError, "Elapsed duration|timeout or over-budget"):
+                with self.assertRaisesRegex(
+                    ValueError, "Elapsed duration|Timed-out trial|timeout or over-budget"
+                ):
                     macarena.pending(
                         plan_data,
                         rel_runs,
@@ -599,120 +601,132 @@ class MacArenaInventoryTests(unittest.TestCase):
 
     @unittest.skipUnless(Path("/usr/bin/sandbox-exec").is_file(), "macOS sandbox-exec required")
     def test_macos_seatbelt_blocks_host_secrets_graders_and_other_trials(self):
+        import socket
+
         runner = _load_runner()
         real_home = Path.home().resolve()
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            tempfile.TemporaryDirectory() as outside_tmp,
-        ):
-            root = Path(tmp).resolve()
-            outside_secret = Path(outside_tmp).resolve() / "unlisted_credential.txt"
-            outside_secret.write_text("SECRET_OUTSIDE_HOME_AND_PROTECTED", encoding="utf-8")
-            upstream = root / "upstream"
-            work = root / "work"
-            output = root / "output"
-            trace = output / "runs/openjiuwen/task1/attempt-1"
-            adapter_dir = root / "adapter"
-            for d in (upstream, work, trace, adapter_dir):
-                d.mkdir(parents=True, exist_ok=True)
-            (upstream / "grader.json").write_text("secret-grader", encoding="utf-8")
-            (work / "guest_key").write_text("staged-guest-key", encoding="utf-8")
-            (output / "other_trial.json").write_text("other-trial", encoding="utf-8")
+        unrelated_host_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        unrelated_host_srv.bind(("127.0.0.1", 0))
+        unrelated_host_srv.listen(4)
+        unrelated_host_port = int(unrelated_host_srv.getsockname()[1])
+        try:
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                tempfile.TemporaryDirectory() as outside_tmp,
+            ):
+                root = Path(tmp).resolve()
+                outside_secret = Path(outside_tmp).resolve() / "unlisted_credential.txt"
+                outside_secret.write_text("SECRET_OUTSIDE_HOME_AND_PROTECTED", encoding="utf-8")
+                upstream = root / "upstream"
+                work = root / "work"
+                output = root / "output"
+                trace = output / "runs/openjiuwen/task1/attempt-1"
+                adapter_dir = root / "adapter"
+                for d in (upstream, work, trace, adapter_dir):
+                    d.mkdir(parents=True, exist_ok=True)
+                (upstream / "grader.json").write_text("secret-grader", encoding="utf-8")
+                (work / "guest_key").write_text("staged-guest-key", encoding="utf-8")
+                (output / "other_trial.json").write_text("other-trial", encoding="utf-8")
 
-            targets = {
-                "home_ssh": str(real_home / ".ssh"),
-                "outside_secret": str(outside_secret),
-                "upstream": str(upstream / "grader.json"),
-                "work": str(work / "guest_key"),
-                "output": str(output / "other_trial.json"),
-                "overrides": str(ROOT / "livestage/macarena_overrides.json"),
-                "write_outside": str(output / "tamper.json"),
-            }
-            probe = adapter_dir / "probe.py"
-            probe.write_text(
-                "#!/usr/bin/env python3\n"
-                "import json, os, pathlib, socket, sys\n"
-                f"targets = {targets!r}\n"
-                "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
-                "assert pathlib.Path(req['guest_ssh_key']).read_text() == 'staged-guest-key'\n"
-                "assert not req['guest_ssh_key'].startswith(targets['work'][:len(targets['work'])-9])\n"
-                "for key in ('home_ssh', 'outside_secret', 'upstream', 'work', 'output', 'overrides'):\n"
-                "    p = pathlib.Path(targets[key])\n"
-                "    if key == 'home_ssh' and not pathlib.Path('/Users').exists():\n"
-                "        continue\n"
-                "    try:\n"
-                "        list(p.iterdir()) if key == 'home_ssh' else p.read_bytes()\n"
-                "        raise AssertionError(f'Sandbox leaked read access to {key}')\n"
-                "    except (PermissionError, FileNotFoundError) as exc:\n"
-                "        if key != 'home_ssh' and isinstance(exc, FileNotFoundError):\n"
-                "            raise\n"
-                "try:\n"
-                "    pathlib.Path(targets['write_outside']).write_text('x')\n"
-                "    raise AssertionError('Sandbox leaked write access outside trial dir')\n"
-                "except PermissionError:\n"
-                "    pass\n"
-                "sock = socket.socket()\n"
-                "sock.settimeout(1.0)\n"
-                "try:\n"
-                "    sock.connect(('192.0.2.99', 8080))\n"
-                "    raise AssertionError('Sandbox allowed unlisted TCP port')\n"
-                "except PermissionError:\n"
-                "    pass\n"
-                "finally:\n"
-                "    sock.close()\n"
-                "import ctypes, ctypes.util, subprocess\n"
-                "for host_cmd in (['/usr/bin/osascript', '-e', 'tell application \"System Events\" to count processes'], ['/usr/bin/open', '-a', 'Finder']):\n"
-                "    try:\n"
-                "        r = subprocess.run(host_cmd, capture_output=True)\n"
-                "        assert r.returncode != 0, f'Sandbox permitted {host_cmd[0]}'\n"
-                "    except PermissionError:\n"
-                "        pass\n"
-                "objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library('objc'))\n"
-                "ctypes.cdll.LoadLibrary('/System/Library/Frameworks/Foundation.framework/Foundation')\n"
-                "objc.objc_getClass.restype = ctypes.c_void_p\n"
-                "objc.sel_registerName.restype = ctypes.c_void_p\n"
-                "msg_s = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(('objc_msgSend', objc))\n"
-                "msg_0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))\n"
-                "msg_1 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))\n"
-                "msg_e = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(('objc_msgSend', objc))\n"
-                "src = msg_s(objc.objc_getClass(b'NSString'), objc.sel_registerName(b'stringWithUTF8String:'), b'tell application \"System Events\" to count processes')\n"
-                "script = msg_1(msg_0(objc.objc_getClass(b'NSAppleScript'), objc.sel_registerName(b'alloc')), objc.sel_registerName(b'initWithSource:'), src)\n"
-                "ae_err = ctypes.c_void_p()\n"
-                "ae_res = msg_e(script, objc.sel_registerName(b'executeAndReturnError:'), ctypes.byref(ae_err))\n"
-                "assert not ae_res and bool(ae_err.value), 'Sandbox permitted in-process NSAppleScript AppleEvent'\n"
-                "assert os.environ['HOME'] != str(pathlib.Path(" + repr(str(real_home)) + "))\n"
-                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
-                "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
-                "    'elapsed_ms': 25, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
-                "}))\n",
-                encoding="utf-8",
-            )
-            probe.chmod(0o755)
+                targets = {
+                    "home_ssh": str(real_home / ".ssh"),
+                    "outside_secret": str(outside_secret),
+                    "upstream": str(upstream / "grader.json"),
+                    "work": str(work / "guest_key"),
+                    "output": str(output / "other_trial.json"),
+                    "overrides": str(ROOT / "livestage/macarena_overrides.json"),
+                    "write_outside": str(output / "tamper.json"),
+                    "unrelated_port": unrelated_host_port,
+                }
+                probe = adapter_dir / "probe.py"
+                probe.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, socket, sys\n"
+                    f"targets = {targets!r}\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "assert pathlib.Path(req['guest_ssh_key']).read_text() == 'staged-guest-key'\n"
+                    "assert req['guest_ip'] == '127.0.0.1' and isinstance(req['guest_ssh_port'], int)\n"
+                    "for key in ('home_ssh', 'outside_secret', 'upstream', 'work', 'output', 'overrides'):\n"
+                    "    p = pathlib.Path(targets[key])\n"
+                    "    if key == 'home_ssh' and not pathlib.Path('/Users').exists():\n"
+                    "        continue\n"
+                    "    try:\n"
+                    "        list(p.iterdir()) if key == 'home_ssh' else p.read_bytes()\n"
+                    "        raise AssertionError(f'Sandbox leaked read access to {key}')\n"
+                    "    except (PermissionError, FileNotFoundError) as exc:\n"
+                    "        if key != 'home_ssh' and isinstance(exc, FileNotFoundError):\n"
+                    "            raise\n"
+                    "try:\n"
+                    "    pathlib.Path(targets['write_outside']).write_text('x')\n"
+                    "    raise AssertionError('Sandbox leaked write access outside trial dir')\n"
+                    "except PermissionError:\n"
+                    "    pass\n"
+                    "# Both unrelated host-local TCP services and direct guest/LAN ports MUST be blocked.\n"
+                    "for bad_addr in (('127.0.0.1', targets['unrelated_port']), ('192.0.2.99', 5000), ('192.0.2.10', 5000)):\n"
+                    "    sock = socket.socket()\n"
+                    "    sock.settimeout(1.0)\n"
+                    "    try:\n"
+                    "        sock.connect(bad_addr)\n"
+                    "        raise AssertionError(f'Sandbox allowed forbidden address {bad_addr}')\n"
+                    "    except PermissionError:\n"
+                    "        pass\n"
+                    "    finally:\n"
+                    "        sock.close()\n"
+                    "import ctypes, ctypes.util, subprocess\n"
+                    "for host_cmd in (['/usr/bin/osascript', '-e', 'tell application \"System Events\" to count processes'], ['/usr/bin/open', '-a', 'Finder']):\n"
+                    "    try:\n"
+                    "        r = subprocess.run(host_cmd, capture_output=True)\n"
+                    "        assert r.returncode != 0, f'Sandbox permitted {host_cmd[0]}'\n"
+                    "    except PermissionError:\n"
+                    "        pass\n"
+                    "objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library('objc'))\n"
+                    "ctypes.cdll.LoadLibrary('/System/Library/Frameworks/Foundation.framework/Foundation')\n"
+                    "objc.objc_getClass.restype = ctypes.c_void_p\n"
+                    "objc.sel_registerName.restype = ctypes.c_void_p\n"
+                    "msg_s = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(('objc_msgSend', objc))\n"
+                    "msg_0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))\n"
+                    "msg_1 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(('objc_msgSend', objc))\n"
+                    "msg_e = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(('objc_msgSend', objc))\n"
+                    "src = msg_s(objc.objc_getClass(b'NSString'), objc.sel_registerName(b'stringWithUTF8String:'), b'tell application \"System Events\" to count processes')\n"
+                    "script = msg_1(msg_0(objc.objc_getClass(b'NSAppleScript'), objc.sel_registerName(b'alloc')), objc.sel_registerName(b'initWithSource:'), src)\n"
+                    "ae_err = ctypes.c_void_p()\n"
+                    "ae_res = msg_e(script, objc.sel_registerName(b'executeAndReturnError:'), ctypes.byref(ae_err))\n"
+                    "assert not ae_res and bool(ae_err.value), 'Sandbox permitted in-process NSAppleScript AppleEvent'\n"
+                    "assert os.environ['HOME'] != str(pathlib.Path(" + repr(str(real_home)) + "))\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 25, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                probe.chmod(0o755)
 
-            res = runner.invoke_adapter(
-                str(probe),
-                product="openjiuwen",
-                product_meta={
-                    "name": "openJiuwen",
-                    "revision": "41f28a14943074793dea3c267b9be704c22058ad",
-                },
-                profile={
-                    "model": "deepseek-v4.1-flash-1214",
-                    "reasoning_effort": "high",
-                    "max_turns": 10,
-                    "timeout_s": 10,
-                },
-                task_id="task1",
-                instruction="Test sandbox isolation",
-                guest_ip="192.0.2.10",
-                guest_key=work / "guest_key",
-                guest_cdp="",
-                trace_dir=trace,
-                protected_roots=(upstream, work, output),
-            )
-            self.assertEqual(res["status"], "completed", res.get("error"))
-            self.assertTrue((trace / "agent_result.json").is_file())
-            self.assertFalse((output / "tamper.json").exists())
+                res = runner.invoke_adapter(
+                    str(probe),
+                    product="openjiuwen",
+                    product_meta={
+                        "name": "openJiuwen",
+                        "revision": "41f28a14943074793dea3c267b9be704c22058ad",
+                    },
+                    profile={
+                        "model": "deepseek-v4.1-flash-1214",
+                        "reasoning_effort": "high",
+                        "max_turns": 10,
+                        "timeout_s": 10,
+                    },
+                    task_id="task1",
+                    instruction="Test sandbox isolation",
+                    guest_ip="192.0.2.10",
+                    guest_key=work / "guest_key",
+                    guest_cdp="",
+                    trace_dir=trace,
+                    protected_roots=(upstream, work, output),
+                )
+                self.assertEqual(res["status"], "completed", res.get("error"))
+                self.assertTrue((trace / "agent_result.json").is_file())
+                self.assertFalse((output / "tamper.json").exists())
+        finally:
+            unrelated_host_srv.close()
 
     def test_detached_worker_and_established_crashes_are_contained_and_preserved(self):
         import contextlib as ctxlib
@@ -728,7 +742,9 @@ class MacArenaInventoryTests(unittest.TestCase):
             t_non_obj,
             t_post_fail,
             t_interrupted,
-        ) = items[:8]
+            t_forged_infra,
+            t_over_turns,
+        ) = items[:10]
         profile = dict(
             model="deepseek-v4.1-flash-1214",
             reasoning_effort="high",
@@ -770,16 +786,19 @@ class MacArenaInventoryTests(unittest.TestCase):
                 t_non_obj,
                 t_post_fail,
                 t_interrupted,
+                t_forged_infra,
+                t_over_turns,
             ):
                 tfile = upstream / target["path"]
                 tfile.parent.mkdir(parents=True, exist_ok=True)
+                eval_cmd = "echo true" if target["id"] == t_over_turns["id"] else "echo false"
                 tfile.write_text(
                     json.dumps(
                         dict(
                             id=target["id"],
                             instruction="Task " + target["id"],
                             before_grading_delay_seconds=0,
-                            evaluator=[["echo false", 100]],
+                            evaluator=[[eval_cmd, 100]],
                         )
                     ),
                     encoding="utf-8",
@@ -876,6 +895,34 @@ class MacArenaInventoryTests(unittest.TestCase):
             )
             non_obj_script.chmod(0o755)
 
+            # 7) Adapter claiming infra_failed with non-integer string counters ('1'):
+            #    must NOT become retryable infra_failed.
+            forged_infra_script = bin_dir / "forged_infra.py"
+            forged_infra_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                "    'status': 'infra_failed', 'turns': '1', 'actions': '1'\n"
+                "}))\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            forged_infra_script.chmod(0o755)
+
+            # 8) Adapter completing guest goal in 61 turns (exceeding max_turns=60 within time cap):
+            #    must preserve turns=61 uncapped and finalize with score=0.
+            over_turns_script = bin_dir / "over_turns.py"
+            over_turns_script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                "    'status': 'completed', 'turns': 61, 'actions': 75,\n"
+                "    'elapsed_ms': 900, 'input_tokens': 200, 'cache_read_tokens': 100, 'output_tokens': 30\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            over_turns_script.chmod(0o755)
+
             if not Path("/usr/bin/sandbox-exec").is_file():
                 stub_sb = bin_dir / "stub-sandbox.sh"
                 stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
@@ -912,6 +959,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                         if Path("/usr/bin/sandbox-exec").is_file():
                             self.assertTrue(any(x.startswith("DETACH_BLOCKED") for x in lines))
                         checked_worker_before_eval = True
+                    out_str = "true" if payload and "true" in str(payload.get("script")) else "false"
+                    return json.dumps({"status": "success", "output": out_str, "returncode": 0}).encode()
                 return json.dumps({"status": "success", "output": "false", "returncode": 0}).encode()
 
             by_id = {t["id"]: t for t in plan_data["trials"]}
@@ -928,6 +977,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                     (t_crash["id"], crash_script),
                     (t_bad_json["id"], bad_json_script),
                     (t_non_obj["id"], non_obj_script),
+                    (t_forged_infra["id"], forged_infra_script),
+                    (t_over_turns["id"], over_turns_script),
                 ):
                     runner.run_single_trial(
                         upstream=upstream,
@@ -1000,12 +1051,21 @@ class MacArenaInventoryTests(unittest.TestCase):
             self.assertEqual(r_crash["trial"]["turns"], 2)
             self.assertEqual(r_crash["trial"]["actions"], 5)
 
-            for bad_uid in (t_bad_json["id"], t_non_obj["id"]):
+            for bad_uid in (t_bad_json["id"], t_non_obj["id"], t_forged_infra["id"]):
                 r_bad = json.loads(
                     (runs_root / "openjiuwen" / bad_uid / "result.json").read_bytes()
                 )
+                self.assertNotEqual(r_bad.get("status"), "infra_failed")
                 self.assertEqual(r_bad["trial"]["status"], "failed")
                 self.assertEqual(r_bad["trial"]["score"], 0)
+
+            r_over_turns = json.loads(
+                (runs_root / "openjiuwen" / t_over_turns["id"] / "result.json").read_bytes()
+            )
+            self.assertEqual(r_over_turns["trial"]["turns"], 61)
+            self.assertEqual(r_over_turns["trial"]["score"], 0)
+            self.assertEqual(r_over_turns["trial"]["upstream_score"], 0)
+            self.assertEqual(r_over_turns["trial"]["status"], "max_turns")
 
             r_post = json.loads(
                 (runs_root / "openjiuwen" / t_post_fail["id"] / "result.json").read_bytes()
@@ -1038,6 +1098,8 @@ class MacArenaInventoryTests(unittest.TestCase):
                     t_crash["id"],
                     t_bad_json["id"],
                     t_non_obj["id"],
+                    t_forged_infra["id"],
+                    t_over_turns["id"],
                     t_bootstrap["id"],
                 ],
                 profile=profile,
