@@ -922,6 +922,7 @@ def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> 
         "chown -R root:wheel /var/root/.ssh\n"
         "chmod 700 /var/root/.ssh\n"
         "chmod 600 /var/root/.ssh/authorized_keys\n"
+        "rm -f /etc/ssh/sshd_config.d/00-livestage-revoke-admin.conf\n"
         "if [ ! -f /etc/ssh/sshd_config.d/99-livestage-grader.conf ]; then\n"
         "  printf 'PermitRootLogin prohibit-password\\n' > /etc/ssh/sshd_config.d/99-livestage-grader.conf\n"
         "  chmod 644 /etc/ssh/sshd_config.d/99-livestage-grader.conf\n"
@@ -2025,11 +2026,22 @@ unload_and_verify_launchd()
 )
 
 
+_REVOKE_ADMIN_SSH_SH = (
+    "mkdir -p /etc/ssh/sshd_config.d && "
+    "TMP_REV=/etc/ssh/sshd_config.d/.00-livestage-revoke-admin.conf.$$ && "
+    "printf 'AllowUsers root\\nDenyUsers admin\\n' > \"$TMP_REV\" && "
+    '/usr/sbin/chown root:wheel "$TMP_REV" && '
+    '/bin/chmod 0644 "$TMP_REV" && '
+    '/bin/mv "$TMP_REV" /etc/ssh/sshd_config.d/00-livestage-revoke-admin.conf && '
+    'if [ -f /var/run/sshd.pid ]; then /bin/kill -HUP "$(/bin/cat /var/run/sshd.pid)" 2>/dev/null || true; fi'
+)
+
+
 def quiesce_guest_trial(ip: str, grader_key: Path, timeout: float = 30.0) -> None:
     """Stop active admin SSH/server sessions, launchd jobs, and trial commands before grading."""
     quiesce_script = (
         "set -eu\n"
-        "rm -f /Users/admin/.ssh/authorized_keys\n"
+        f"{_REVOKE_ADMIN_SSH_SH}\n"
         "/usr/bin/crontab -u admin -r 2>/dev/null || true\n"
         "ADMIN_UID=$(/usr/bin/id -u admin)\n"
         '/usr/bin/python3 -I - "$ADMIN_UID" /var/root/.livestage-baseline-pids /var/root/.livestage-baseline-launchd.json <<\'EOF_QUIESCE\'\n'
@@ -2053,10 +2065,10 @@ def quiesce_guest_trial(ip: str, grader_key: Path, timeout: float = 30.0) -> Non
 
 
 def capture_grader_screenshot(ip: str, grader_key: Path, timeout: float = 30.0) -> bytes:
-    """Revoke admin SSH access and capture final guest screenshot via the root SSH channel."""
+    """Revoke admin SSH access via root-owned sshd_config.d and capture final guest screenshot."""
     remote_cmd = (
         "set -eu; umask 077; "
-        "rm -f /Users/admin/.ssh/authorized_keys; "
+        f"{_REVOKE_ADMIN_SSH_SH}; "
         "ADMIN_UID=$(/usr/bin/id -u admin); "
         "TMP_SHOT=/var/root/.livestage-final-$$.png; "
         'trap "rm -f $TMP_SHOT" EXIT; '

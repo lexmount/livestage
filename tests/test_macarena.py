@@ -4349,3 +4349,143 @@ class MacArenaInventoryTests(unittest.TestCase):
             finally:
                 grader_cwd.chmod(0o700)
                 grader_bin.chmod(0o700)
+
+    def test_symlinked_admin_ssh_dir_preserves_root_authorized_keys_in_quiesce_and_screenshot(self):
+        import re
+
+        runner = _load_runner()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            var_root = root / "var_root"
+            var_root_ssh = var_root / ".ssh"
+            var_root_ssh.mkdir(parents=True)
+            expected_key = (
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGraderRootKey livestage-grader\n"
+            )
+            root_auth_keys = var_root_ssh / "authorized_keys"
+            root_auth_keys.write_text(expected_key, encoding="utf-8")
+            (var_root / ".livestage-baseline-pids").write_text("1\n", encoding="utf-8")
+            (var_root / ".livestage-baseline-launchd.json").write_text("{}\n", encoding="utf-8")
+
+            # Trial replaces /Users/admin/.ssh with a symlink pointing to /var/root/.ssh!
+            admin_home = root / "Users_admin"
+            admin_home.mkdir(parents=True)
+            (admin_home / ".ssh").symlink_to(var_root_ssh)
+            self.assertTrue((admin_home / ".ssh").is_symlink())
+            self.assertEqual((admin_home / ".ssh").resolve(), var_root_ssh)
+
+            etc_sshd_d = root / "etc_ssh_sshd_config_d"
+            fake_bin = root / "fake_bin"
+            fake_bin.mkdir()
+            fake_shot = fake_bin / "screencapture"
+            fake_shot.write_text(
+                '#!/bin/sh\nshift\nprintf "PNGDATA" > "$1"\n',
+                encoding="utf-8",
+            )
+            fake_shot.chmod(0o755)
+            fake_ps = fake_bin / "ps"
+            fake_ps.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_ps.chmod(0o755)
+            fake_launchctl = fake_bin / "launchctl"
+            fake_launchctl.write_text(
+                '#!/bin/sh\nif [ "$1" = "asuser" ]; then shift 2; exec "$@"; fi\nexit 0\n',
+                encoding="utf-8",
+            )
+            fake_launchctl.chmod(0o755)
+            fake_crontab = fake_bin / "crontab"
+            fake_crontab.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_crontab.chmod(0o755)
+
+            grader_key = root / "grader_root_ed25519"
+            grader_key.write_text("PRIVATE-ROOT-KEY", encoding="utf-8")
+            guest_py = (
+                "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+            )
+
+            def _map_guest_paths(script_txt: str) -> str:
+                mapped = (
+                    script_txt.replace("/etc/ssh/sshd_config.d", str(etc_sshd_d))
+                    .replace("/var/root", str(var_root))
+                    .replace("/Users/admin", str(admin_home))
+                    .replace("/usr/sbin/screencapture", str(fake_shot))
+                    .replace("/bin/launchctl", str(fake_launchctl))
+                    .replace("/bin/ps", str(fake_ps))
+                    .replace("/usr/bin/crontab", str(fake_crontab))
+                    .replace("/usr/bin/python3", guest_py)
+                    .replace("/var/run/sshd.pid", str(root / "no_sshd.pid"))
+                )
+                mapped = re.sub(r'/usr/sbin/chown\s+root:wheel\s+"[^"]+"\s*&&\s*', "", mapped)
+                return mapped.replace("$(/usr/bin/id -u admin)", str(os.getuid()))
+
+            real_run = subprocess.run
+            real_popen = subprocess.Popen
+            seen_scripts: list[str] = []
+
+            def fake_ssh_run(cmd, *args, **kwargs):
+                if cmd and cmd[0] == "/usr/bin/ssh":
+                    assert root_auth_keys.is_file(), "Root authorized_keys was deleted!"
+                    raw_in = str(kwargs.get("input") or "")
+                    seen_scripts.append(raw_in)
+                    local_in = _map_guest_paths(raw_in)
+                    return real_run(
+                        ["/bin/sh", "-eu"],
+                        input=local_in,
+                        text=True,
+                        capture_output=True,
+                        check=bool(kwargs.get("check")),
+                    )
+                return real_run(cmd, *args, **kwargs)
+
+            def fake_ssh_popen(cmd, *args, **kwargs):
+                if cmd and cmd[0] == "/usr/bin/ssh":
+                    assert root_auth_keys.is_file(), "Root authorized_keys was deleted before screenshot!"
+                    remote_cmd = cmd[-1]
+                    seen_scripts.append(remote_cmd)
+                    local_cmd = _map_guest_paths(remote_cmd)
+                    return real_popen(
+                        ["/bin/sh", "-c", local_cmd],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                    )
+                return real_popen(cmd, *args, **kwargs)
+
+            with (
+                mock.patch.object(runner.subprocess, "run", side_effect=fake_ssh_run),
+                mock.patch.object(runner.subprocess, "Popen", side_effect=fake_ssh_popen),
+            ):
+                runner.quiesce_guest_trial("192.0.2.10", grader_key)
+                shot_bytes = runner.capture_grader_screenshot("192.0.2.10", grader_key)
+
+            self.assertEqual(shot_bytes, b"PNGDATA")
+            self.assertEqual(len(seen_scripts), 2)
+            for s in seen_scripts:
+                self.assertNotIn("/Users/admin/.ssh", s)
+
+            # Root authorized_keys MUST remain untouched despite /Users/admin/.ssh -> /var/root/.ssh!
+            self.assertTrue(root_auth_keys.is_file())
+            self.assertEqual(root_auth_keys.read_text(encoding="utf-8"), expected_key)
+
+            # Root-owned sshd_config.d drop-in MUST exist and pass OpenSSH syntax validation.
+            revoke_conf = etc_sshd_d / "00-livestage-revoke-admin.conf"
+            self.assertTrue(revoke_conf.is_file())
+            conf_text = revoke_conf.read_text(encoding="utf-8")
+            self.assertIn("AllowUsers root", conf_text)
+            self.assertIn("DenyUsers admin", conf_text)
+            if Path("/usr/sbin/sshd").is_file() and Path("/usr/bin/ssh-keygen").is_file():
+                hk = root / "test_host_ed25519"
+                subprocess.run(
+                    ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(hk)],
+                    check=True,
+                )
+                main_cfg = root / "sshd_config_test"
+                main_cfg.write_text(
+                    f"Include {etc_sshd_d}/*.conf\nPermitRootLogin prohibit-password\n",
+                    encoding="utf-8",
+                )
+                chk = subprocess.run(
+                    ["/usr/sbin/sshd", "-t", "-f", str(main_cfg), "-h", str(hk)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(chk.returncode, 0, chk.stderr)
