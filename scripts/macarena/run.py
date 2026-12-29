@@ -684,13 +684,40 @@ def discover_host_ip_for_guest(guest_ip: str) -> str:
     return str(local_ip)
 
 
+TASK_ALLOWED_EGRESS_HOSTS: dict[str, tuple[str, ...]] = {
+    "0824270c-c41f-4db0-a4f7-70e716f0f53c": (
+        "marketplace.visualstudio.com",
+        "open-vsx.org",
+        "esbenp.gallery.vsassets.io",
+        "esbenp.gallerycdn.vsassets.io",
+        "gallery.vsassets.io",
+    ),
+    "a08d4ef6-e2de-476a-8097-d3a07776d619": (
+        "repo.anaconda.com",
+        "conda.anaconda.org",
+        "pypi.org",
+        "files.pythonhosted.org",
+    ),
+    "5649b5ef-5592-4c35-bed0-631809292b61": (
+        "raw.githubusercontent.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    ),
+    "f2031b4e-3098-4eae-8b57-9153189b81ba": (
+        "example.com",
+        "www.example.com",
+    ),
+}
+
+
 def build_guest_pf_conf(
     *,
     runner_host_ips: tuple[str, ...] = ("192.168.64.1",),
     extra_blocked_cidrs: tuple[str, ...] = (),
-    dns_servers: tuple[str, ...] = (),
+    egress_proxy_port: int | None = None,
 ) -> str:
-    """Build a macOS pf ruleset restricting inbound control to the runner host and isolating LAN egress."""
+    """Build a default-deny macOS pf ruleset restricting inbound and guest-originated egress."""
     valid_hosts: list[str] = []
     for raw_host in runner_host_ips:
         host_addr = ipaddress.IPv4Address(raw_host.strip())
@@ -709,6 +736,10 @@ def build_guest_pf_conf(
         raise ValueError(
             "At least one runner host IPv4 address is required for guest pf inbound isolation"
         )
+    if egress_proxy_port is not None and (
+        type(egress_proxy_port) is not int or not 1 <= egress_proxy_port <= 65535
+    ):
+        raise ValueError(f"Invalid guest egress proxy port: {egress_proxy_port!r}")
 
     merged_nets: list[str] = []
     for raw in (*DEFAULT_PRIVATE_IPV4_CIDRS, *extra_blocked_cidrs):
@@ -716,42 +747,333 @@ def build_guest_pf_conf(
         s = str(net)
         if s not in merged_nets:
             merged_nets.append(s)
-    valid_dns: list[str] = []
-    for raw_dns in dns_servers:
-        addr = ipaddress.IPv4Address(raw_dns.strip())
-        s = str(addr)
-        if s not in valid_dns:
-            valid_dns.append(s)
 
     lines = [
         f"table <livestage_host> const {{ {', '.join(valid_hosts)} }}",
         f"table <livestage_private> const {{ {', '.join(merged_nets)} }}",
+        "pass quick on lo0 all",
+        "block drop in quick inet6 all",
+        "block return out quick inet6 all",
+        "pass in quick inet proto udp from any port 67 to any port 68 keep state",
+        "pass in quick inet proto tcp from <livestage_host> to any port { 22, 5000, 9222 } flags S/SA keep state",
+        "block drop in quick all",
+        "pass out quick inet proto udp from any port 68 to any port 67 keep state",
     ]
-    if valid_dns:
-        lines.append(f"table <livestage_dns> const {{ {', '.join(valid_dns)} }}")
-    lines.extend(
-        [
-            "pass quick on lo0 all",
-            "block drop in quick inet6 all",
-            "block return out quick inet6 all",
-            "pass in quick inet proto udp from any port 67 to any port 68 keep state",
-            "pass in quick inet proto tcp from <livestage_host> to any port { 22, 5000, 9222 } flags S/SA keep state",
-            "block drop in quick all",
-            "pass out quick inet proto udp from any port 68 to any port 67 keep state",
-        ]
-    )
-    if valid_dns:
+    if egress_proxy_port is not None:
         lines.append(
-            "pass out quick inet proto { tcp, udp } from any to <livestage_dns> port 53 keep state"
+            f"pass out quick inet proto tcp from any to <livestage_host> port {egress_proxy_port} flags S/SA keep state"
         )
     lines.extend(
         [
             "block return out quick inet from any to <livestage_private>",
-            "pass out quick inet proto { tcp, udp } from any to any keep state",
             "block return out quick all",
         ]
     )
     return "\n".join(lines) + "\n"
+
+
+def _extract_tls_sni(record: bytes) -> str | None:
+    """Extract the RFC 6066 Server Name Indication hostname from a first TLS ClientHello record."""
+    if len(record) < 43 or record[0] != 0x16:
+        return None
+    rec_len = int.from_bytes(record[3:5], "big")
+    if len(record) < 5 + rec_len:
+        return None
+    payload = record[5 : 5 + rec_len]
+    if len(payload) < 42 or payload[0] != 0x01:
+        return None
+    hs_len = int.from_bytes(payload[1:4], "big")
+    end = min(len(payload), 4 + hs_len)
+    pos = 38
+    if pos >= end:
+        return None
+    sid_len = payload[pos]
+    pos += 1 + sid_len
+    if pos + 2 > end:
+        return None
+    cs_len = int.from_bytes(payload[pos : pos + 2], "big")
+    pos += 2 + cs_len
+    if pos + 1 > end:
+        return None
+    comp_len = payload[pos]
+    pos += 1 + comp_len
+    if pos + 2 > end:
+        return None
+    ext_total = int.from_bytes(payload[pos : pos + 2], "big")
+    pos += 2
+    ext_end = min(end, pos + ext_total)
+    while pos + 4 <= ext_end:
+        ext_type = int.from_bytes(payload[pos : pos + 2], "big")
+        ext_len = int.from_bytes(payload[pos + 2 : pos + 4], "big")
+        pos += 4
+        if pos + ext_len > ext_end:
+            return None
+        if ext_type == 0x0000 and ext_len >= 5:
+            list_len = int.from_bytes(payload[pos : pos + 2], "big")
+            q = pos + 2
+            q_end = min(pos + ext_len, q + list_len)
+            while q + 3 <= q_end:
+                name_type = payload[q]
+                name_len = int.from_bytes(payload[q + 1 : q + 3], "big")
+                q += 3
+                if q + name_len > q_end:
+                    return None
+                if name_type == 0x00:
+                    try:
+                        return payload[q : q + name_len].decode("ascii").strip().lower()
+                    except UnicodeDecodeError:
+                        return None
+                q += name_len
+        pos += ext_len
+    return None
+
+
+def _resolve_public_egress_ip(
+    hostname: str, blocked_nets: tuple[ipaddress.IPv4Network, ...]
+) -> str:
+    """Resolve an allowlisted hostname to a verified global IPv4 address outside blocked CIDRs."""
+    host = hostname.strip().lower()
+    if not host:
+        raise ValueError("Empty hostname")
+    with contextlib.suppress(ValueError):
+        ipaddress.ip_address(host)
+        raise ValueError("Raw IP literals are forbidden in guest egress proxy")
+    infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
+    for info in infos:
+        addr = ipaddress.IPv4Address(info[4][0])
+        if (
+            addr.is_global
+            and not addr.is_private
+            and not addr.is_loopback
+            and not addr.is_link_local
+            and not addr.is_multicast
+            and not addr.is_unspecified
+            and not any(addr in net for net in blocked_nets)
+        ):
+            return str(addr)
+    raise ValueError(f"No permitted public IPv4 address resolved for {host}")
+
+
+class _GuestEgressProxy:
+    """Host-enforced domain & TLS-SNI allowlist proxy preventing guest-originated LLM inference."""
+
+    def __init__(
+        self,
+        *,
+        bind_ip: str,
+        expected_guest_ip: str,
+        allowed_hosts: tuple[str, ...],
+        blocked_cidrs: tuple[str, ...] = (),
+    ):
+        self._allowed_hosts = frozenset(h.strip().lower() for h in allowed_hosts if h.strip())
+        if not self._allowed_hosts:
+            raise ValueError("At least one allowlisted egress domain is required")
+        self._expected_guest_ip = expected_guest_ip.strip()
+        self._blocked_nets = tuple(
+            ipaddress.IPv4Network(c.strip(), strict=False)
+            for c in (*DEFAULT_PRIVATE_IPV4_CIDRS, *blocked_cidrs)
+        )
+        self._closed = False
+        self._lock = threading.Lock()
+        self._sockets: set[socket.socket] = set()
+        self._sem = threading.BoundedSemaphore(16)
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind((bind_ip, 0))
+        except OSError:
+            listener.bind(("127.0.0.1", 0))
+        listener.listen(16)
+        self._sockets.add(listener)
+        self._listener = listener
+        self.port = int(listener.getsockname()[1])
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def _track(self, sock: socket.socket) -> socket.socket:
+        with self._lock:
+            if self._closed:
+                sock.close()
+                raise OSError("Egress proxy closed")
+            self._sockets.add(sock)
+        return sock
+
+    def _untrack(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._sockets.discard(sock)
+        with contextlib.suppress(OSError):
+            sock.close()
+
+    def _dial_allowed_upstream(self, hostname: str, port: int) -> socket.socket:
+        resolved_ip = _resolve_public_egress_ip(hostname, self._blocked_nets)
+        up = socket.create_connection((resolved_ip, port), timeout=15.0)
+        up.settimeout(None)
+        return self._track(up)
+
+    def _read_exact(self, sock: socket.socket, count: int, deadline: float) -> bytes | None:
+        buf = bytearray()
+        while len(buf) < count:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return None
+            sock.settimeout(rem)
+            chunk = sock.recv(count - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _handle_client(self, client: socket.socket) -> None:
+        upstream: socket.socket | None = None
+        try:
+            deadline = time.monotonic() + 5.0
+            raw = bytearray()
+            while b"\r\n\r\n" not in raw:
+                rem = deadline - time.monotonic()
+                if rem <= 0 or len(raw) >= 16384:
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                    return
+                client.settimeout(rem)
+                piece = client.recv(4096)
+                if not piece:
+                    return
+                raw.extend(piece)
+            head_bytes, leftover = bytes(raw).split(b"\r\n\r\n", 1)
+            lines = head_bytes.decode("latin-1", errors="replace").split("\r\n")
+            req_parts = lines[0].split()
+            if len(req_parts) != 3:
+                client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                return
+            method, target, _ver = req_parts
+            hdrs: dict[str, str] = {}
+            for hline in lines[1:]:
+                if ":" in hline:
+                    hk, hv = hline.split(":", 1)
+                    hdrs[hk.strip().lower()] = hv.strip()
+
+            if method == "CONNECT":
+                host_part, sep, port_part = target.rpartition(":")
+                host_clean = host_part.strip().lower()
+                if (
+                    not sep
+                    or port_part != "443"
+                    or host_clean not in self._allowed_hosts
+                    or leftover
+                ):
+                    client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    return
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                tls_deadline = time.monotonic() + 5.0
+                tls_hdr = self._read_exact(client, 5, tls_deadline)
+                if tls_hdr is None or tls_hdr[0] != 0x16:
+                    return
+                rec_len = int.from_bytes(tls_hdr[3:5], "big")
+                if rec_len <= 0 or rec_len > 16384:
+                    return
+                tls_body = self._read_exact(client, rec_len, tls_deadline)
+                if tls_body is None:
+                    return
+                first_record = tls_hdr + tls_body
+                if _extract_tls_sni(first_record) != host_clean:
+                    return
+                upstream = self._dial_allowed_upstream(host_clean, 443)
+                upstream.sendall(first_record)
+                client.settimeout(None)
+
+                def pump(src: socket.socket, dst: socket.socket) -> None:
+                    try:
+                        while True:
+                            data = src.recv(16384)
+                            if not data:
+                                break
+                            dst.sendall(data)
+                    except OSError:
+                        pass
+                    finally:
+                        with contextlib.suppress(OSError):
+                            dst.shutdown(socket.SHUT_WR)
+
+                t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
+                t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+                t1.start()
+                t2.start()
+                t1.join()
+                t2.join()
+                return
+
+            if method not in ("GET", "HEAD"):
+                client.sendall(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
+                return
+            if "transfer-encoding" in hdrs or int(hdrs.get("content-length") or "0") != 0:
+                client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                return
+            split = urllib.parse.urlsplit(target)
+            host_clean = (split.hostname or "").strip().lower()
+            host_hdr = hdrs.get("host", "").partition(":")[0].strip().lower()
+            if (
+                split.scheme.lower() != "http"
+                or split.port not in (None, 80)
+                or host_clean not in self._allowed_hosts
+                or (host_hdr and host_hdr != host_clean)
+            ):
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                return
+            rel_path = split.path or "/"
+            if split.query:
+                rel_path = f"{rel_path}?{split.query}"
+            upstream = self._dial_allowed_upstream(host_clean, 80)
+            out_lines = [
+                f"{method} {rel_path} HTTP/1.1",
+                f"Host: {host_clean}",
+                "Connection: close",
+            ]
+            for hk, hv in hdrs.items():
+                if hk not in ("host", "proxy-connection", "connection", "proxy-authorization"):
+                    out_lines.append(f"{hk}: {hv}")
+            upstream.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1"))
+            while True:
+                chunk = upstream.recv(16384)
+                if not chunk:
+                    break
+                client.sendall(chunk)
+        except (OSError, ValueError):
+            with contextlib.suppress(OSError):
+                client.sendall(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+        finally:
+            if upstream is not None:
+                self._untrack(upstream)
+            self._untrack(client)
+            self._sem.release()
+
+    def _accept_loop(self) -> None:
+        while True:
+            try:
+                client, addr = self._listener.accept()
+            except OSError:
+                break
+            peer_ip = addr[0]
+            if peer_ip not in (self._expected_guest_ip, "127.0.0.1") or not self._sem.acquire(
+                blocking=False
+            ):
+                with contextlib.suppress(OSError):
+                    client.close()
+                continue
+            try:
+                self._track(client)
+            except OSError:
+                self._sem.release()
+                break
+            threading.Thread(target=self._handle_client, args=(client,), daemon=True).start()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            socks = list(self._sockets)
+            self._sockets.clear()
+        for sock in socks:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -941,6 +1263,7 @@ def provision_grader_channel(
     grader_dir: Path,
     *,
     runner_host_ip: str | None = None,
+    egress_proxy_port: int | None = None,
 ) -> Path:
     """Install guest pf inbound/outbound isolation, root grading SSH key, and revoke admin escalation."""
     grader_key = grader_dir / "grader_root_ed25519"
@@ -967,11 +1290,43 @@ def provision_grader_channel(
         ipaddress.IPv4Address((runner_host_ip or discover_host_ip_for_guest(ip)).strip())
     )
     blocked_list = discover_host_blocked_cidrs()
-    _ = build_guest_pf_conf(
+    pf_conf = build_guest_pf_conf(
         runner_host_ips=(host_source_ip,),
         extra_blocked_cidrs=blocked_list,
+        egress_proxy_port=egress_proxy_port,
     )
-    blocked_cidrs = ", ".join(blocked_list)
+    proxy_setup_sh = (
+        (
+            f"PROXY_URL='http://{host_source_ip}:{egress_proxy_port}'\n"
+            "if [ -x /usr/sbin/networksetup ]; then\n"
+            "  /usr/sbin/networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | sed 's/^\\*//' | while IFS= read -r svc; do\n"
+            '    [ -n "$svc" ] || continue\n'
+            f'    /usr/sbin/networksetup -setwebproxy "$svc" {host_source_ip} {egress_proxy_port} >/dev/null 2>&1 || true\n'
+            f'    /usr/sbin/networksetup -setsecurewebproxy "$svc" {host_source_ip} {egress_proxy_port} >/dev/null 2>&1 || true\n'
+            '    /usr/sbin/networksetup -setwebproxystate "$svc" on >/dev/null 2>&1 || true\n'
+            '    /usr/sbin/networksetup -setsecurewebproxystate "$svc" on >/dev/null 2>&1 || true\n'
+            "  done\n"
+            "fi\n"
+            'ADMIN_UID_PROXY=$(/usr/bin/id -u admin)\n'
+            'for pv in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do\n'
+            '  /bin/launchctl asuser "$ADMIN_UID_PROXY" /bin/launchctl setenv "$pv" "$PROXY_URL" 2>/dev/null || true\n'
+            "done\n"
+        )
+        if egress_proxy_port is not None
+        else (
+            "if [ -x /usr/sbin/networksetup ]; then\n"
+            "  /usr/sbin/networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | sed 's/^\\*//' | while IFS= read -r svc; do\n"
+            '    [ -n "$svc" ] || continue\n'
+            '    /usr/sbin/networksetup -setwebproxystate "$svc" off >/dev/null 2>&1 || true\n'
+            '    /usr/sbin/networksetup -setsecurewebproxystate "$svc" off >/dev/null 2>&1 || true\n'
+            "  done\n"
+            "fi\n"
+            'ADMIN_UID_PROXY=$(/usr/bin/id -u admin)\n'
+            'for pv in http_proxy https_proxy HTTP_PROXY HTTPS_PROXY; do\n'
+            '  /bin/launchctl asuser "$ADMIN_UID_PROXY" /bin/launchctl unsetenv "$pv" 2>/dev/null || true\n'
+            "done\n"
+        )
+    )
     lockdown_script = (
         "set -eu\n"
         "umask 077\n"
@@ -988,27 +1343,9 @@ def provision_grader_channel(
         "  chmod 644 /etc/ssh/sshd_config.d/99-livestage-grader.conf\n"
         "  launchctl kickstart -k system/com.openssh.sshd 2>/dev/null || true\n"
         "fi\n"
-        "DNS_LIST=$(awk '/^nameserver[[:space:]]+[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$/ {print $2}' /etc/resolv.conf 2>/dev/null | paste -sd ',' - | sed 's/,/, /g' || true)\n"
-        "{\n"
-        f"  printf 'table <livestage_host> const {{ {host_source_ip} }}\\n'\n"
-        f"  printf 'table <livestage_private> const {{ {blocked_cidrs} }}\\n'\n"
-        '  if [ -n "$DNS_LIST" ]; then\n'
-        '    printf "table <livestage_dns> const { %s }\\n" "$DNS_LIST"\n'
-        "  fi\n"
-        "  printf 'pass quick on lo0 all\\n'\n"
-        "  printf 'block drop in quick inet6 all\\n'\n"
-        "  printf 'block return out quick inet6 all\\n'\n"
-        "  printf 'pass in quick inet proto udp from any port 67 to any port 68 keep state\\n'\n"
-        "  printf 'pass in quick inet proto tcp from <livestage_host> to any port { 22, 5000, 9222 } flags S/SA keep state\\n'\n"
-        "  printf 'block drop in quick all\\n'\n"
-        "  printf 'pass out quick inet proto udp from any port 68 to any port 67 keep state\\n'\n"
-        '  if [ -n "$DNS_LIST" ]; then\n'
-        "    printf 'pass out quick inet proto { tcp, udp } from any to <livestage_dns> port 53 keep state\\n'\n"
-        "  fi\n"
-        "  printf 'block return out quick inet from any to <livestage_private>\\n'\n"
-        "  printf 'pass out quick inet proto { tcp, udp } from any to any keep state\\n'\n"
-        "  printf 'block return out quick all\\n'\n"
-        "} > /etc/pf.anchors/com.livestage.isolation\n"
+        "cat > /etc/pf.anchors/com.livestage.isolation <<'EOF_PF'\n"
+        f"{pf_conf}"
+        "EOF_PF\n"
         "chown root:wheel /etc/pf.anchors/com.livestage.isolation\n"
         "chmod 600 /etc/pf.anchors/com.livestage.isolation\n"
         "/sbin/pfctl -nf /etc/pf.anchors/com.livestage.isolation\n"
@@ -1019,7 +1356,9 @@ def provision_grader_channel(
         "/sbin/pfctl -s info 2>/dev/null | grep -qi 'Status: Enabled'\n"
         "/sbin/pfctl -s rules 2>/dev/null | grep -q 'livestage_host'\n"
         "/sbin/pfctl -s rules 2>/dev/null | grep -q 'block drop in quick all'\n"
+        "/sbin/pfctl -s rules 2>/dev/null | grep -q 'block return out quick all'\n"
         "/sbin/pfctl -s rules 2>/dev/null | grep -q 'livestage_private'\n"
+        f"{proxy_setup_sh}"
         "chown -R root:wheel /opt/homebrew /usr/local 2>/dev/null || true\n"
         "chmod -R go-w /opt/homebrew /usr/local 2>/dev/null || true\n"
         "chown root:wheel /Applications 2>/dev/null || true\n"
@@ -3863,6 +4202,7 @@ def _destroy_disposable_clone(
     clone_uuid: str,
     clone_name: str,
     clone_bundle: Path | None,
+    extra_bundle_dirs: tuple[Path, ...] = (),
     retries: int = 3,
     retry_delay_s: float = 0.5,
 ) -> None:
@@ -3870,6 +4210,14 @@ def _destroy_disposable_clone(
     target_vm = clone_uuid or clone_name
     last_err: Exception | None = None
     attempts = max(1, int(retries))
+    candidate_bundles: list[Path] = []
+    if clone_bundle is not None:
+        candidate_bundles.append(clone_bundle)
+    if clone_name:
+        for bdir in (work / "templates", *extra_bundle_dirs):
+            cand = Path(bdir) / f"{clone_name}.utm"
+            if cand not in candidate_bundles:
+                candidate_bundles.append(cand)
 
     for attempt_idx in range(attempts):
         try:
@@ -3878,7 +4226,8 @@ def _destroy_disposable_clone(
                 matching = [
                     e
                     for e in entries
-                    if (clone_uuid and e["uuid"] == clone_uuid) or e["name"] == clone_name
+                    if (clone_uuid and e["uuid"] == clone_uuid)
+                    or (clone_name and e["name"] == clone_name)
                 ]
                 for entry in matching:
                     vm_id = entry["uuid"]
@@ -3886,22 +4235,22 @@ def _destroy_disposable_clone(
                         with contextlib.suppress(Exception):
                             utmctl("stop", vm_id)
                     utmctl("delete", vm_id)
-                if clone_bundle is not None and (
-                    clone_bundle.exists() or clone_bundle.is_symlink()
-                ):
-                    if clone_bundle.is_symlink():
-                        clone_bundle.unlink()
-                    else:
-                        shutil.rmtree(clone_bundle)
+                for bpath in candidate_bundles:
+                    if bpath.exists() or bpath.is_symlink():
+                        if bpath.is_symlink():
+                            bpath.unlink()
+                        else:
+                            shutil.rmtree(bpath)
 
                 after_entries = parse_utmctl_list(utmctl("list"))
                 still_registered = [
                     e
                     for e in after_entries
-                    if (clone_uuid and e["uuid"] == clone_uuid) or e["name"] == clone_name
+                    if (clone_uuid and e["uuid"] == clone_uuid)
+                    or (clone_name and e["name"] == clone_name)
                 ]
-                bundle_remains = clone_bundle is not None and (
-                    clone_bundle.exists() or clone_bundle.is_symlink()
+                bundle_remains = any(
+                    bpath.exists() or bpath.is_symlink() for bpath in candidate_bundles
                 )
                 if not still_registered and not bundle_remains:
                     return
@@ -3917,6 +4266,75 @@ def _destroy_disposable_clone(
     raise CloneCleanupError(
         f"Disposable UTM clone cleanup failed for {target_vm!r} ({clone_bundle}): {last_err}"
     ) from last_err
+
+
+def reconcile_in_progress_clones(work: Path, runs_root: Path) -> None:
+    """Reconcile any leftover `clone_in_progress.json` markers after an interrupted clone."""
+    work = work.resolve()
+    root = Path(runs_root)
+    if root.is_symlink():
+        raise ValueError(f"Invalid symlinked runs directory: {root}")
+    if not root.exists():
+        return
+    canon_root = root.resolve()
+    for prod_dir in sorted(root.iterdir()):
+        if prod_dir.is_symlink():
+            raise ValueError(f"Invalid symlinked product directory: {prod_dir}")
+        if not prod_dir.is_dir():
+            continue
+        if prod_dir.resolve().parent != canon_root:
+            raise ValueError(f"Product directory escapes runs root: {prod_dir}")
+        canon_prod = prod_dir.resolve()
+        for task_dir in sorted(prod_dir.iterdir()):
+            if task_dir.is_symlink():
+                raise ValueError(f"Invalid symlinked task directory: {task_dir}")
+            if not task_dir.is_dir():
+                continue
+            if task_dir.resolve().parent != canon_prod:
+                raise ValueError(f"Task directory escapes product folder: {task_dir}")
+            cleanup_file = task_dir / "cleanup_failed.json"
+            in_prog_file = task_dir / "clone_in_progress.json"
+            if cleanup_file.exists() or cleanup_file.is_symlink():
+                continue
+            if not in_prog_file.exists() and not in_prog_file.is_symlink():
+                continue
+            if in_prog_file.is_symlink():
+                raise ValueError(f"Invalid symlinked clone_in_progress.json in {task_dir}")
+            try:
+                marker_doc = json.loads(in_prog_file.read_bytes())
+                cname = str(marker_doc.get("clone_name") or "").strip()
+                cuuid = str(marker_doc.get("clone_uuid") or "").strip()
+                raw_bundle = marker_doc.get("expected_clone_bundle")
+                cbundle = Path(raw_bundle) if isinstance(raw_bundle, str) and raw_bundle else None
+                if not cname and not cuuid:
+                    raise ValueError("Missing clone_name and clone_uuid in clone_in_progress.json")
+                _destroy_disposable_clone(
+                    work,
+                    clone_uuid=cuuid,
+                    clone_name=cname,
+                    clone_bundle=cbundle,
+                    extra_bundle_dirs=(work / "templates", _utm_documents_dir()),
+                )
+            except Exception as exc:  # noqa: BLE001
+                cleanup_doc = dict(
+                    release=macarena.EDITION,
+                    product=prod_dir.name,
+                    id=task_dir.name,
+                    error=str(exc)[:500],
+                )
+                with contextlib.suppress(OSError):
+                    _atomic_write_bytes(
+                        cleanup_file,
+                        (json.dumps(cleanup_doc, indent=2, ensure_ascii=False) + "\n").encode(
+                            "utf-8"
+                        ),
+                    )
+                if isinstance(exc, CloneCleanupError):
+                    raise
+                raise CloneCleanupError(
+                    f"Failed to reconcile interrupted clone for {prod_dir.name} {task_dir.name}: {exc}"
+                ) from exc
+            in_prog_file.unlink(missing_ok=True)
 
 
 def utmctl(*args: str) -> str:
@@ -3948,6 +4366,7 @@ def run_single_trial(
     upstream = upstream.resolve()
     work = work.resolve()
     runs_root = runs_root.resolve()
+    reconcile_in_progress_clones(work, runs_root)
     macarena.check_clean_vm_state(runs_root)
     max_turns = profile["max_turns"]
     timeout_s = profile["timeout_s"]
@@ -3975,9 +4394,12 @@ def run_single_trial(
     trace_dir = folder / stamp
     trace_dir.mkdir(parents=True, exist_ok=True)
     clone_name = f"livestage-{uid[:8]}-{os.getpid()}"
-    clone_created = False
+    clone_marker_file = folder / "clone_in_progress.json"
+    expected_clone_bundle = template_bundle.parent / f"{clone_name}.utm"
+    clone_cleanup_armed = False
     clone_uuid = ""
     clone_bundle: Path | None = None
+    egress_proxy: _GuestEgressProxy | None = None
     ip = ""
     attempt_established = False
 
@@ -3987,8 +4409,26 @@ def run_single_trial(
             grader_dir = Path(raw_grader).resolve()
             with file_lock(work / "utm_clone.lock"):
                 ensure_utm_name_available(clone_name)
+                _atomic_write_bytes(
+                    clone_marker_file,
+                    (
+                        json.dumps(
+                            dict(
+                                release=macarena.EDITION,
+                                product=product,
+                                id=uid,
+                                clone_name=clone_name,
+                                expected_clone_bundle=str(expected_clone_bundle),
+                                pid=os.getpid(),
+                            ),
+                            indent=2,
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    ).encode("utf-8"),
+                )
+                clone_cleanup_armed = True
                 utmctl("clone", tpl_uuid, "--name", clone_name)
-                clone_created = True
                 post_clone = [
                     e for e in parse_utmctl_list(utmctl("list")) if e["name"] == clone_name
                 ]
@@ -4015,9 +4455,26 @@ def run_single_trial(
                     f"Timed out waiting for UTM clone IP ({clone_name} / {clone_uuid})"
                 )
 
-            # Install guest pf inbound/outbound firewall (default inbound deny + runner-host-only
-            # control ports) and provision the independent root grading channel BEFORE starting :5000.
-            grader_key = provision_grader_channel(ip, guest_key, grader_dir)
+            # Start task-scoped host egress proxy ONLY for the 4 non-inference web/package tasks,
+            # then install default-deny guest pf inbound/outbound firewall BEFORE starting :5000.
+            allowed_egress_domains = TASK_ALLOWED_EGRESS_HOSTS.get(uid, ())
+            if allowed_egress_domains:
+                host_ip_for_guest = discover_host_ip_for_guest(ip)
+                egress_proxy = _GuestEgressProxy(
+                    bind_ip=host_ip_for_guest,
+                    expected_guest_ip=ip,
+                    allowed_hosts=allowed_egress_domains,
+                    blocked_cidrs=discover_host_blocked_cidrs(),
+                )
+                grader_key = provision_grader_channel(
+                    ip,
+                    guest_key,
+                    grader_dir,
+                    runner_host_ip=host_ip_for_guest,
+                    egress_proxy_port=egress_proxy.port,
+                )
+            else:
+                grader_key = provision_grader_channel(ip, guest_key, grader_dir)
 
             # Stage and start official MacArena :5000 server inside the isolated disposable guest.
             stage = trace_dir / "vm_stage"
@@ -4101,6 +4558,10 @@ def run_single_trial(
                 with contextlib.suppress(OSError):
                     attempt_file.unlink()
                 raise
+            finally:
+                if egress_proxy is not None:
+                    egress_proxy.close()
+                    egress_proxy = None
 
             over_time = bool(agent_out.get("timed_out"))
             over_turns = bool(agent_out.get("over_turns")) or (
@@ -4219,13 +4680,17 @@ def run_single_trial(
             )
         raise
     finally:
-        if clone_created:
+        if egress_proxy is not None:
+            egress_proxy.close()
+        if clone_cleanup_armed:
+            eff_bundle = clone_bundle if clone_bundle is not None else expected_clone_bundle
             try:
                 _destroy_disposable_clone(
                     work,
                     clone_uuid=clone_uuid,
                     clone_name=clone_name,
-                    clone_bundle=clone_bundle,
+                    clone_bundle=eff_bundle,
+                    extra_bundle_dirs=(template_bundle.parent, _utm_documents_dir()),
                 )
             except CloneCleanupError as cleanup_exc:
                 cleanup_doc = dict(
@@ -4234,7 +4699,7 @@ def run_single_trial(
                     id=uid,
                     clone_uuid=clone_uuid,
                     clone_name=clone_name,
-                    clone_bundle=str(clone_bundle) if clone_bundle is not None else None,
+                    clone_bundle=str(eff_bundle),
                     error=str(cleanup_exc)[:500],
                 )
                 with contextlib.suppress(OSError):
@@ -4247,6 +4712,9 @@ def run_single_trial(
                 if primary_exc is not None:
                     raise cleanup_exc from primary_exc
                 raise
+            else:
+                with contextlib.suppress(OSError):
+                    clone_marker_file.unlink()
 
 
 def resolve_profile(
@@ -4419,6 +4887,7 @@ def main():
         )
 
         runs_root = output / "runs"
+        reconcile_in_progress_clones(work, runs_root)
         todo = macarena.pending(
             current_plan,
             runs_root,

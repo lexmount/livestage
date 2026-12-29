@@ -207,6 +207,17 @@ def _std_cost_usd(trial):
     ) / 1_000_000
 
 
+def _html_table(headers_html, rows):
+    from harness.reporting import shell
+
+    return shell.table(
+        headers_html,
+        [shell.cells(map(str, row)) for row in rows],
+        sortable=False,
+        header_html=True,
+    )
+
+
 def _task_explorer(rows, t):
     from harness.reporting import explorer
 
@@ -270,8 +281,6 @@ def _task_explorer(rows, t):
 
 
 def detail(r, t):
-    from .paired import table
-
     names = r["products"]
     cat = t(*FAMILIES[r["arm"]])
     rows = []
@@ -294,12 +303,12 @@ def detail(r, t):
         "<h2>"
         + t("Evidence digests (SHA-256)", "单题证据摘要（SHA-256）")
         + "</h2>"
-        + table(
+        + _html_table(
             [
-                t("System", "系统"),
-                t("Input tokens", "输入 Token"),
-                t("Cached tokens", "缓存命中 Token"),
-                t("Output tokens", "输出 Token"),
+                esc(t("System", "系统")),
+                esc(t("Input tokens", "输入 Token")),
+                esc(t("Cached tokens", "缓存命中 Token")),
+                esc(t("Output tokens", "输出 Token")),
                 "Trace SHA-256",
             ],
             [
@@ -329,16 +338,16 @@ def detail(r, t):
             f"Task SHA-256 <code>{esc(r['task_sha256'])}</code></p>"
             f"<p>{esc(r['prompt'])}</p>"
         ),
-        comparison=table(
+        comparison=_html_table(
             [
-                t("System", "系统"),
-                t("Result", "结果"),
-                t("Upstream", "原脚本"),
-                t("Turns", "回合"),
-                t("Actions", "桌面调用"),
-                t("Duration", "耗时"),
-                t("End state", "结束状态"),
-                t("List cost", "标准费用"),
+                esc(t("System", "系统")),
+                esc(t("Result", "结果")),
+                esc(t("Upstream", "原脚本")),
+                esc(t("Turns", "回合")),
+                esc(t("Actions", "桌面调用")),
+                esc(t("Duration", "耗时")),
+                esc(t("End state", "结束状态")),
+                esc(t("List cost", "标准费用")),
             ],
             rows,
         ),
@@ -349,7 +358,7 @@ def detail(r, t):
 def sections(rows, t, digest):
     from harness.reporting import charts
 
-    from .paired import case_link, table
+    from .paired import case_link
 
     names = product_names(rows)
     pids = list(names)
@@ -412,8 +421,8 @@ def sections(rows, t, digest):
         )
         + "</p>"
     )
-    cat_table = table(
-        [t("Category", "任务类别"), t("Tasks", "题数"), *[names[p] for p in pids]],
+    cat_table = _html_table(
+        [esc(t("Category", "任务类别")), esc(t("Tasks", "题数")), *[esc(names[p]) for p in pids]],
         [
             [
                 f'<a href="data.html#{key}">{esc(label)}</a>',
@@ -438,14 +447,14 @@ def sections(rows, t, digest):
                 "Four computer-use harnesses on 49 MacArena tasks",
                 "四套桌面智能体框架的 MacArena 49 题实测对比",
             )
-            + table(
+            + _html_table(
                 [
-                    t("System", "系统"),
-                    t("Pass rate", "通过率"),
-                    t("Unmodified grader", "原评分脚本"),
-                    t("Mean turns", "平均回合"),
-                    t("Mean time", "平均耗时"),
-                    t("Mean list cost", "单题标准成本"),
+                    esc(t("System", "系统")),
+                    esc(t("Pass rate", "通过率")),
+                    esc(t("Unmodified grader", "原评分脚本")),
+                    esc(t("Mean turns", "平均回合")),
+                    esc(t("Mean time", "平均耗时")),
+                    esc(t("Mean list cost", "单题标准成本")),
                 ],
                 summary_rows,
             )
@@ -542,14 +551,14 @@ def sections(rows, t, digest):
         "<h2>"
         + t("Completion and termination profile", "完成度与结束状态分布")
         + "</h2>"
-        + table(
+        + _html_table(
             [
-                t("System", "系统"),
-                t("100% categories", "满分分类数"),
-                t("Completed", "正常结束"),
-                t("Turn-capped", "达回合上限"),
-                t("Timed out", "超时结束"),
-                t("Median time", "中位耗时"),
+                esc(t("System", "系统")),
+                esc(t("100% categories", "满分分类数")),
+                esc(t("Completed", "正常结束")),
+                esc(t("Turn-capped", "达回合上限")),
+                esc(t("Timed out", "超时结束")),
+                esc(t("Median time", "中位耗时")),
             ],
             diag_rows,
         )
@@ -560,7 +569,10 @@ def sections(rows, t, digest):
             "<h2>"
             + t("Pass rate by turn budget", "不同回合上限下的通过率")
             + "</h2>"
-            + table([t("Turn cap", "回合上限"), *[names[p] for p in pids]], curve_rows)
+            + _html_table(
+                [esc(t("Turn cap", "回合上限")), *[esc(names[p]) for p in pids]],
+                curve_rows,
+            )
         ),
         "findings": findings_summary + findings_diag,
         "notes": disclosure,
@@ -578,8 +590,8 @@ def sections(rows, t, digest):
         ),
         "inventory": "".join(
             f'<h2 id="{key}">{esc(label)} · {len(items)}</h2>'
-            + table(
-                [t("Task", "任务"), *[names[p] for p in pids]],
+            + _html_table(
+                [esc(t("Task", "任务")), *[esc(names[p]) for p in pids]],
                 [[link(r), *[r["runs"][p]["score"] for p in pids]] for r in items],
             )
             for key, label, items in groups
@@ -600,8 +612,12 @@ def sections(rows, t, digest):
     ]
     yield {
         "lead": heading("Controlled evaluation protocol", "受控评测方法与版本"),
-        "protocol": table(
-            [t("System", "系统"), t("Pinned commit", "固定提交"), t("Source", "源码仓库")],
+        "protocol": _html_table(
+            [
+                esc(t("System", "系统")),
+                esc(t("Pinned commit", "固定提交")),
+                esc(t("Source", "源码仓库")),
+            ],
             proto_rows,
         ),
         "notes": (
@@ -640,8 +656,8 @@ def sections(rows, t, digest):
                 )
     statuses = {p: Counter(r["runs"][p]["status"] for r in rows) for p in pids}
     all_st = sorted(set().union(*statuses.values()))
-    status_table = table(
-        [t("Exit status", "结束状态"), *[names[p] for p in pids]],
+    status_table = _html_table(
+        [esc(t("Exit status", "结束状态")), *[esc(names[p]) for p in pids]],
         [[esc(st), *[statuses[p][st] for p in pids]] for st in all_st],
     )
     yield {
@@ -661,13 +677,13 @@ def sections(rows, t, digest):
             + "</p>"
             + status_table
         ),
-        "notes": table(
+        "notes": _html_table(
             [
-                t("Task", "任务"),
-                t("System", "系统"),
-                t("Unmodified", "原脚本"),
-                t("Verified", "修正后"),
-                t("Override", "修正类型"),
+                esc(t("Task", "任务")),
+                esc(t("System", "系统")),
+                esc(t("Unmodified", "原脚本")),
+                esc(t("Verified", "修正后")),
+                esc(t("Override", "修正类型")),
             ],
             adj_rows,
         ),

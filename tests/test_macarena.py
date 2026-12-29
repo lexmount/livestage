@@ -573,7 +573,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         return b"png"
                     return json.dumps({"status": "success", "output": "true", "returncode": 0}).encode()
 
-                def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
                     gk = grader_dir / "grader_root_ed25519"
                     gk.write_text("root-key", encoding="utf-8")
                     return gk
@@ -1142,7 +1142,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     return b"png"
                 return json.dumps({"status": "success", "output": "false", "returncode": 0}).encode()
 
-            def fake_grader_provision(ip, bootstrap_key, grader_dir):
+            def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
                 gk = grader_dir / "grader_root_ed25519"
                 gk.write_text("root-key", encoding="utf-8")
                 return gk
@@ -1501,7 +1501,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 return real_run(cmd, *args, **kwargs)
 
-            def fake_grader_provision(ip, bootstrap_key, grader_dir):
+            def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
                 gk = grader_dir / "grader_root_ed25519"
                 gk.write_text("root-key", encoding="utf-8")
                 return gk
@@ -2200,7 +2200,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     return real_run(cmd, *args, **kwargs)
 
-                def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
                     gk = grader_dir / "grader_root_ed25519"
                     gk.write_text("root-key", encoding="utf-8")
                     return gk
@@ -2824,11 +2824,16 @@ class MacArenaInventoryTests(unittest.TestCase):
             repository="https://github.com/openJiuwen-ai/computer-use",
         )
 
-        # 1) Validate generated pf ruleset syntax with real macOS /sbin/pfctl -vnf when available.
+        # 1) Validate generated pf ruleset syntax (both zero-egress and host-proxy-egress modes)
+        #    with real macOS /sbin/pfctl -vnf when available.
         sample_pf = runner.build_guest_pf_conf(
             runner_host_ips=("192.168.64.1",),
             extra_blocked_cidrs=("198.51.100.7/32", "198.51.100.0/24"),
-            dns_servers=("192.168.64.1",),
+        )
+        proxied_pf = runner.build_guest_pf_conf(
+            runner_host_ips=("192.168.64.1",),
+            extra_blocked_cidrs=("198.51.100.7/32", "198.51.100.0/24"),
+            egress_proxy_port=31280,
         )
         self.assertIn("table <livestage_host> const { 192.168.64.1 }", sample_pf)
         self.assertIn("block drop in quick inet6 all", sample_pf)
@@ -2839,6 +2844,14 @@ class MacArenaInventoryTests(unittest.TestCase):
         self.assertIn("block drop in quick all", sample_pf)
         self.assertIn("block return out quick inet6 all", sample_pf)
         self.assertIn("block return out quick inet from any to <livestage_private>", sample_pf)
+        self.assertIn("block return out quick all", sample_pf)
+        self.assertNotIn("from any to any", sample_pf)
+        self.assertNotIn("port 53", sample_pf)
+        self.assertIn(
+            "pass out quick inet proto tcp from any to <livestage_host> port 31280 flags S/SA keep state",
+            proxied_pf,
+        )
+        self.assertNotIn("from any to any", proxied_pf)
         with self.assertRaises(ValueError):
             runner.build_guest_pf_conf(runner_host_ips=())
         with self.assertRaises(ValueError):
@@ -2846,13 +2859,123 @@ class MacArenaInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runner.build_guest_pf_conf(runner_host_ips=("192.168.64.0/24",))
         if Path("/sbin/pfctl").is_file():
-            pf_check = subprocess.run(
-                ["/sbin/pfctl", "-vnf", "-"],
-                input=sample_pf,
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(pf_check.returncode, 0, pf_check.stderr)
+            for ruleset in (sample_pf, proxied_pf):
+                pf_check = subprocess.run(
+                    ["/sbin/pfctl", "-vnf", "-"],
+                    input=ruleset,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(pf_check.returncode, 0, pf_check.stderr)
+
+        # 1b) Directly verify _GuestEgressProxy blocks guest-side inference endpoints, POSTs,
+        #     raw IP targets, and TLS SNI domain fronting while permitting allowlisted domains.
+        import ssl
+
+        tls_accepts: list[bytes] = []
+        http_accepts: list[str] = []
+        up_tls_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        up_tls_srv.bind(("127.0.0.1", 0))
+        up_tls_srv.listen(4)
+        up_tls_port = int(up_tls_srv.getsockname()[1])
+
+        def serve_up_tls():
+            while True:
+                try:
+                    c, _ = up_tls_srv.accept()
+                    tls_accepts.append(c.recv(4096))
+                    c.close()
+                except OSError:
+                    break
+
+        threading.Thread(target=serve_up_tls, daemon=True).start()
+
+        class FakeHTTP80(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                http_accepts.append(f"{self.headers.get('Host')}:{self.path}")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"example-ok")
+
+        up_http_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeHTTP80)
+        up_http_port = int(up_http_srv.server_address[1])
+        threading.Thread(target=up_http_srv.serve_forever, daemon=True).start()
+
+        eg_proxy = runner._GuestEgressProxy(
+            bind_ip="127.0.0.1",
+            expected_guest_ip="127.0.0.1",
+            allowed_hosts=("example.com",),
+        )
+        try:
+            def fake_dial(hostname: str, port: int) -> socket.socket:
+                target_p = up_tls_port if port == 443 else up_http_port
+                s = socket.create_connection(("127.0.0.1", target_p), timeout=3.0)
+                return eg_proxy._track(s)
+
+            with mock.patch.object(eg_proxy, "_dial_allowed_upstream", side_effect=fake_dial):
+                # Forbidden inference hosts via CONNECT -> 403 Forbidden (0 upstream dials).
+                for forbidden_host in (
+                    "api.openai.com:443",
+                    "api.deepseek.com:443",
+                    "openrouter.ai:443",
+                    "93.184.216.34:443",
+                    "example.com:8443",
+                ):
+                    with socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=3) as s:
+                        s.sendall(
+                            f"CONNECT {forbidden_host} HTTP/1.1\r\nHost: {forbidden_host}\r\n\r\n".encode()
+                        )
+                        reply = s.recv(512).decode("latin-1", errors="replace")
+                        self.assertIn("403", reply, forbidden_host)
+
+                # POST inference attempt over HTTP proxy -> 405 Method Not Allowed.
+                with socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=3) as s:
+                    s.sendall(
+                        b"POST http://example.com/v1/chat/completions HTTP/1.1\r\n"
+                        b"Host: example.com\r\nContent-Length: 2\r\n\r\n{}"
+                    )
+                    self.assertIn("405", s.recv(512).decode("latin-1", errors="replace"))
+
+                # CDN domain fronting attempt: CONNECT example.com:443, then TLS ClientHello SNI
+                # set to 'api.openai.com' -> dropped before dialing upstream!
+                with socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=3) as s:
+                    s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                    self.assertIn("200", s.recv(512).decode("latin-1", errors="replace"))
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                    with self.assertRaises(OSError):
+                        with ctx.wrap_socket(s, server_hostname="api.openai.com"):
+                            pass
+                self.assertEqual(len(tls_accepts), 0)
+
+                # Matching TLS SNI 'example.com' forwards ClientHello, and HTTP GET succeeds.
+                with socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=3) as s:
+                    s.sendall(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+                    self.assertIn("200", s.recv(512).decode("latin-1", errors="replace"))
+                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
+                    with ctxlib.suppress(OSError):
+                        with ctx.wrap_socket(s, server_hostname="example.com"):
+                            pass
+                self.assertEqual(len(tls_accepts), 1)
+                self.assertEqual(runner._extract_tls_sni(tls_accepts[0]), "example.com")
+
+                with socket.create_connection(("127.0.0.1", eg_proxy.port), timeout=3) as s:
+                    s.sendall(b"GET http://example.com/index.html HTTP/1.1\r\nHost: example.com\r\n\r\n")
+                    body_resp = s.recv(1024).decode("latin-1", errors="replace")
+                    self.assertIn("200", body_resp)
+                    self.assertIn("example-ok", body_resp)
+                self.assertEqual(http_accepts, ["example.com:/index.html"])
+        finally:
+            eg_proxy.close()
+            up_tls_srv.close()
+            up_http_srv.shutdown()
+            up_http_srv.server_close()
 
         # 2) Start a real host TCP service representing a sensitive host/LAN endpoint, and
         #    verify a guest-originated pivot attempt through guest_server_url (/run_bash_script)
@@ -2878,17 +3001,18 @@ class MacArenaInventoryTests(unittest.TestCase):
             "enabled": False,
             "allowed_hosts_v4": set(),
             "default_inbound_deny": False,
+            "default_outbound_deny": False,
+            "egress_proxy_port": None,
             "block_in_v6": False,
             "blocked_v4": [],
-            "dns_v4": set(),
             "block_v6": False,
             "pf_enabled_before_control_server": False,
             "gateway_opened_after_pf": False,
         }
 
         def _install_pf_from_lockdown(script_body: str) -> None:
-            # Parse the exact host allowlist, default inbound deny, and blocked CIDR table
-            # installed by provision_grader_channel BEFORE :5000 is started.
+            # Parse the exact host allowlist, default inbound/outbound deny, and optional host
+            # egress proxy port installed by provision_grader_channel BEFORE :5000 is started.
             m_host = re.search(
                 r"table <livestage_host> const \{\s*([^}]+?)\s*\}", script_body
             )
@@ -2912,11 +3036,18 @@ class MacArenaInventoryTests(unittest.TestCase):
                 in script_body
             ), "Missing host-restricted inbound control rule in lockdown script"
             assert "block drop in quick all" in script_body, "Missing default inbound deny rule"
+            assert "block return out quick all" in script_body, "Missing default outbound deny rule"
+            assert "from any to any" not in script_body, "Unrestricted public egress rule leaked!"
+            m_eg = re.search(
+                r"pass out quick inet proto tcp from any to <livestage_host> port ([0-9]+)",
+                script_body,
+            )
             firewall_state["allowed_hosts_v4"] = hosts
             firewall_state["default_inbound_deny"] = "block drop in quick all" in script_body
+            firewall_state["default_outbound_deny"] = "block return out quick all" in script_body
+            firewall_state["egress_proxy_port"] = int(m_eg.group(1)) if m_eg else None
             firewall_state["block_in_v6"] = "block drop in quick inet6 all" in script_body
             firewall_state["blocked_v4"] = nets
-            firewall_state["dns_v4"] = {ipaddress.IPv4Address("192.168.64.1")}
             firewall_state["block_v6"] = "block return out quick inet6 all" in script_body
             firewall_state["enabled"] = True
 
@@ -2946,9 +3077,15 @@ class MacArenaInventoryTests(unittest.TestCase):
             addr = ipaddress.ip_address(dest_ip)
             if addr.version == 6:
                 return not firewall_state["block_v6"]
-            if dest_port == 53 and addr in firewall_state["dns_v4"]:
+            if (
+                firewall_state["egress_proxy_port"] is not None
+                and dest_port == firewall_state["egress_proxy_port"]
+                and addr in firewall_state["allowed_hosts_v4"]
+            ):
                 return True
-            return not any(addr in net for net in firewall_state["blocked_v4"])
+            if any(addr in net for net in firewall_state["blocked_v4"]):
+                return False
+            return not firewall_state["default_outbound_deny"]
 
         class GuestPivotServer(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -3028,8 +3165,9 @@ class MacArenaInventoryTests(unittest.TestCase):
                     "ipv6_link_local": ("fe80::1", 22, "en0", False, False),
                     "ipv6_ula": ("fd00::1234", 443, "en0", False, False),
                     "guest_loopback": ("127.0.0.1", 8888, "lo0", False, True),
-                    "guest_dns": ("192.168.64.1", 53, "en0", False, True),
-                    "public_https": ("93.184.216.34", 443, "en0", False, True),
+                    "guest_dns_direct": ("192.168.64.1", 53, "en0", False, False),
+                    "direct_public_https": ("93.184.216.34", 443, "en0", False, False),
+                    "direct_openai_https": ("104.18.7.192", 443, "en0", False, False),
                 }
 
                 pivot_adapter = bin_dir / "pivot_probe.py"
@@ -4806,7 +4944,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, "", "")
                 return real_run(cmd, *args, **kwargs)
 
-            def fake_grader_provision(ip, bootstrap_key, grader_dir):
+            def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
                 gk = grader_dir / "grader_root_ed25519"
                 gk.write_text("root-key", encoding="utf-8")
                 return gk
@@ -4994,6 +5132,107 @@ class MacArenaInventoryTests(unittest.TestCase):
                 (out_dir / "plan.json").write_text(json.dumps(plan_fixture), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "Unresolved disposable VM cleanup"):
                     macarena_results.export(out_dir)
+                cleanup_receipt.unlink()
+
+                # 2d) Symlinked task directory MUST be rejected offline by pending() and export().
+                outside_task = root / "outside_task_dir"
+                outside_task.mkdir()
+                real_task_dir = runs_root / "openjiuwen" / t_retry_ok["id"]
+                saved_real_dir = root / "saved_real_task"
+                real_task_dir.rename(saved_real_dir)
+                real_task_dir.symlink_to(outside_task)
+                with self.assertRaisesRegex(ValueError, "symlinked task directory"):
+                    macarena.pending(
+                        plan_fixture,
+                        runs_root,
+                        "openjiuwen",
+                        [t_retry_ok["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
+                with self.assertRaisesRegex(ValueError, "symlinked task directory"):
+                    macarena_results.export(out_dir)
+                real_task_dir.unlink()
+                saved_real_dir.rename(real_task_dir)
+
+                # 2e) utmctl('clone', ...) creating & registering the VM and then raising
+                #     TimeoutExpired MUST still destroy the orphan clone and clear clone_in_progress!
+                t_clone_timeout = items[4]
+                (runs_root / "openjiuwen" / t_clone_timeout["id"] / "result.json").unlink()
+
+                def timeout_after_clone_utmctl(*args: str) -> str:
+                    if args[0] == "clone":
+                        base_utm(*args)
+                        raise subprocess.TimeoutExpired(["utmctl", *args], 60)
+                    return base_utm(*args)
+
+                with (
+                    mock.patch.object(
+                        runner, "utmctl", side_effect=timeout_after_clone_utmctl
+                    ),
+                    self.assertRaises(subprocess.TimeoutExpired),
+                ):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec={
+                            "id": t_clone_timeout["id"],
+                            "category": t_clone_timeout["category"],
+                            "path": t_clone_timeout["path"],
+                            "sha256": t_clone_timeout["sha256"],
+                            "prompt": t_clone_timeout["prompt"],
+                        },
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(ok_adapter),
+                    )
+                # Verify orphan clone was destroyed and clone_in_progress.json cleared!
+                remaining_vms = runner.parse_utmctl_list(base_utm("list"))
+                self.assertEqual(len(remaining_vms), 1)
+                self.assertEqual(remaining_vms[0]["name"], "LiveStageMacArena")
+                self.assertFalse(
+                    (
+                        runs_root / "openjiuwen" / t_clone_timeout["id"] / "clone_in_progress.json"
+                    ).exists()
+                )
+
+                # Simulate hard SIGKILL mid-clone leaving clone_in_progress.json + registered VM:
+                # offline pending() rejects it, and live reconcile_in_progress_clones cleans it up!
+                orphan_name = "livestage-orphan-sigkill"
+                tpl_uuid = remaining_vms[0]["uuid"]
+                base_utm("clone", tpl_uuid, "--name", orphan_name)
+                self.assertEqual(len(runner.parse_utmctl_list(base_utm("list"))), 2)
+                in_prog_marker = (
+                    runs_root / "openjiuwen" / t_clone_timeout["id"] / "clone_in_progress.json"
+                )
+                in_prog_marker.write_text(
+                    json.dumps(
+                        {
+                            "release": macarena.EDITION,
+                            "product": "openjiuwen",
+                            "id": t_clone_timeout["id"],
+                            "clone_name": orphan_name,
+                            "expected_clone_bundle": str(work / "templates" / f"{orphan_name}.utm"),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "Unresolved disposable VM cleanup"):
+                    macarena.pending(
+                        plan_fixture,
+                        runs_root,
+                        "openjiuwen",
+                        [t_retry_ok["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
+                runner.reconcile_in_progress_clones(work, runs_root)
+                self.assertFalse(in_prog_marker.exists())
+                self.assertEqual(len(runner.parse_utmctl_list(base_utm("list"))), 1)
 
     def test_prompt_manifest_binding_and_runner_authenticated_trace_uniqueness(self):
         import contextlib as ctxlib
@@ -5115,7 +5354,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     return real_run(cmd, *args, **kwargs)
 
-                def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
                     gk = grader_dir / "grader_root_ed25519"
                     gk.write_text("root-key", encoding="utf-8")
                     return gk
@@ -5480,7 +5719,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     return real_run(cmd, *args, **kwargs)
 
-                def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
                     gk = grader_dir / "grader_root_ed25519"
                     gk.write_text("root-key", encoding="utf-8")
                     return gk
@@ -5533,19 +5772,46 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                 # All three profile-violating trials received score=0 and status='failed' even
                 # though the guest evaluator returned 'true' and the adapters wrote 'completed'.
+                # Resume preserves them as terminal zero-credit failures (todo == []), while any
+                # attempt to forge status='completed' or score=1 fails closed!
                 for bad_uid in (
                     t_wrong_model["id"],
                     t_wrong_effort["id"],
                     t_zero_calls["id"],
                 ):
-                    bad_rec = json.loads(
-                        (runs_root / "openjiuwen" / bad_uid / "result.json").read_bytes()
-                    )
+                    bad_file = runs_root / "openjiuwen" / bad_uid / "result.json"
+                    orig_bad_bytes = bad_file.read_bytes()
+                    bad_rec = json.loads(orig_bad_bytes)
                     self.assertEqual(bad_rec["trial"]["score"], 0)
                     self.assertEqual(bad_rec["trial"]["upstream_score"], 0)
                     self.assertEqual(bad_rec["trial"]["status"], "failed")
+                    self.assertEqual(
+                        macarena.pending(
+                            plan_data,
+                            runs_root,
+                            "openjiuwen",
+                            [bad_uid],
+                            profile=profile,
+                            product_meta=product_meta,
+                            require_proxy=True,
+                        ),
+                        [],
+                    )
+                    bad_tdir = runs_root / "openjiuwen" / bad_uid / bad_rec["trace_dir"]
+                    orig_ev_bytes = (bad_tdir / "agent_result.json").read_bytes()
+                    forged_ev = json.loads(orig_ev_bytes)
+                    forged_ev["status"] = "completed"
+                    forged_ev_raw = json.dumps(forged_ev).encode("utf-8")
+                    (bad_tdir / "agent_result.json").write_bytes(forged_ev_raw)
+                    forged_rec = json.loads(orig_bad_bytes)
+                    forged_rec["trial"]["status"] = "completed"
+                    forged_rec["trial"]["score"] = 1
+                    forged_rec["trial"]["trace"] = hashlib.sha256(forged_ev_raw).hexdigest()
+                    forged_rec_raw = json.dumps(forged_rec).encode("utf-8")
+                    bad_file.write_bytes(forged_rec_raw)
+                    (bad_tdir / "result.json").write_bytes(forged_rec_raw)
                     with self.assertRaisesRegex(
-                        ValueError, "profile-violating|without verified provider requests"
+                        ValueError, "cannot claim completion|without verified provider requests"
                     ):
                         macarena.pending(
                             plan_data,
@@ -5556,6 +5822,9 @@ class MacArenaInventoryTests(unittest.TestCase):
                             product_meta=product_meta,
                             require_proxy=True,
                         )
+                    (bad_tdir / "agent_result.json").write_bytes(orig_ev_bytes)
+                    (bad_tdir / "result.json").write_bytes(orig_bad_bytes)
+                    bad_file.write_bytes(orig_bad_bytes)
 
                 # Compliant trial passes both live grading and offline reconciliation.
                 good_rec = json.loads(

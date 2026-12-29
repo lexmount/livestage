@@ -223,3 +223,161 @@ class MacArenaStudyTests(unittest.TestCase):
                 self.assertNotIn("openJiuwen", findings)
                 self.assertNotIn("deepseek-harness", findings)
                 self.assertNotIn("NVIDIA NOCA", findings)
+
+    def test_export_to_report_escapes_product_headers_without_double_escaping(self):
+        import hashlib
+
+        from bs4 import BeautifulSoup
+
+        from livestage import macarena_results
+
+        items = macarena.inventory()
+        xss_name = "<img src=x onerror=alert(9)><script>alert(8)</script>"
+        profile = {
+            "model": "deepseek-v4.1-flash-1214",
+            "reasoning_effort": "high",
+            "max_turns": 60,
+            "timeout_s": 1800,
+        }
+        prod_meta = {
+            "name": xss_name,
+            "revision": "3333333333333333333333333333333333333333",
+            "repository": "https://github.com/example/xss-agent",
+        }
+        plan_data = {
+            "release": macarena.EDITION,
+            "revision": macarena.REVISION,
+            "source": macarena.SOURCE,
+            "tasks_verified": True,
+            "products": ["xss-agent"],
+            "overrides": sorted(macarena.overrides()),
+            "trials": [
+                {
+                    "id": item["id"],
+                    "category": item["category"],
+                    "path": item["path"],
+                    "sha256": item["sha256"],
+                    "prompt": item["prompt"],
+                }
+                for item in items
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cohort = root / "cohort"
+            cohort.mkdir()
+            (cohort / "plan.json").write_text(json.dumps(plan_data), encoding="utf-8")
+            (cohort / "profile.json").write_text(json.dumps(profile), encoding="utf-8")
+            (cohort / "products.json").write_text(
+                json.dumps({"xss-agent": prod_meta}), encoding="utf-8"
+            )
+            for idx, item in enumerate(items):
+                tdir = cohort / "runs/xss-agent" / item["id"] / "attempt-1"
+                tdir.mkdir(parents=True)
+                tok = f"xss-tok-{idx}"
+                (tdir / "adapter_request.json").write_text(
+                    json.dumps(
+                        {
+                            "product": "xss-agent",
+                            "product_name": xss_name,
+                            "product_revision": prod_meta["revision"],
+                            "product_repository": prod_meta["repository"],
+                            "task_id": item["id"],
+                            "instruction": item["prompt"],
+                            "trial_token": tok,
+                            **profile,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                prov_bytes = json.dumps(
+                    {
+                        "product": "xss-agent",
+                        "task_id": item["id"],
+                        "trial_token": tok,
+                        "proxy_configured": True,
+                        "expected_model": profile["model"],
+                        "expected_reasoning_effort": profile["reasoning_effort"],
+                        "accepted_count": 1,
+                        "rejected_count": 0,
+                        "requests": [
+                            {
+                                "seq": 1,
+                                "method": "POST",
+                                "path": "/v1/chat/completions",
+                                "accepted": True,
+                                "model": profile["model"],
+                                "reasoning_effort": profile["reasoning_effort"],
+                                "body_sha256": "c" * 64,
+                                "status_code": 200,
+                            }
+                        ],
+                    }
+                ).encode("utf-8")
+                (tdir / "provider_requests.json").write_bytes(prov_bytes)
+                ev_bytes = json.dumps(
+                    {
+                        "product": "xss-agent",
+                        "task_id": item["id"],
+                        "trial_token": tok,
+                        "provider_requests_sha256": hashlib.sha256(prov_bytes).hexdigest(),
+                        "status": "completed",
+                        "turns": 5,
+                        "actions": 8,
+                        "elapsed_ms": 10000,
+                        "input_tokens": 2000,
+                        "cache_read_tokens": 1000,
+                        "output_tokens": 100,
+                    }
+                ).encode("utf-8")
+                (tdir / "agent_result.json").write_bytes(ev_bytes)
+                (tdir / "start.png").write_bytes(b"png")
+                (tdir / "final.png").write_bytes(b"png")
+                rec_bytes = json.dumps(
+                    {
+                        "release": macarena.EDITION,
+                        "product": "xss-agent",
+                        "product_meta": prod_meta,
+                        "profile": profile,
+                        "id": item["id"],
+                        "category": item["category"],
+                        "task_sha256": item["sha256"],
+                        "trace_dir": "attempt-1",
+                        "trial": {
+                            "score": 1 if idx == 0 else 0,
+                            "upstream_score": 0,
+                            "status": "completed",
+                            "turns": 5,
+                            "actions": 8,
+                            "elapsed_ms": 10500,
+                            "input_tokens": 2000,
+                            "cache_read_tokens": 1000,
+                            "output_tokens": 100,
+                            "trace": hashlib.sha256(ev_bytes).hexdigest(),
+                        },
+                    }
+                ).encode("utf-8")
+                (tdir / "result.json").write_bytes(rec_bytes)
+                (tdir.parent / "result.json").write_bytes(rec_bytes)
+
+            exported = macarena_results.export(cohort)
+            src = root / "exported.json"
+            src.write_text(json.dumps(exported), encoding="utf-8")
+            out = root / "report"
+            build(src, out)
+            for lang in ("en", "zh"):
+                for html_file in sorted((out / lang).glob("*.html")):
+                    text = html_file.read_text(encoding="utf-8")
+                    self.assertNotIn("<img src=x", text, html_file.name)
+                    self.assertNotIn("<script>alert(", text, html_file.name)
+                    self.assertNotIn("&amp;lt;", text, html_file.name)
+                    doc = BeautifulSoup(text, "html.parser")
+                    self.assertEqual(doc.find_all("img"), [], html_file.name)
+                    self.assertEqual(len(doc.find_all("script")), 2, html_file.name)
+                for page_with_header in ("index.html", "findings.html", "data.html", "review.html"):
+                    doc = BeautifulSoup(
+                        (out / lang / page_with_header).read_text(encoding="utf-8"),
+                        "html.parser",
+                    )
+                    th_texts = [th.get_text() for th in doc.find_all("th")]
+                    self.assertIn(xss_name, th_texts, page_with_header)

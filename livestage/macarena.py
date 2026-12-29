@@ -380,59 +380,83 @@ def reconcile_provider_evidence(
             actual_rej += 1
     if actual_acc != acc_count or actual_rej != rej_count:
         raise ValueError("Provider request tally mismatch")
-    if rej_count > 0 or agent_data.get("profile_violation"):
-        raise ValueError(
-            f"Rejected or profile-violating provider request recorded for {product} {task_id}"
-        )
     if not proxy_cfg and (acc_count > 0 or len(reqs) > 0):
         raise ValueError("Unproxied trial cannot record gateway requests")
-    claims_model_work = (
+    has_profile_failure = rej_count > 0 or bool(agent_data.get("profile_violation"))
+    if has_profile_failure:
+        if (
+            trial["status"] not in ("failed", "timeout")
+            or trial["score"] != 0
+            or trial["upstream_score"] != 0
+        ):
+            raise ValueError(
+                f"Profile-violating trial cannot claim completion or credit for {product} {task_id}"
+            )
+    claims_credit_or_done = (
         trial["status"] == "completed"
         or trial["score"] > 0
         or (trial["upstream_score"] or 0) > 0
-        or trial["turns"] > 0
+    )
+    claims_turns_or_tokens = (
+        trial["turns"] > 0
         or trial["input_tokens"] > 0
         or trial["output_tokens"] > 0
     )
-    if proxy_cfg and claims_model_work and acc_count == 0:
-        raise ValueError(
-            f"Trial claims model execution without verified provider requests for {product} {task_id}"
-        )
+    if proxy_cfg and acc_count == 0:
+        if claims_credit_or_done:
+            raise ValueError(
+                f"Trial claims completion or credit without verified provider requests for {product} {task_id}"
+            )
+        if claims_turns_or_tokens and not has_profile_failure:
+            raise ValueError(
+                f"Trial claims model execution without verified provider requests for {product} {task_id}"
+            )
 
 
 def check_clean_vm_state(runs_root):
-    """Fail closed if any product/task directory under `runs_root` has `cleanup_failed.json`."""
+    """Fail closed on symlinked task folders or unresolved clone/cleanup markers under `runs_root`."""
     root = Path(runs_root)
     if root.is_symlink():
         raise ValueError(f"Invalid symlinked runs directory: {root}")
     if not root.exists():
         return
-    root_marker = root / "cleanup_failed.json"
-    if root_marker.exists() or root_marker.is_symlink():
-        raise ValueError(
-            "Unresolved disposable VM cleanup failure in runs root; "
-            "verify orphaned UTM clone removal before resuming or exporting"
-        )
+    canon_root = root.resolve()
+    for marker_name in ("cleanup_failed.json", "clone_in_progress.json"):
+        root_marker = root / marker_name
+        if root_marker.exists() or root_marker.is_symlink():
+            raise ValueError(
+                "Unresolved disposable VM cleanup failure in runs root; "
+                "verify orphaned UTM clone removal before resuming or exporting"
+            )
     for prod_dir in sorted(root.iterdir()):
         if prod_dir.is_symlink():
             raise ValueError(f"Invalid symlinked product directory: {prod_dir}")
         if not prod_dir.is_dir():
             continue
-        prod_marker = prod_dir / "cleanup_failed.json"
-        if prod_marker.exists() or prod_marker.is_symlink():
-            raise ValueError(
-                f"Unresolved disposable VM cleanup failure in {prod_dir.name}; "
-                "verify orphaned UTM clone removal before resuming or exporting"
-            )
-        for task_dir in sorted(prod_dir.iterdir()):
-            if not task_dir.is_dir() and not task_dir.is_symlink():
-                continue
-            marker = task_dir / "cleanup_failed.json"
-            if marker.exists() or marker.is_symlink():
+        if prod_dir.resolve().parent != canon_root:
+            raise ValueError(f"Product directory escapes runs root: {prod_dir}")
+        canon_prod = prod_dir.resolve()
+        for marker_name in ("cleanup_failed.json", "clone_in_progress.json"):
+            prod_marker = prod_dir / marker_name
+            if prod_marker.exists() or prod_marker.is_symlink():
                 raise ValueError(
-                    f"Unresolved disposable VM cleanup failure for {prod_dir.name} {task_dir.name}; "
+                    f"Unresolved disposable VM cleanup failure in {prod_dir.name}; "
                     "verify orphaned UTM clone removal before resuming or exporting"
                 )
+        for task_dir in sorted(prod_dir.iterdir()):
+            if task_dir.is_symlink():
+                raise ValueError(f"Invalid symlinked task directory: {task_dir}")
+            if not task_dir.is_dir():
+                continue
+            if task_dir.resolve().parent != canon_prod:
+                raise ValueError(f"Task directory escapes product folder: {task_dir}")
+            for marker_name in ("cleanup_failed.json", "clone_in_progress.json"):
+                marker = task_dir / marker_name
+                if marker.exists() or marker.is_symlink():
+                    raise ValueError(
+                        f"Unresolved disposable VM cleanup failure for {prod_dir.name} {task_dir.name}; "
+                        "verify orphaned UTM clone removal before resuming or exporting"
+                    )
 
 
 def plan(checkout, products=tuple(LABELS)):
@@ -517,17 +541,23 @@ def pending(
 
     runs_root = Path(runs_root)
     check_clean_vm_state(runs_root)
+    prod_folder = runs_root / product
+    if prod_folder.is_symlink():
+        raise ValueError(f"Invalid symlinked product directory: {prod_folder}")
     todo = []
     seen_traces = set()
     seen_tokens = set()
     for uid in selected:
-        folder = runs_root / product / uid
-        cleanup_file = folder / "cleanup_failed.json"
-        if cleanup_file.exists() or cleanup_file.is_symlink():
-            raise ValueError(
-                f"Unresolved disposable VM cleanup failure for {product} {uid}; "
-                "verify orphaned UTM clone removal before resuming or exporting"
-            )
+        folder = prod_folder / uid
+        if folder.is_symlink():
+            raise ValueError(f"Invalid symlinked task directory for {product} {uid}")
+        for marker_name in ("cleanup_failed.json", "clone_in_progress.json"):
+            marker_file = folder / marker_name
+            if marker_file.exists() or marker_file.is_symlink():
+                raise ValueError(
+                    f"Unresolved disposable VM cleanup failure for {product} {uid}; "
+                    "verify orphaned UTM clone removal before resuming or exporting"
+                )
         attempt_file = folder / "attempt.json"
         if attempt_file.exists() or attempt_file.is_symlink():
             raise ValueError(
@@ -571,8 +601,14 @@ def pending(
         trace_name = saved.get("trace_dir")
         if not isinstance(trace_name, str) or not trace_name:
             raise ValueError(f"Missing trace directory for {product} {uid}")
-        trace_dir = (folder / trace_name).resolve()
-        if trace_dir.parent != folder.resolve() or not trace_dir.is_dir():
+        raw_trace_dir = folder / trace_name
+        if raw_trace_dir.is_symlink():
+            raise ValueError(f"Invalid symlinked trace path for {product} {uid}")
+        canon_folder = folder.resolve()
+        if canon_folder.parent != prod_folder.resolve():
+            raise ValueError(f"Task directory escapes product folder for {product} {uid}")
+        trace_dir = raw_trace_dir.resolve()
+        if trace_dir.parent != canon_folder or not trace_dir.is_dir():
             raise ValueError(f"Invalid trace path for {product} {uid}")
         req_file = trace_dir / "adapter_request.json"
         prov_file = trace_dir / "provider_requests.json"
