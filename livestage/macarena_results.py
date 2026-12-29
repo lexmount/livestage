@@ -157,6 +157,7 @@ def export(
             pid,
             profile=saved_profile,
             product_meta=meta,
+            require_proxy=True,
         ):
             raise ValueError(f"Incomplete MacArena cohort for {pid}")
 

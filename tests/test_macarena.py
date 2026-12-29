@@ -175,12 +175,39 @@ def _write_completed_trial(
         ),
         encoding="utf-8",
     )
+    prov_payload = json.dumps(
+        dict(
+            product=product,
+            task_id=item["id"],
+            trial_token=trial_token,
+            proxy_configured=True,
+            expected_model=profile["model"],
+            expected_reasoning_effort=profile["reasoning_effort"],
+            accepted_count=1,
+            rejected_count=0,
+            requests=[
+                dict(
+                    seq=1,
+                    method="POST",
+                    path="/v1/chat/completions",
+                    accepted=True,
+                    model=profile["model"],
+                    reasoning_effort=profile["reasoning_effort"],
+                    body_sha256="b" * 64,
+                    status_code=200,
+                )
+            ],
+        )
+    ).encode("utf-8")
+    (tdir / "provider_requests.json").write_bytes(prov_payload)
+    prov_sha = hashlib.sha256(prov_payload).hexdigest()
     raw_payload = json.dumps(
         dict(
             tag=extra_tag,
             product=product,
             task_id=item["id"],
             trial_token=trial_token,
+            provider_requests_sha256=prov_sha,
             status=status,
             turns=12,
             actions=25,
@@ -2286,11 +2313,21 @@ class MacArenaInventoryTests(unittest.TestCase):
                 mock.patch.object(runner, "MAX_PROXY_CONCURRENT_REQS", 2),
                 mock.patch.object(runner, "MAX_GATEWAY_CONCURRENT_CONNS", 4),
             ):
+                gw_profile = {
+                    "model": "deepseek-v4.1-flash-1214",
+                    "reasoning_effort": "high",
+                    "max_turns": 60,
+                    "timeout_s": 60,
+                }
+                valid_req_body = (
+                    b'{"model":"deepseek-v4.1-flash-1214","reasoning_effort":"high","messages":[]}'
+                )
                 gw = runner._TrialGateway(
                     "127.0.0.1",
                     allow_cdp=False,
                     provider_url=f"http://127.0.0.1:{up_port}/v1",
                     api_key="real-secret-token",
+                    profile=gw_profile,
                     timeout_s=60,
                 )
                 try:
@@ -2298,10 +2335,10 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                     # 1) Normal bounded request succeeds and injects upstream Authorization.
                     conn = http.client.HTTPConnection("127.0.0.1", gw.api_port, timeout=5)
-                    conn.request("POST", "/v1/chat/completions", body=b'{"ok":1}')
+                    conn.request("POST", "/v1/chat/completions", body=valid_req_body)
                     resp = conn.getresponse()
                     self.assertEqual(resp.status, 200)
-                    self.assertEqual(json.loads(resp.read())["len"], 8)
+                    self.assertEqual(json.loads(resp.read())["len"], len(valid_req_body))
                     conn.close()
                     self.assertEqual(seen_auth[-1], "Bearer real-secret-token")
 
@@ -2364,7 +2401,7 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                     # 5) Gateway recovers cleanly after slow/excess clients are dropped.
                     conn2 = http.client.HTTPConnection("127.0.0.1", gw.api_port, timeout=5)
-                    conn2.request("POST", "/v1/chat/completions", body=b'{"ok":2}')
+                    conn2.request("POST", "/v1/chat/completions", body=valid_req_body)
                     resp2 = conn2.getresponse()
                     self.assertEqual(resp2.status, 200)
                     conn2.close()
@@ -4671,6 +4708,12 @@ class MacArenaInventoryTests(unittest.TestCase):
                 allow_cdp=True,
                 provider_url="ftp://invalid-provider.example/v1",
                 api_key="secret",
+                profile={
+                    "model": "deepseek-v4.1-flash-1214",
+                    "reasoning_effort": "high",
+                    "max_turns": 60,
+                    "timeout_s": 60,
+                },
             )
         self.assertEqual(len(leaked_ports), 3)
         for port in leaked_ports:
@@ -4879,8 +4922,83 @@ class MacArenaInventoryTests(unittest.TestCase):
                 self.assertTrue(cleanup_receipt.is_file())
                 self.assertFalse((runs_root / "openjiuwen" / t_unreached["id"]).exists())
 
+                # 2c) Restart after persistent deletion failure MUST fail closed on resume,
+                #     even when guest_http/utmctl are healthy OR when selecting another task!
+                delete_state["mode"] = "transient_once"
+                delete_state["clone_creations"] = 0
+                plan_fixture = {
+                    "release": macarena.EDITION,
+                    "revision": macarena.REVISION,
+                    "source": macarena.SOURCE,
+                    "tasks_verified": True,
+                    "products": ["openjiuwen"],
+                    "overrides": sorted(macarena.overrides()),
+                    "trials": [
+                        {
+                            "id": it["id"],
+                            "category": it["category"],
+                            "path": it["path"],
+                            "sha256": it["sha256"],
+                            "prompt": it["prompt"],
+                        }
+                        for it in items
+                    ],
+                }
+                for restart_ids in ([t_delete_fail["id"]], [t_unreached["id"]]):
+                    with self.assertRaisesRegex(ValueError, "Unresolved disposable VM cleanup"):
+                        macarena.pending(
+                            plan_fixture,
+                            runs_root,
+                            "openjiuwen",
+                            restart_ids,
+                            profile=profile,
+                            product_meta=product_meta,
+                        )
+                    with (
+                        mock.patch.object(runner.macarena, "plan", return_value=plan_fixture),
+                        mock.patch.object(
+                            sys,
+                            "argv",
+                            [
+                                "run.py",
+                                str(upstream),
+                                str(work),
+                                str(out_dir),
+                                "--product",
+                                "openjiuwen",
+                                "--adapter-cmd",
+                                str(ok_adapter),
+                                "--ids",
+                                *restart_ids,
+                            ],
+                        ),
+                        self.assertRaises(SystemExit) as restart_exit,
+                    ):
+                        runner.main()
+                    self.assertNotEqual(restart_exit.exception.code, 0)
+                    self.assertEqual(delete_state["clone_creations"], 0)
+
+                # Even a completed cohort cannot be exported while cleanup_failed.json remains!
+                for idx, it in enumerate(items):
+                    _write_completed_trial(
+                        runs_root,
+                        "openjiuwen",
+                        product_meta,
+                        profile,
+                        it,
+                        score=1,
+                        status="completed",
+                        elapsed_ms=2000,
+                        extra_tag=idx,
+                    )
+                (out_dir / "plan.json").write_text(json.dumps(plan_fixture), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Unresolved disposable VM cleanup"):
+                    macarena_results.export(out_dir)
+
     def test_prompt_manifest_binding_and_runner_authenticated_trace_uniqueness(self):
         import contextlib as ctxlib
+        import http.server
+        import threading
 
         runner = _load_runner()
         items = macarena.inventory()
@@ -4915,219 +5033,578 @@ class MacArenaInventoryTests(unittest.TestCase):
             ],
         )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            upstream = root / "upstream"
-            for target in (first, second):
-                tf = upstream / target["path"]
-                tf.parent.mkdir(parents=True, exist_ok=True)
-                tf.write_text(
-                    json.dumps(
-                        {
-                            "id": target["id"],
-                            "instruction": target["prompt"],
-                            "before_grading_delay_seconds": 0,
-                            "evaluator": [["echo true", 100]],
-                        }
-                    ),
+        class MockProvider(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    _ = self.rfile.read(n)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"id":"cmpl-1"}')
+
+        prov_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockProvider)
+        prov_port = int(prov_srv.server_address[1])
+        threading.Thread(target=prov_srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                upstream = root / "upstream"
+                for target in (first, second):
+                    tf = upstream / target["path"]
+                    tf.parent.mkdir(parents=True, exist_ok=True)
+                    tf.write_text(
+                        json.dumps(
+                            {
+                                "id": target["id"],
+                                "instruction": target["prompt"],
+                                "before_grading_delay_seconds": 0,
+                                "evaluator": [["echo true", 100]],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                (upstream / "vm_files/server").mkdir(parents=True)
+                (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+                work = root / "work"
+                _write_valid_utm_template(work)
+                (work / "guest_key").write_text("admin-key", encoding="utf-8")
+                out_dir = root / "out"
+                runs_root = out_dir / "runs"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+
+                # Adapter sends a valid profile-bound inference call, then writes byte-identical
+                # JSON across every task AND attempts to spoof product / task_id / trial_token;
+                # runner MUST overwrite them so trace digests never collide across tasks.
+                const_adapter = bin_dir / "constant_output.py"
+                const_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "body = json.dumps({'model': req['model'], 'reasoning_effort': req['reasoning_effort'], 'messages': []}).encode()\n"
+                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={'Content-Type': 'application/json'}, method='POST')\n"
+                    "assert opener.open(r, timeout=5).status == 200\n"
+                    "pathlib.Path(sys.argv[2]).write_text(\n"
+                    '    \'{"product":"spoofed","task_id":"spoofed","trial_token":"fixed-nonce",\'\n'
+                    '    \'"status":"completed","turns":1,"actions":1,"elapsed_ms":40,\'\n'
+                    '    \'"input_tokens":10,"cache_read_tokens":0,"output_tokens":5}\'\n'
+                    ")\n",
                     encoding="utf-8",
                 )
-            (upstream / "vm_files/server").mkdir(parents=True)
-            (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+                const_adapter.chmod(0o755)
 
-            work = root / "work"
-            _write_valid_utm_template(work)
-            (work / "guest_key").write_text("admin-key", encoding="utf-8")
-            out_dir = root / "out"
-            runs_root = out_dir / "runs"
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = bin_dir / "stub-sandbox.sh"
+                    stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+                else:
+                    sandbox_patch = ctxlib.nullcontext()
 
-            # Adapter writes byte-identical JSON across every task AND attempts to spoof
-            # product / task_id / trial_token; runner MUST overwrite them with runner-owned
-            # identity so trace digests never collide across tasks.
-            const_adapter = bin_dir / "constant_output.py"
-            const_adapter.write_text(
-                "#!/usr/bin/env python3\n"
-                "import pathlib, sys\n"
-                "pathlib.Path(sys.argv[2]).write_text(\n"
-                '    \'{"product":"spoofed","task_id":"spoofed","trial_token":"fixed-nonce",\'\n'
-                '    \'"status":"completed","turns":1,"actions":1,"elapsed_ms":40,\'\n'
-                '    \'"input_tokens":10,"cache_read_tokens":0,"output_tokens":5}\'\n'
-                ")\n",
-                encoding="utf-8",
-            )
-            const_adapter.chmod(0o755)
+                real_run = subprocess.run
 
-            if not Path("/usr/bin/sandbox-exec").is_file():
-                stub_sb = bin_dir / "stub-sandbox.sh"
-                stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
-                stub_sb.chmod(0o755)
-                sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
-            else:
-                sandbox_patch = ctxlib.nullcontext()
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_run(cmd, *args, **kwargs)
 
-            real_run = subprocess.run
+                def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                    gk = grader_dir / "grader_root_ed25519"
+                    gk.write_text("root-key", encoding="utf-8")
+                    return gk
 
-            def fake_run(cmd, *args, **kwargs):
-                if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
-                    return subprocess.CompletedProcess(cmd, 0, "", "")
-                return real_run(cmd, *args, **kwargs)
+                by_id = {t["id"]: t for t in plan_data["trials"]}
+                with (
+                    sandbox_patch,
+                    mock.patch.dict(
+                        os.environ,
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{prov_port}/v1"},
+                    ),
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                    mock.patch.object(
+                        runner, "provision_grader_channel", side_effect=fake_grader_provision
+                    ),
+                    mock.patch.object(runner, "guest_http", return_value=b"png"),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(
+                        runner,
+                        "run_grader_bash",
+                        return_value={"status": "success", "output": "true", "returncode": 0},
+                    ),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                ):
+                    for uid in (first["id"], second["id"]):
+                        runner.run_single_trial(
+                            upstream=upstream,
+                            work=work,
+                            runs_root=runs_root,
+                            product="openjiuwen",
+                            product_meta=product_meta,
+                            profile=profile,
+                            trial_spec=by_id[uid],
+                            ov=None,
+                            template_name="LiveStageMacArena",
+                            adapter_cmd=str(const_adapter),
+                        )
 
-            def fake_grader_provision(ip, bootstrap_key, grader_dir):
-                gk = grader_dir / "grader_root_ed25519"
-                gk.write_text("root-key", encoding="utf-8")
-                return gk
-
-            by_id = {t["id"]: t for t in plan_data["trials"]}
-            with (
-                sandbox_patch,
-                mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
-                mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
-                mock.patch.object(
-                    runner, "provision_grader_channel", side_effect=fake_grader_provision
-                ),
-                mock.patch.object(runner, "guest_http", return_value=b"png"),
-                mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
-                mock.patch.object(
-                    runner,
-                    "run_grader_bash",
-                    return_value={"status": "success", "output": "true", "returncode": 0},
-                ),
-                mock.patch.object(runner, "probe_guest_cdp", return_value=""),
-                mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
-            ):
-                for uid in (first["id"], second["id"]):
-                    runner.run_single_trial(
-                        upstream=upstream,
-                        work=work,
-                        runs_root=runs_root,
-                        product="openjiuwen",
-                        product_meta=product_meta,
+                rec1 = json.loads(
+                    (runs_root / "openjiuwen" / first["id"] / "result.json").read_bytes()
+                )
+                rec2 = json.loads(
+                    (runs_root / "openjiuwen" / second["id"] / "result.json").read_bytes()
+                )
+                self.assertNotEqual(rec1["trial"]["trace"], rec2["trial"]["trace"])
+                ev1 = json.loads(
+                    (
+                        runs_root
+                        / "openjiuwen"
+                        / first["id"]
+                        / rec1["trace_dir"]
+                        / "agent_result.json"
+                    ).read_bytes()
+                )
+                ev2 = json.loads(
+                    (
+                        runs_root
+                        / "openjiuwen"
+                        / second["id"]
+                        / rec2["trace_dir"]
+                        / "agent_result.json"
+                    ).read_bytes()
+                )
+                self.assertEqual(ev1["product"], "openjiuwen")
+                self.assertEqual(ev1["task_id"], first["id"])
+                self.assertNotEqual(ev1["trial_token"], "fixed-nonce")
+                self.assertNotEqual(ev1["trial_token"], ev2["trial_token"])
+                self.assertEqual(
+                    macarena.pending(
+                        plan_data,
+                        runs_root,
+                        "openjiuwen",
+                        [first["id"], second["id"]],
                         profile=profile,
-                        trial_spec=by_id[uid],
-                        ov=None,
-                        template_name="LiveStageMacArena",
-                        adapter_cmd=str(const_adapter),
-                    )
+                        product_meta=product_meta,
+                        require_proxy=True,
+                    ),
+                    [],
+                )
 
-            rec1 = json.loads((runs_root / "openjiuwen" / first["id"] / "result.json").read_bytes())
-            rec2 = json.loads(
-                (runs_root / "openjiuwen" / second["id"] / "result.json").read_bytes()
-            )
-            self.assertNotEqual(rec1["trial"]["trace"], rec2["trial"]["trace"])
-            ev1 = json.loads(
-                (
-                    runs_root / "openjiuwen" / first["id"] / rec1["trace_dir"] / "agent_result.json"
+                # Fill remaining 47 tasks and verify full export succeeds with canonical prompts.
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "profile.json").write_text(json.dumps(profile), encoding="utf-8")
+                (out_dir / "products.json").write_text(
+                    json.dumps({"openjiuwen": product_meta}), encoding="utf-8"
+                )
+                (out_dir / "plan.json").write_text(json.dumps(plan_data), encoding="utf-8")
+                for idx, item in enumerate(items[2:], start=2):
+                    _write_completed_trial(
+                        runs_root,
+                        "openjiuwen",
+                        product_meta,
+                        profile,
+                        item,
+                        score=1,
+                        status="completed",
+                        elapsed_ms=4000,
+                        extra_tag=idx,
+                    )
+                exported = macarena_results.export(out_dir)
+                self.assertEqual(exported["rows"][0]["prompt"], first["prompt"])
+
+                # 1) Tampering with prompt in plan.json MUST fail closed in both pending() and export().
+                tampered_plan = json.loads(json.dumps(plan_data))
+                tampered_plan["trials"][0]["prompt"] = "Tampered instruction in plan.json"
+                with self.assertRaisesRegex(ValueError, "Plan inventory differs"):
+                    macarena.pending(
+                        tampered_plan,
+                        runs_root,
+                        "openjiuwen",
+                        [first["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
+                (out_dir / "plan.json").write_text(json.dumps(tampered_plan), encoding="utf-8")
+                with self.assertRaisesRegex(
+                    ValueError, "Plan inventory differs|Plan prompt differs"
+                ):
+                    macarena_results.export(out_dir)
+                (out_dir / "plan.json").write_text(json.dumps(plan_data), encoding="utf-8")
+
+                # 2) Tampering with instruction in adapter_request.json MUST fail closed in pending().
+                req1_path = (
+                    runs_root
+                    / "openjiuwen"
+                    / first["id"]
+                    / rec1["trace_dir"]
+                    / "adapter_request.json"
+                )
+                orig_req1 = req1_path.read_bytes()
+                bad_req1 = json.loads(orig_req1)
+                bad_req1["instruction"] = "Modified instruction in adapter_request"
+                req1_path.write_text(json.dumps(bad_req1), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Adapter request differs"):
+                    macarena.pending(
+                        plan_data,
+                        runs_root,
+                        "openjiuwen",
+                        [first["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
+                req1_path.write_bytes(orig_req1)
+
+                # 3) Swapping agent_result.json (+ trace digest) from task 1 into task 2 MUST fail closed.
+                ev1_bytes = (
+                    runs_root
+                    / "openjiuwen"
+                    / first["id"]
+                    / rec1["trace_dir"]
+                    / "agent_result.json"
                 ).read_bytes()
-            )
-            ev2 = json.loads(
                 (
                     runs_root
                     / "openjiuwen"
                     / second["id"]
                     / rec2["trace_dir"]
                     / "agent_result.json"
-                ).read_bytes()
-            )
-            self.assertEqual(ev1["product"], "openjiuwen")
-            self.assertEqual(ev1["task_id"], first["id"])
-            self.assertNotEqual(ev1["trial_token"], "fixed-nonce")
-            self.assertNotEqual(ev1["trial_token"], ev2["trial_token"])
-            self.assertEqual(
-                macarena.pending(
-                    plan_data,
-                    runs_root,
-                    "openjiuwen",
-                    [first["id"], second["id"]],
-                    profile=profile,
-                    product_meta=product_meta,
-                ),
-                [],
-            )
-
-            # Fill remaining 47 tasks and verify full export succeeds with canonical prompts.
-            out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / "profile.json").write_text(json.dumps(profile), encoding="utf-8")
-            (out_dir / "products.json").write_text(
-                json.dumps({"openjiuwen": product_meta}), encoding="utf-8"
-            )
-            (out_dir / "plan.json").write_text(json.dumps(plan_data), encoding="utf-8")
-            for idx, item in enumerate(items[2:], start=2):
-                _write_completed_trial(
-                    runs_root,
-                    "openjiuwen",
-                    product_meta,
-                    profile,
-                    item,
-                    score=1,
-                    status="completed",
-                    elapsed_ms=4000,
-                    extra_tag=idx,
+                ).write_bytes(ev1_bytes)
+                swapped_rec2 = json.loads(json.dumps(rec2))
+                swapped_rec2["trial"]["trace"] = rec1["trial"]["trace"]
+                swapped_bytes = json.dumps(swapped_rec2).encode("utf-8")
+                (runs_root / "openjiuwen" / second["id"] / "result.json").write_bytes(
+                    swapped_bytes
                 )
-            exported = macarena_results.export(out_dir)
-            self.assertEqual(exported["rows"][0]["prompt"], first["prompt"])
+                (
+                    runs_root / "openjiuwen" / second["id"] / rec2["trace_dir"] / "result.json"
+                ).write_bytes(swapped_bytes)
+                with self.assertRaisesRegex(ValueError, "task_id binding mismatch"):
+                    macarena.pending(
+                        plan_data,
+                        runs_root,
+                        "openjiuwen",
+                        [second["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
+        finally:
+            prov_srv.shutdown()
+            prov_srv.server_close()
 
-            # 1) Tampering with prompt in plan.json MUST fail closed in both pending() and export().
-            tampered_plan = json.loads(json.dumps(plan_data))
-            tampered_plan["trials"][0]["prompt"] = "Tampered instruction in plan.json"
-            with self.assertRaisesRegex(ValueError, "Plan inventory differs"):
-                macarena.pending(
-                    tampered_plan,
-                    runs_root,
-                    "openjiuwen",
-                    [first["id"]],
-                    profile=profile,
-                    product_meta=product_meta,
-                )
-            (out_dir / "plan.json").write_text(json.dumps(tampered_plan), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Plan inventory differs|Plan prompt differs"):
-                macarena_results.export(out_dir)
-            (out_dir / "plan.json").write_text(json.dumps(plan_data), encoding="utf-8")
+    def test_provider_proxy_enforces_profile_model_and_effort_and_reconciles_offline(self):
+        import contextlib as ctxlib
+        import http.server
+        import threading
 
-            # 2) Tampering with instruction in adapter_request.json MUST fail closed in pending().
-            req1_path = (
-                runs_root
-                / "openjiuwen"
-                / first["id"]
-                / rec1["trace_dir"]
-                / "adapter_request.json"
-            )
-            orig_req1 = req1_path.read_bytes()
-            bad_req1 = json.loads(orig_req1)
-            bad_req1["instruction"] = "Modified instruction in adapter_request"
-            req1_path.write_text(json.dumps(bad_req1), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "Adapter request differs"):
-                macarena.pending(
-                    plan_data,
-                    runs_root,
-                    "openjiuwen",
-                    [first["id"]],
-                    profile=profile,
-                    product_meta=product_meta,
+        runner = _load_runner()
+        items = macarena.inventory()
+        t_wrong_model, t_wrong_effort, t_zero_calls, t_good = items[:4]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+        plan_data = dict(
+            release=macarena.EDITION,
+            revision=macarena.REVISION,
+            source=macarena.SOURCE,
+            tasks_verified=True,
+            products=["openjiuwen"],
+            overrides=sorted(macarena.overrides()),
+            trials=[
+                dict(
+                    id=item["id"],
+                    category=item["category"],
+                    path=item["path"],
+                    sha256=item["sha256"],
+                    prompt=item["prompt"],
                 )
-            req1_path.write_bytes(orig_req1)
+                for item in items
+            ],
+        )
 
-            # 3) Swapping agent_result.json (+ trace digest) from task 1 into task 2 MUST fail closed.
-            ev1_bytes = (
-                runs_root / "openjiuwen" / first["id"] / rec1["trace_dir"] / "agent_result.json"
-            ).read_bytes()
-            (
-                runs_root / "openjiuwen" / second["id"] / rec2["trace_dir"] / "agent_result.json"
-            ).write_bytes(ev1_bytes)
-            swapped_rec2 = json.loads(json.dumps(rec2))
-            swapped_rec2["trial"]["trace"] = rec1["trial"]["trace"]
-            swapped_bytes = json.dumps(swapped_rec2).encode("utf-8")
-            (runs_root / "openjiuwen" / second["id"] / "result.json").write_bytes(swapped_bytes)
-            (
-                runs_root / "openjiuwen" / second["id"] / rec2["trace_dir"] / "result.json"
-            ).write_bytes(swapped_bytes)
-            with self.assertRaisesRegex(ValueError, "task_id binding mismatch"):
-                macarena.pending(
-                    plan_data,
-                    runs_root,
-                    "openjiuwen",
-                    [second["id"]],
-                    profile=profile,
-                    product_meta=product_meta,
+        upstream_received: list[dict] = []
+
+        class UpstreamLLM(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(n) if n else b"{}"
+                upstream_received.append(json.loads(body))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"id":"resp-ok"}')
+
+        up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UpstreamLLM)
+        up_port = int(up_srv.server_address[1])
+        threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                upstream = root / "upstream"
+                for target in items:
+                    tf = upstream / target["path"]
+                    tf.parent.mkdir(parents=True, exist_ok=True)
+                    tf.write_text(
+                        json.dumps(
+                            {
+                                "id": target["id"],
+                                "instruction": target["prompt"],
+                                "before_grading_delay_seconds": 0,
+                                "evaluator": [["echo true", 100]],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                (upstream / "vm_files/server").mkdir(parents=True)
+                (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+                work = root / "work"
+                _write_valid_utm_template(work)
+                (work / "guest_key").write_text("admin-key", encoding="utf-8")
+                out_dir = root / "out"
+                runs_root = out_dir / "runs"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+
+                # 1) Adapter retains its own default model ('gpt-4.1') instead of req['model'].
+                wrong_model_adapter = bin_dir / "wrong_model.py"
+                wrong_model_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, urllib.error, urllib.request\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "body = json.dumps({'model': 'gpt-4.1', 'reasoning_effort': 'high', 'messages': []}).encode()\n"
+                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers={'Content-Type': 'application/json'}, method='POST')\n"
+                    "code = 0\n"
+                    "try:\n"
+                    "    opener.open(r, timeout=5)\n"
+                    "except urllib.error.HTTPError as exc:\n"
+                    "    code = exc.code\n"
+                    "assert code == 422, f'Expected 422, got {code}'\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 30, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
                 )
+                wrong_model_adapter.chmod(0o755)
+
+                # 2) Adapter uses right model but wrong/omitted/conflicting reasoning_effort.
+                wrong_effort_adapter = bin_dir / "wrong_effort.py"
+                wrong_effort_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, urllib.error, urllib.request\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "bad_bodies = [\n"
+                    "    {'model': 'deepseek-v4.1-flash-1214', 'reasoning_effort': 'low', 'messages': []},\n"
+                    "    {'model': 'deepseek-v4.1-flash-1214', 'messages': []},\n"
+                    "    {'model': 'deepseek-v4.1-flash-1214', 'reasoning': {'effort': 'medium'}, 'input': 'x'},\n"
+                    "    {'model': 'deepseek-v4.1-flash-1214', 'reasoning_effort': 'high', 'thinking': {'type': 'disabled'}, 'messages': []},\n"
+                    "]\n"
+                    "for payload in bad_bodies:\n"
+                    "    r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'}, method='POST')\n"
+                    "    try:\n"
+                    "        opener.open(r, timeout=5)\n"
+                    "        raise AssertionError('Expected 422')\n"
+                    "    except urllib.error.HTTPError as exc:\n"
+                    "        assert exc.code == 422, exc.code\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 30, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                wrong_effort_adapter.chmod(0o755)
+
+                # 3) Adapter skips the provider proxy altogether while claiming completion/tokens.
+                zero_calls_adapter = bin_dir / "zero_calls.py"
+                zero_calls_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 30, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                zero_calls_adapter.chmod(0o755)
+
+                # 4) Compliant adapter using configured model and reasoning.effort.
+                good_adapter = bin_dir / "good_profile.py"
+                good_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "body = json.dumps({'model': req['model'], 'reasoning': {'effort': req['reasoning_effort']}, 'input': 'go'}).encode()\n"
+                    "r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/responses', data=body, headers={'Content-Type': 'application/json'}, method='POST')\n"
+                    "assert opener.open(r, timeout=5).status == 200\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "    'elapsed_ms': 30, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                good_adapter.chmod(0o755)
+
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = bin_dir / "stub-sandbox.sh"
+                    stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+                else:
+                    sandbox_patch = ctxlib.nullcontext()
+
+                real_run = subprocess.run
+
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_run(cmd, *args, **kwargs)
+
+                def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                    gk = grader_dir / "grader_root_ed25519"
+                    gk.write_text("root-key", encoding="utf-8")
+                    return gk
+
+                by_id = {t["id"]: t for t in plan_data["trials"]}
+                with (
+                    sandbox_patch,
+                    mock.patch.dict(
+                        os.environ,
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{up_port}/v1"},
+                    ),
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                    mock.patch.object(
+                        runner, "provision_grader_channel", side_effect=fake_grader_provision
+                    ),
+                    mock.patch.object(runner, "guest_http", return_value=b"png"),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(
+                        runner,
+                        "run_grader_bash",
+                        return_value={"status": "success", "output": "true", "returncode": 0},
+                    ),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                ):
+                    for uid, script in (
+                        (t_wrong_model["id"], wrong_model_adapter),
+                        (t_wrong_effort["id"], wrong_effort_adapter),
+                        (t_zero_calls["id"], zero_calls_adapter),
+                        (t_good["id"], good_adapter),
+                    ):
+                        runner.run_single_trial(
+                            upstream=upstream,
+                            work=work,
+                            runs_root=runs_root,
+                            product="openjiuwen",
+                            product_meta=product_meta,
+                            profile=profile,
+                            trial_spec=by_id[uid],
+                            ov=None,
+                            template_name="LiveStageMacArena",
+                            adapter_cmd=str(script),
+                        )
+
+                # Upstream ONLY received the 1 compliant request from t_good (zero mismatched ones)!
+                self.assertEqual(len(upstream_received), 1)
+                self.assertEqual(upstream_received[0]["model"], "deepseek-v4.1-flash-1214")
+                self.assertEqual(upstream_received[0]["reasoning"]["effort"], "high")
+
+                # All three profile-violating trials received score=0 and status='failed' even
+                # though the guest evaluator returned 'true' and the adapters wrote 'completed'.
+                for bad_uid in (
+                    t_wrong_model["id"],
+                    t_wrong_effort["id"],
+                    t_zero_calls["id"],
+                ):
+                    bad_rec = json.loads(
+                        (runs_root / "openjiuwen" / bad_uid / "result.json").read_bytes()
+                    )
+                    self.assertEqual(bad_rec["trial"]["score"], 0)
+                    self.assertEqual(bad_rec["trial"]["upstream_score"], 0)
+                    self.assertEqual(bad_rec["trial"]["status"], "failed")
+                    with self.assertRaisesRegex(
+                        ValueError, "profile-violating|without verified provider requests"
+                    ):
+                        macarena.pending(
+                            plan_data,
+                            runs_root,
+                            "openjiuwen",
+                            [bad_uid],
+                            profile=profile,
+                            product_meta=product_meta,
+                            require_proxy=True,
+                        )
+
+                # Compliant trial passes both live grading and offline reconciliation.
+                good_rec = json.loads(
+                    (runs_root / "openjiuwen" / t_good["id"] / "result.json").read_bytes()
+                )
+                self.assertEqual(good_rec["trial"]["score"], 1)
+                self.assertEqual(good_rec["trial"]["status"], "completed")
+                self.assertEqual(
+                    macarena.pending(
+                        plan_data,
+                        runs_root,
+                        "openjiuwen",
+                        [t_good["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                        require_proxy=True,
+                    ),
+                    [],
+                )
+
+                # Even if someone rewrites provider_requests.json + agent_result.json + result.json
+                # hashes offline so an accepted entry used 'low' effort, export/pending fails closed!
+                good_tdir = runs_root / "openjiuwen" / t_good["id"] / good_rec["trace_dir"]
+                forged_prov = json.loads((good_tdir / "provider_requests.json").read_bytes())
+                forged_prov["requests"][0]["reasoning_effort"] = "low"
+                forged_prov_bytes = json.dumps(forged_prov).encode("utf-8")
+                (good_tdir / "provider_requests.json").write_bytes(forged_prov_bytes)
+                forged_ev = json.loads((good_tdir / "agent_result.json").read_bytes())
+                forged_ev["provider_requests_sha256"] = hashlib.sha256(
+                    forged_prov_bytes
+                ).hexdigest()
+                forged_ev_bytes = json.dumps(forged_ev).encode("utf-8")
+                (good_tdir / "agent_result.json").write_bytes(forged_ev_bytes)
+                good_rec["trial"]["trace"] = hashlib.sha256(forged_ev_bytes).hexdigest()
+                forged_rec_bytes = json.dumps(good_rec).encode("utf-8")
+                (good_tdir / "result.json").write_bytes(forged_rec_bytes)
+                (runs_root / "openjiuwen" / t_good["id"] / "result.json").write_bytes(
+                    forged_rec_bytes
+                )
+                with self.assertRaisesRegex(ValueError, "violates profile"):
+                    macarena.pending(
+                        plan_data,
+                        runs_root,
+                        "openjiuwen",
+                        [t_good["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                        require_proxy=True,
+                    )
+        finally:
+            up_srv.shutdown()
+            up_srv.server_close()

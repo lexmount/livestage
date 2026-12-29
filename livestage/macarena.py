@@ -295,6 +295,146 @@ def reconcile_agent_evidence(
         raise ValueError("Trial status differs from agent evidence")
 
 
+def reconcile_provider_evidence(
+    provider_data,
+    agent_data,
+    trial,
+    *,
+    provider_sha256,
+    product,
+    task_id,
+    trial_token,
+    profile,
+    require_proxy=False,
+):
+    """Verify recorded gateway inference requests match the trial and execution profile."""
+    if not isinstance(agent_data, dict):
+        raise ValueError("Agent evidence must be a JSON object")
+    rec_sha = agent_data.get("provider_requests_sha256")
+    if (
+        not isinstance(rec_sha, str)
+        or not _HEX64.fullmatch(rec_sha)
+        or rec_sha != provider_sha256
+    ):
+        raise ValueError("Agent evidence provider_requests_sha256 mismatch")
+    if not isinstance(provider_data, dict):
+        raise ValueError("Provider request evidence must be a JSON object")
+    if (
+        provider_data.get("product") != product
+        or provider_data.get("task_id") != task_id
+        or provider_data.get("trial_token") != trial_token
+    ):
+        raise ValueError("Provider request evidence trial identity mismatch")
+    exp_model = profile["model"]
+    exp_effort = profile["reasoning_effort"]
+    if (
+        provider_data.get("expected_model") != exp_model
+        or provider_data.get("expected_reasoning_effort") != exp_effort
+    ):
+        raise ValueError("Provider request evidence differs from execution profile")
+    proxy_cfg = provider_data.get("proxy_configured")
+    if not isinstance(proxy_cfg, bool):
+        raise ValueError("Invalid proxy_configured flag in provider request evidence")
+    if require_proxy and not proxy_cfg:
+        raise ValueError(
+            f"Controlled-study export requires gateway-verified provider proxy for {product} {task_id}"
+        )
+    acc_count = provider_data.get("accepted_count")
+    rej_count = provider_data.get("rejected_count")
+    reqs = provider_data.get("requests")
+    if (
+        type(acc_count) is not int
+        or acc_count < 0
+        or type(rej_count) is not int
+        or rej_count < 0
+        or not isinstance(reqs, list)
+        or len(reqs) != acc_count + rej_count
+    ):
+        raise ValueError("Inconsistent request counts in provider request evidence")
+    actual_acc = 0
+    actual_rej = 0
+    for idx, entry in enumerate(reqs, start=1):
+        if (
+            not isinstance(entry, dict)
+            or type(entry.get("seq")) is not int
+            or entry.get("seq") != idx
+            or not isinstance(entry.get("accepted"), bool)
+            or not isinstance(entry.get("method"), str)
+            or not isinstance(entry.get("path"), str)
+            or not isinstance(entry.get("body_sha256"), str)
+            or not _HEX64.fullmatch(entry["body_sha256"])
+            or type(entry.get("status_code")) is not int
+        ):
+            raise ValueError("Malformed entry in provider request evidence")
+        if entry["accepted"]:
+            actual_acc += 1
+            if (
+                entry["method"] != "POST"
+                or entry.get("model") != exp_model
+                or entry.get("reasoning_effort") != exp_effort
+            ):
+                raise ValueError(
+                    f"Provider request {idx} model or reasoning_effort violates profile"
+                )
+        else:
+            actual_rej += 1
+    if actual_acc != acc_count or actual_rej != rej_count:
+        raise ValueError("Provider request tally mismatch")
+    if rej_count > 0 or agent_data.get("profile_violation"):
+        raise ValueError(
+            f"Rejected or profile-violating provider request recorded for {product} {task_id}"
+        )
+    if not proxy_cfg and (acc_count > 0 or len(reqs) > 0):
+        raise ValueError("Unproxied trial cannot record gateway requests")
+    claims_model_work = (
+        trial["status"] == "completed"
+        or trial["score"] > 0
+        or (trial["upstream_score"] or 0) > 0
+        or trial["turns"] > 0
+        or trial["input_tokens"] > 0
+        or trial["output_tokens"] > 0
+    )
+    if proxy_cfg and claims_model_work and acc_count == 0:
+        raise ValueError(
+            f"Trial claims model execution without verified provider requests for {product} {task_id}"
+        )
+
+
+def check_clean_vm_state(runs_root):
+    """Fail closed if any product/task directory under `runs_root` has `cleanup_failed.json`."""
+    root = Path(runs_root)
+    if root.is_symlink():
+        raise ValueError(f"Invalid symlinked runs directory: {root}")
+    if not root.exists():
+        return
+    root_marker = root / "cleanup_failed.json"
+    if root_marker.exists() or root_marker.is_symlink():
+        raise ValueError(
+            "Unresolved disposable VM cleanup failure in runs root; "
+            "verify orphaned UTM clone removal before resuming or exporting"
+        )
+    for prod_dir in sorted(root.iterdir()):
+        if prod_dir.is_symlink():
+            raise ValueError(f"Invalid symlinked product directory: {prod_dir}")
+        if not prod_dir.is_dir():
+            continue
+        prod_marker = prod_dir / "cleanup_failed.json"
+        if prod_marker.exists() or prod_marker.is_symlink():
+            raise ValueError(
+                f"Unresolved disposable VM cleanup failure in {prod_dir.name}; "
+                "verify orphaned UTM clone removal before resuming or exporting"
+            )
+        for task_dir in sorted(prod_dir.iterdir()):
+            if not task_dir.is_dir() and not task_dir.is_symlink():
+                continue
+            marker = task_dir / "cleanup_failed.json"
+            if marker.exists() or marker.is_symlink():
+                raise ValueError(
+                    f"Unresolved disposable VM cleanup failure for {prod_dir.name} {task_dir.name}; "
+                    "verify orphaned UTM clone removal before resuming or exporting"
+                )
+
+
 def plan(checkout, products=tuple(LABELS)):
     if not products:
         raise ValueError("At least one product is required")
@@ -336,6 +476,7 @@ def pending(
     product_meta=None,
     max_turns=60,
     timeout_s=1800,
+    require_proxy=False,
 ):
     """Return missing or infra-interrupted task IDs while preserving completed failures."""
     check_product_id(product)
@@ -375,11 +516,18 @@ def pending(
         raise ValueError("Unknown or duplicate MacArena task ID")
 
     runs_root = Path(runs_root)
+    check_clean_vm_state(runs_root)
     todo = []
     seen_traces = set()
     seen_tokens = set()
     for uid in selected:
         folder = runs_root / product / uid
+        cleanup_file = folder / "cleanup_failed.json"
+        if cleanup_file.exists() or cleanup_file.is_symlink():
+            raise ValueError(
+                f"Unresolved disposable VM cleanup failure for {product} {uid}; "
+                "verify orphaned UTM clone removal before resuming or exporting"
+            )
         attempt_file = folder / "attempt.json"
         if attempt_file.exists() or attempt_file.is_symlink():
             raise ValueError(
@@ -427,11 +575,14 @@ def pending(
         if trace_dir.parent != folder.resolve() or not trace_dir.is_dir():
             raise ValueError(f"Invalid trace path for {product} {uid}")
         req_file = trace_dir / "adapter_request.json"
+        prov_file = trace_dir / "provider_requests.json"
         agent_file = trace_dir / "agent_result.json"
         copy_file = trace_dir / "result.json"
         if (
             not req_file.is_file()
             or req_file.is_symlink()
+            or not prov_file.is_file()
+            or prov_file.is_symlink()
             or not agent_file.is_file()
             or agent_file.is_symlink()
             or not copy_file.is_file()
@@ -470,14 +621,28 @@ def pending(
         digest = hashlib.sha256(agent_bytes).hexdigest()
         if digest != trial["trace"]:
             raise ValueError(f"Tampered agent evidence for {product} {uid}")
+        agent_doc = json.loads(agent_bytes)
         reconcile_agent_evidence(
-            json.loads(agent_bytes),
+            agent_doc,
             trial,
             product=product,
             task_id=uid,
             trial_token=req_token,
             max_turns=saved_profile["max_turns"],
             timeout_s=saved_profile["timeout_s"],
+        )
+        prov_bytes = prov_file.read_bytes()
+        prov_sha = hashlib.sha256(prov_bytes).hexdigest()
+        reconcile_provider_evidence(
+            json.loads(prov_bytes),
+            agent_doc,
+            trial,
+            provider_sha256=prov_sha,
+            product=product,
+            task_id=uid,
+            trial_token=req_token,
+            profile=saved_profile,
+            require_proxy=require_proxy,
         )
         if digest in seen_traces or req_token in seen_tokens:
             raise ValueError(f"Reused trace evidence in {product}")

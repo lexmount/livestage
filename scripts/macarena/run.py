@@ -2793,6 +2793,98 @@ def _paths_overlap(left: Path, right: Path) -> bool:
     return a == b or a.is_relative_to(b) or b.is_relative_to(a)
 
 
+MAX_PROVIDER_REQUESTS = 4096
+
+
+def validate_provider_inference_payload(
+    payload: dict,
+    *,
+    expected_model: str,
+    expected_reasoning_effort: str,
+) -> tuple[bool, str, str | None, str | None]:
+    """Validate that an inference JSON payload explicitly matches the profile model and effort."""
+    req_model = payload.get("model")
+    obs_model = req_model if isinstance(req_model, str) else None
+    if not isinstance(req_model, str) or req_model != expected_model:
+        return (
+            False,
+            f"Inference model {req_model!r} differs from profile model {expected_model!r}",
+            obs_model,
+            None,
+        )
+
+    efforts: list[str] = []
+    if "reasoning_effort" in payload:
+        top_eff = payload.get("reasoning_effort")
+        if not isinstance(top_eff, str) or not top_eff.strip():
+            return (False, "Invalid reasoning_effort field", obs_model, None)
+        efforts.append(top_eff)
+
+    if "reasoning" in payload and payload["reasoning"] is not None:
+        r_obj = payload["reasoning"]
+        if not isinstance(r_obj, dict):
+            return (False, "Invalid reasoning field", obs_model, None)
+        if "effort" in r_obj:
+            nest_eff = r_obj.get("effort")
+            if not isinstance(nest_eff, str) or not nest_eff.strip():
+                return (False, "Invalid reasoning.effort field", obs_model, None)
+            efforts.append(nest_eff)
+
+    if not efforts:
+        return (
+            False,
+            f"Missing reasoning_effort (expected {expected_reasoning_effort!r})",
+            obs_model,
+            None,
+        )
+    for eff in efforts:
+        if eff != expected_reasoning_effort:
+            return (
+                False,
+                f"Inference reasoning_effort {eff!r} differs from profile {expected_reasoning_effort!r}",
+                obs_model,
+                eff,
+            )
+
+    is_disabled_profile = expected_reasoning_effort.lower() in ("none", "disabled", "off")
+    if "enable_thinking" in payload:
+        en_th = payload["enable_thinking"]
+        if (
+            not isinstance(en_th, bool)
+            or (not is_disabled_profile and not en_th)
+            or (is_disabled_profile and en_th)
+        ):
+            return (
+                False,
+                "enable_thinking conflicts with profile reasoning_effort",
+                obs_model,
+                efforts[0],
+            )
+    if "thinking" in payload and payload["thinking"] is not None:
+        th = payload["thinking"]
+        if not isinstance(th, dict):
+            return (False, "Invalid thinking field", obs_model, efforts[0])
+        if "effort" in th and th.get("effort") != expected_reasoning_effort:
+            return (
+                False,
+                "thinking.effort conflicts with profile reasoning_effort",
+                obs_model,
+                str(th.get("effort")),
+            )
+        th_type = th.get("type")
+        if (th_type == "disabled" and not is_disabled_profile) or (
+            th_type == "enabled" and is_disabled_profile
+        ):
+            return (
+                False,
+                "thinking.type conflicts with profile reasoning_effort",
+                obs_model,
+                efforts[0],
+            )
+
+    return (True, "", obs_model, expected_reasoning_effort)
+
+
 class _TrialGateway:
     """Loopback-only TCP/HTTP forwarder binding a trial solely to its guest VM and provider."""
 
@@ -2803,6 +2895,7 @@ class _TrialGateway:
         allow_cdp: bool,
         provider_url: str,
         api_key: str,
+        profile: dict | None = None,
         timeout_s: int = 1800,
     ):
         self._guest_ip = guest_ip
@@ -2814,12 +2907,20 @@ class _TrialGateway:
         self._proxy_sem = threading.BoundedSemaphore(MAX_PROXY_CONCURRENT_REQS)
         self._sockets: set[socket.socket] = set()
         self._servers: list[http.server.ThreadingHTTPServer] = []
+        self._proxy_configured = bool(provider_url)
+        self._expected_model = ""
+        self._expected_effort = ""
+        self._provider_requests: list[dict] = []
         self.ssh_port = 0
         self.http_port = 0
         self.cdp_port: int | None = None
         self.api_port: int | None = None
         self.api_base_url: str | None = None
         try:
+            if provider_url:
+                checked_prof = macarena.check_profile(profile)
+                self._expected_model = checked_prof["model"]
+                self._expected_effort = checked_prof["reasoning_effort"]
             self.ssh_port = self._start_tcp_tunnel(guest_ip, 22, is_guest=True)
             self.http_port = self._start_tcp_tunnel(guest_ip, 5000, is_guest=True)
             self.cdp_port = (
@@ -2858,6 +2959,62 @@ class _TrialGateway:
             self._sockets.discard(sock)
         with contextlib.suppress(OSError):
             sock.close()
+
+    def _record_provider_request(
+        self,
+        *,
+        method: str,
+        path: str,
+        accepted: bool,
+        model: str | None,
+        reasoning_effort: str | None,
+        body: bytes,
+        status_code: int,
+        error: str = "",
+    ) -> dict | None:
+        digest = hashlib.sha256(body).hexdigest()
+        with self._lock:
+            if accepted and len(self._provider_requests) >= MAX_PROVIDER_REQUESTS:
+                return None
+            entry: dict = {
+                "seq": len(self._provider_requests) + 1,
+                "method": method[:16],
+                "path": path[:256],
+                "accepted": bool(accepted),
+                "model": model,
+                "reasoning_effort": reasoning_effort,
+                "body_sha256": digest,
+                "status_code": int(status_code),
+            }
+            if not accepted and error:
+                entry["error"] = error[:240]
+            self._provider_requests.append(entry)
+            return entry
+
+    def export_provider_evidence(
+        self,
+        *,
+        product: str,
+        task_id: str,
+        trial_token: str,
+        expected_model: str,
+        expected_reasoning_effort: str,
+    ) -> dict:
+        with self._lock:
+            reqs = [dict(r) for r in self._provider_requests]
+        acc = sum(1 for r in reqs if r["accepted"])
+        rej = len(reqs) - acc
+        return dict(
+            product=product,
+            task_id=task_id,
+            trial_token=trial_token,
+            proxy_configured=self._proxy_configured,
+            expected_model=expected_model,
+            expected_reasoning_effort=expected_reasoning_effort,
+            accepted_count=acc,
+            rejected_count=rej,
+            requests=reqs,
+        )
 
     def _start_tcp_tunnel(
         self, target_host: str, target_port: int, *, is_guest: bool = True
@@ -2996,10 +3153,91 @@ class _TrialGateway:
                     or req_path.startswith(base_path + "/")
                     or req_path.startswith(base_path + "?")
                 ):
+                    gateway._record_provider_request(
+                        method=self.command,
+                        path=req_path,
+                        accepted=False,
+                        model=None,
+                        reasoning_effort=None,
+                        body=b"",
+                        status_code=403,
+                        error="Path outside configured provider base",
+                    )
                     self.send_error(403, "Path outside configured provider base")
                     return
                 body, ok = self._read_bounded_body()
                 if not ok:
+                    return
+                raw_body = body or b""
+                if self.command != "POST":
+                    gateway._record_provider_request(
+                        method=self.command,
+                        path=req_path,
+                        accepted=False,
+                        model=None,
+                        reasoning_effort=None,
+                        body=raw_body,
+                        status_code=405,
+                        error="Only POST inference requests are permitted",
+                    )
+                    self.send_error(405, "Only POST inference requests are permitted")
+                    return
+                try:
+                    decoded_req = json.loads(raw_body.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    decoded_req = None
+                if not isinstance(decoded_req, dict):
+                    gateway._record_provider_request(
+                        method=self.command,
+                        path=req_path,
+                        accepted=False,
+                        model=None,
+                        reasoning_effort=None,
+                        body=raw_body,
+                        status_code=400,
+                        error="Inference request body must be a JSON object",
+                    )
+                    self.send_error(400, "Inference request body must be a JSON object")
+                    return
+                valid_prof, reason, obs_model, obs_effort = validate_provider_inference_payload(
+                    decoded_req,
+                    expected_model=gateway._expected_model,
+                    expected_reasoning_effort=gateway._expected_effort,
+                )
+                if not valid_prof:
+                    gateway._record_provider_request(
+                        method=self.command,
+                        path=req_path,
+                        accepted=False,
+                        model=obs_model,
+                        reasoning_effort=obs_effort,
+                        body=raw_body,
+                        status_code=422,
+                        error=reason,
+                    )
+                    self.send_error(422, "Inference request violates execution profile")
+                    return
+                entry = gateway._record_provider_request(
+                    method=self.command,
+                    path=req_path,
+                    accepted=True,
+                    model=obs_model,
+                    reasoning_effort=obs_effort,
+                    body=raw_body,
+                    status_code=502,
+                )
+                if entry is None:
+                    gateway._record_provider_request(
+                        method=self.command,
+                        path=req_path,
+                        accepted=False,
+                        model=obs_model,
+                        reasoning_effort=obs_effort,
+                        body=raw_body,
+                        status_code=429,
+                        error=f"Exceeded {MAX_PROVIDER_REQUESTS} provider requests",
+                    )
+                    self.send_error(429, "Too many provider requests")
                     return
                 fwd_headers = {
                     k: v
@@ -3018,6 +3256,8 @@ class _TrialGateway:
                     if conn.sock is not None:
                         gateway._track(conn.sock)
                     resp = conn.getresponse()
+                    with gateway._lock:
+                        entry["status_code"] = int(resp.status)
                     self.send_response_only(resp.status, resp.reason)
                     for hk, hv in resp.getheaders():
                         if hk.lower() in ("transfer-encoding", "connection"):
@@ -3268,6 +3508,7 @@ def invoke_adapter(
     )
 
     request_copy = trace_dir / "adapter_request.json"
+    provider_file = trace_dir / "provider_requests.json"
     output_file = trace_dir / "agent_result.json"
     log_file = trace_dir / "adapter.log"
     grace_s = min(5, max(1, timeout_s // 20))
@@ -3281,6 +3522,7 @@ def invoke_adapter(
             allow_cdp=bool(guest_cdp),
             provider_url=provider_url,
             api_key=raw_api_key,
+            profile=profile,
             timeout_s=timeout_s,
         )
         with (
@@ -3436,6 +3678,33 @@ def invoke_adapter(
             guest_contacted = gateway.guest_contacted
             gateway.close()
 
+    provider_doc = (
+        gateway.export_provider_evidence(
+            product=product,
+            task_id=task_id,
+            trial_token=trial_token,
+            expected_model=model,
+            expected_reasoning_effort=reasoning_effort,
+        )
+        if gateway is not None
+        else dict(
+            product=product,
+            task_id=task_id,
+            trial_token=trial_token,
+            proxy_configured=bool(provider_url),
+            expected_model=model,
+            expected_reasoning_effort=reasoning_effort,
+            accepted_count=0,
+            rejected_count=0,
+            requests=[],
+        )
+    )
+    provider_bytes = (
+        json.dumps(provider_doc, indent=2, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    provider_file.write_bytes(provider_bytes)
+    provider_sha256 = hashlib.sha256(provider_bytes).hexdigest()
+
     decoded_dict: dict | None = None
     if staged_bytes is not None and size_error is None:
         with contextlib.suppress(OSError, ValueError):
@@ -3444,6 +3713,30 @@ def invoke_adapter(
                 decoded_dict = loaded
     salvaged: dict = decoded_dict or {}
 
+    profile_violation: str | None = None
+    if provider_doc["rejected_count"] > 0:
+        first_err = next(
+            (r.get("error") for r in provider_doc["requests"] if not r["accepted"]),
+            "request violated execution profile",
+        )
+        profile_violation = f"Provider request violated execution profile: {first_err}"
+    elif (
+        provider_doc["proxy_configured"]
+        and provider_doc["accepted_count"] == 0
+        and decoded_dict is not None
+    ):
+        raw_st = decoded_dict.get("status")
+        eff_st = "completed" if raw_st is None or raw_st == "" else raw_st
+        if (
+            eff_st == "completed"
+            or _nonneg_int(decoded_dict.get("turns")) > 0
+            or _nonneg_int(decoded_dict.get("input_tokens")) > 0
+            or _nonneg_int(decoded_dict.get("output_tokens")) > 0
+        ):
+            profile_violation = (
+                "Trial claimed model execution without any verified gateway provider request"
+            )
+
     if timed_out:
         elapsed_ms = max(wall_ms, timeout_s * 1000 + 1)
         in_tok = _nonneg_int(salvaged.get("input_tokens"))
@@ -3451,6 +3744,7 @@ def invoke_adapter(
             product=product,
             task_id=task_id,
             trial_token=trial_token,
+            provider_requests_sha256=provider_sha256,
             status="timeout",
             turns=_nonneg_int(salvaged.get("turns")),
             actions=_nonneg_int(salvaged.get("actions")),
@@ -3459,6 +3753,9 @@ def invoke_adapter(
             cache_read_tokens=_nonneg_int(salvaged.get("cache_read_tokens"), cap=in_tok),
             output_tokens=_nonneg_int(salvaged.get("output_tokens")),
         )
+        if profile_violation is not None:
+            timeout_payload["profile_violation"] = True
+            timeout_payload["error"] = profile_violation
         output_file.write_text(
             json.dumps(timeout_payload, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
@@ -3466,9 +3763,10 @@ def invoke_adapter(
         return {**timeout_payload, "timed_out": True}
 
     # Only an explicit pre-action bootstrap/provider failure BEFORE the runner observed any
-    # guest SSH/HTTP/CDP connection (and with zero turns/actions) is eligible for retry.
+    # guest SSH/HTTP/CDP connection (and with zero turns/actions/profile violations) may retry.
     if (
         not guest_contacted
+        and profile_violation is None
         and size_error is None
         and decoded_dict is not None
         and decoded_dict.get("status") == "infra_failed"
@@ -3483,7 +3781,8 @@ def invoke_adapter(
         raise InfraBootstrapError(f"Pre-action adapter bootstrap failure: {reason[:240]}")
 
     if (
-        size_error is None
+        profile_violation is None
+        and size_error is None
         and staged_bytes is not None
         and decoded_dict is not None
         and _valid_structured_output(
@@ -3491,11 +3790,17 @@ def invoke_adapter(
             returncode=0 if returncode is None else returncode,
         )
     ):
+        cleaned = {
+            k: v
+            for k, v in decoded_dict.items()
+            if k not in ("profile_violation", "provider_requests_sha256")
+        }
         authenticated_payload = {
-            **decoded_dict,
+            **cleaned,
             "product": product,
             "task_id": task_id,
             "trial_token": trial_token,
+            "provider_requests_sha256": provider_sha256,
         }
         output_file.write_text(
             json.dumps(authenticated_payload, indent=2, ensure_ascii=False) + "\n",
@@ -3516,17 +3821,18 @@ def invoke_adapter(
             "over_turns": over_turns,
         }
 
-    # Any other crash, nonzero exit, quota/size violation, or missing/malformed result during
-    # an established trial is preserved as a terminal zero-credit failed attempt.
+    # Any other crash, nonzero exit, quota/size/profile violation, or missing/malformed result
+    # during an established trial is preserved as a terminal zero-credit failed attempt.
     in_tok = _nonneg_int(salvaged.get("input_tokens"))
     actual_ms = max(wall_ms, _nonneg_int(salvaged.get("elapsed_ms")))
     over_time = actual_ms > timeout_s * 1000
     turns_val = _nonneg_int(salvaged.get("turns"))
-    err_detail = size_error or _read_bounded_tail(log_file)
+    err_detail = profile_violation or size_error or _read_bounded_tail(log_file)
     crash_payload = dict(
         product=product,
         task_id=task_id,
         trial_token=trial_token,
+        provider_requests_sha256=provider_sha256,
         status="timeout" if over_time else "failed",
         exit_code=returncode,
         error=err_detail,
@@ -3537,6 +3843,8 @@ def invoke_adapter(
         cache_read_tokens=_nonneg_int(salvaged.get("cache_read_tokens"), cap=in_tok),
         output_tokens=_nonneg_int(salvaged.get("output_tokens")),
     )
+    if profile_violation is not None:
+        crash_payload["profile_violation"] = True
     output_file.write_text(
         json.dumps(crash_payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -3640,6 +3948,7 @@ def run_single_trial(
     upstream = upstream.resolve()
     work = work.resolve()
     runs_root = runs_root.resolve()
+    macarena.check_clean_vm_state(runs_root)
     max_turns = profile["max_turns"]
     timeout_s = profile["timeout_s"]
     uid = trial_spec["id"]

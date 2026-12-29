@@ -298,11 +298,41 @@ with tempfile.TemporaryDirectory() as tmp:
                 )
             )
         )
+        import hashlib
+
+        prov_payload = json.dumps(
+            {
+                "product": "openjiuwen",
+                "task_id": item["id"],
+                "trial_token": tok,
+                "proxy_configured": True,
+                "expected_model": profile["model"],
+                "expected_reasoning_effort": profile["reasoning_effort"],
+                "accepted_count": 1,
+                "rejected_count": 0,
+                "requests": [
+                    {
+                        "seq": 1,
+                        "method": "POST",
+                        "path": "/v1/chat/completions",
+                        "accepted": True,
+                        "model": profile["model"],
+                        "reasoning_effort": profile["reasoning_effort"],
+                        "body_sha256": "a" * 64,
+                        "status_code": 200,
+                    }
+                ],
+            }
+        ).encode()
+        (trace / "provider_requests.json").write_bytes(prov_payload)
+        prov_sha = hashlib.sha256(prov_payload).hexdigest()
+
         agent_payload = json.dumps(
             {
                 "product": "openjiuwen",
                 "task_id": item["id"],
                 "trial_token": tok,
+                "provider_requests_sha256": prov_sha,
                 "status": "completed",
                 "turns": 12,
                 "actions": 20,
@@ -315,7 +345,6 @@ with tempfile.TemporaryDirectory() as tmp:
         (trace / "agent_result.json").write_bytes(agent_payload)
         (trace / "start.png").write_bytes(b"png")
         (trace / "final.png").write_bytes(b"png")
-        import hashlib
 
         digest = hashlib.sha256(agent_payload).hexdigest()
         rec = dict(
