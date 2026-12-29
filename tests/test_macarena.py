@@ -7741,3 +7741,104 @@ class MacArenaInventoryTests(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=2.0)
+
+    def test_egress_ip_literal_rejection_and_bounded_streaming_guest_upload(self) -> None:
+        import http.server
+        import socket
+        import threading
+
+        runner = _load_runner()
+
+        # 1) Raw IPv4, IPv6, bracketed IPv6, and numeric IP literals MUST raise ValueError
+        #    before getaddrinfo is called (even if getaddrinfo would return a global IPv4).
+        with mock.patch.object(
+            runner.socket,
+            "getaddrinfo",
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+        ) as mocked_gai:
+            for literal in (
+                "93.184.216.34",
+                "127.0.0.1",
+                "192.168.64.1",
+                "::1",
+                "[::1]",
+                "2001:4860:4860::8888",
+                "2130706433",
+                "0x5db8d822",
+                "127.1",
+            ):
+                with self.assertRaisesRegex(ValueError, "IP literals are forbidden"):
+                    runner._resolve_public_egress_ip(literal, ())
+                with self.assertRaisesRegex(ValueError, "IP literals are forbidden"):
+                    runner._GuestEgressProxy(
+                        bind_ip="127.0.0.1",
+                        expected_guest_ip="127.0.0.1",
+                        allowed_hosts=(literal,),
+                    )
+            self.assertEqual(mocked_gai.call_count, 0)
+            self.assertEqual(runner._resolve_public_egress_ip("example.com", ()), "93.184.216.34")
+            self.assertEqual(mocked_gai.call_count, 1)
+
+        # 2) upload_guest_file streams valid multipart uploads and rejects oversized/symlinked
+        #    fixtures before sending any network request.
+        received: list[tuple[str, int, bytes]] = []
+
+        class UploadCaptureHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                cl = int(self.headers.get("Content-Length") or 0)
+                body = self.rfile.read(cl)
+                received.append((self.headers.get("Content-Type") or "", cl, body))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                resp = b'{"status":"success"}'
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+        up_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), UploadCaptureHandler)
+        up_port = int(up_srv.server_address[1])
+        threading.Thread(target=up_srv.serve_forever, daemon=True).start()
+        try:
+            orig_req = runner.urllib.request.Request
+
+            def rewrite_port(url, *args, **kwargs):
+                return orig_req(str(url).replace(":5000/", f":{up_port}/"), *args, **kwargs)
+
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                mock.patch.object(runner.urllib.request, "Request", side_effect=rewrite_port),
+            ):
+                tdir = Path(tmp)
+                good_file = tdir / "report.pdf"
+                payload = b"%PDF-1.4\n" + (b"ABCD" * 5000)
+                good_file.write_bytes(payload)
+                runner.upload_guest_file(
+                    "127.0.0.1", good_file, "/Users/admin/Documents/report.pdf", max_bytes=65536
+                )
+                self.assertEqual(len(received), 1)
+                ctype, cl, body = received[0]
+                self.assertIn("multipart/form-data; boundary=", ctype)
+                self.assertEqual(cl, len(body))
+                self.assertIn(b"/Users/admin/Documents/report.pdf", body)
+                self.assertIn(payload, body)
+
+                big_file = tdir / "oversized.bin"
+                big_file.write_bytes(b"X" * 2048)
+                with self.assertRaisesRegex(ValueError, "exceeds 1024 bytes"):
+                    runner.upload_guest_file(
+                        "127.0.0.1", big_file, "/Users/admin/oversized.bin", max_bytes=1024
+                    )
+                sym_file = tdir / "symlink.bin"
+                sym_file.symlink_to(good_file)
+                with self.assertRaises(ValueError):
+                    runner.upload_guest_file(
+                        "127.0.0.1", sym_file, "/Users/admin/symlink.bin", max_bytes=65536
+                    )
+                # Neither rejected upload sent any HTTP request!
+                self.assertEqual(len(received), 1)
+        finally:
+            up_srv.shutdown()
+            up_srv.server_close()

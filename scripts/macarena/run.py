@@ -831,16 +831,27 @@ def _extract_tls_sni(record: bytes) -> str | None:
     return None
 
 
+def _reject_ip_literal(host: str) -> None:
+    """Reject raw IPv4, IPv6, bracketed IPv6, and numeric shorthand IP literals."""
+    unbracketed = host[1:-1] if (host.startswith("[") and host.endswith("]")) else host
+    try:
+        ipaddress.ip_address(unbracketed)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("Raw IP literals are forbidden in guest egress proxy")
+    if re.fullmatch(r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*", unbracketed):
+        raise ValueError("Numeric IP literals are forbidden in guest egress proxy")
+
+
 def _resolve_public_egress_ip(
     hostname: str, blocked_nets: tuple[ipaddress.IPv4Network, ...]
 ) -> str:
     """Resolve an allowlisted hostname to a verified global IPv4 address outside blocked CIDRs."""
-    host = hostname.strip().lower()
+    host = hostname.strip().lower().rstrip(".")
     if not host:
         raise ValueError("Empty hostname")
-    with contextlib.suppress(ValueError):
-        ipaddress.ip_address(host)
-        raise ValueError("Raw IP literals are forbidden in guest egress proxy")
+    _reject_ip_literal(host)
     infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)
     for info in infos:
         addr = ipaddress.IPv4Address(info[4][0])
@@ -868,9 +879,13 @@ class _GuestEgressProxy:
         allowed_hosts: tuple[str, ...],
         blocked_cidrs: tuple[str, ...] = (),
     ):
-        self._allowed_hosts = frozenset(h.strip().lower() for h in allowed_hosts if h.strip())
+        self._allowed_hosts = frozenset(
+            h.strip().lower().rstrip(".") for h in allowed_hosts if h.strip()
+        )
         if not self._allowed_hosts:
             raise ValueError("At least one allowlisted egress domain is required")
+        for candidate in self._allowed_hosts:
+            _reject_ip_literal(candidate)
         self._expected_guest_ip = expected_guest_ip.strip()
         self._blocked_nets = tuple(
             ipaddress.IPv4Network(c.strip(), strict=False)
@@ -1248,36 +1263,115 @@ def guest_http(
         return _read_bounded_http_response(resp, max_bytes=cap, label=f"Guest {endpoint}")
 
 
-def upload_guest_file(ip: str, local_file: Path, guest_path: str, timeout: float = 60.0) -> None:
-    """Upload a task fixture through the guest server /setup/upload endpoint."""
-    if not local_file.is_file():
-        raise FileNotFoundError(f"Missing task upload fixture: {local_file}")
-    boundary = f"----LiveStageMacArena{os.getpid()}{int(time.time() * 1000)}"
-    filename = Path(guest_path).name or local_file.name
-    body = b"".join(
-        [
-            f"--{boundary}\r\n".encode(),
-            b'Content-Disposition: form-data; name="file_path"\r\n\r\n',
-            guest_path.encode("utf-8"),
-            f"\r\n--{boundary}\r\n".encode(),
-            f'Content-Disposition: form-data; name="file_data"; filename="{filename}"\r\n'.encode(),
-            b"Content-Type: application/octet-stream\r\n\r\n",
-            local_file.read_bytes(),
-            f"\r\n--{boundary}--\r\n".encode(),
-        ]
-    )
-    req = urllib.request.Request(
-        f"http://{ip}:5000/setup/upload",
-        data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        method="POST",
-    )
-    with _NO_PROXY.open(req, timeout=timeout) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"Guest file upload failed ({resp.status}) for {guest_path}")
-        _ = _read_bounded_http_response(
-            resp, max_bytes=MAX_GRADER_OUTPUT_BYTES, label="Guest upload"
+class _MultipartUploadStream:
+    """Stream a bounded multipart/form-data body without reading the fixture into memory."""
+
+    def __init__(self, prefix: bytes, file_obj, file_size: int, suffix: bytes):
+        self._prefix = prefix
+        self._file = file_obj
+        self._expected_file_size = file_size
+        self._file_read = 0
+        self._suffix = suffix
+        self._stage = 0
+        self._stage_pos = 0
+
+    def read(self, size: int = -1) -> bytes:
+        want = 65536 if (size is None or size < 0) else int(size)
+        if want == 0:
+            return b""
+        while True:
+            if self._stage == 0:
+                rem = len(self._prefix) - self._stage_pos
+                if rem > 0:
+                    take = min(want, rem)
+                    out = self._prefix[self._stage_pos : self._stage_pos + take]
+                    self._stage_pos += take
+                    return out
+                self._stage = 1
+            elif self._stage == 1:
+                rem = self._expected_file_size - self._file_read
+                if rem > 0:
+                    chunk = self._file.read(min(want, rem))
+                    if not chunk:
+                        raise ValueError("Task upload fixture truncated during upload")
+                    self._file_read += len(chunk)
+                    return chunk
+                if self._file.read(1):
+                    raise ValueError("Task upload fixture grew beyond declared size during upload")
+                self._stage = 2
+                self._stage_pos = 0
+            else:
+                rem = len(self._suffix) - self._stage_pos
+                if rem <= 0:
+                    return b""
+                take = min(want, rem)
+                out = self._suffix[self._stage_pos : self._stage_pos + take]
+                self._stage_pos += take
+                return out
+
+
+def upload_guest_file(
+    ip: str,
+    local_file: Path,
+    guest_path: str,
+    timeout: float = 60.0,
+    *,
+    max_bytes: int = MAX_STAGE_FILE_BYTES,
+) -> None:
+    """Stream a bounded task fixture through the guest server /setup/upload endpoint."""
+    if "\r" in guest_path or "\n" in guest_path:
+        raise ValueError(f"Invalid control characters in guest upload path: {guest_path!r}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(local_file), flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Missing task upload fixture: {local_file}") from exc
+    except OSError as exc:
+        raise ValueError(f"Invalid or symlinked task upload fixture {local_file}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Task upload fixture is not a regular file: {local_file}")
+        file_size = int(st.st_size)
+        if file_size > max_bytes:
+            raise ValueError(
+                f"Task upload fixture {local_file} ({file_size} bytes) exceeds {max_bytes} bytes"
+            )
+        file_obj = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+    with file_obj:
+        boundary = f"----LiveStageMacArena{os.getpid()}{int(time.time() * 1000)}"
+        raw_filename = Path(guest_path).name or local_file.name
+        filename = re.sub(r'[\r\n"\\]', "_", raw_filename)
+        prefix = (
+            f"--{boundary}\r\n".encode()
+            + b'Content-Disposition: form-data; name="file_path"\r\n\r\n'
+            + guest_path.encode("utf-8")
+            + f"\r\n--{boundary}\r\n".encode()
+            + f'Content-Disposition: form-data; name="file_data"; filename="{filename}"\r\n'.encode()
+            + b"Content-Type: application/octet-stream\r\n\r\n"
         )
+        suffix = f"\r\n--{boundary}--\r\n".encode()
+        total_length = len(prefix) + file_size + len(suffix)
+        stream = _MultipartUploadStream(prefix, file_obj, file_size, suffix)
+        req = urllib.request.Request(
+            f"http://{ip}:5000/setup/upload",
+            data=stream,
+            headers={
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "Content-Length": str(total_length),
+            },
+            method="POST",
+        )
+        with _NO_PROXY.open(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Guest file upload failed ({resp.status}) for {guest_path}")
+            _ = _read_bounded_http_response(
+                resp, max_bytes=MAX_GRADER_OUTPUT_BYTES, label="Guest upload"
+            )
 
 
 def run_guest_bash(ip: str, script: str, timeout: int = 30) -> dict:
