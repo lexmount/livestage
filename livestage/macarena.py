@@ -151,12 +151,17 @@ def check_checkout(root):
     if manifest_path.is_symlink() or not manifest_path.is_file():
         raise ValueError("Missing evaluation_examples/machine_0_test.json")
     listed = json.loads(manifest_path.read_bytes())
-    declared = {
-        (domain.split("/", 1)[1], uid)
-        for domain, ids in listed.items()
-        if domain.startswith("macarena/")
-        for uid in ids
-    }
+    if not isinstance(listed, dict):
+        raise ValueError("Invalid MacArena task manifest")
+    declared = set()
+    for domain, ids in listed.items():
+        if not isinstance(domain, str):
+            raise ValueError("Invalid MacArena task manifest")
+        if not domain.startswith("macarena/"):
+            continue
+        if not isinstance(ids, list) or not all(isinstance(uid, str) for uid in ids):
+            raise ValueError("Invalid MacArena task manifest")
+        declared.update((domain.split("/", 1)[1], uid) for uid in ids)
     expected = inventory()
     if declared != {(item["category"], item["id"]) for item in expected}:
         raise ValueError("MacArena task list differs from pinned inventory")
@@ -169,7 +174,9 @@ def check_checkout(root):
         if hashlib.sha256(raw).hexdigest() != item["sha256"]:
             raise ValueError(f"Task digest mismatch: {item['path']}")
         spec = json.loads(raw)
-        prompt_text = str(spec.get("instruction") or "").strip()
+        if not isinstance(spec, dict) or not isinstance(spec.get("instruction"), str):
+            raise ValueError(f"Malformed task definition: {item['path']}")
+        prompt_text = spec["instruction"].strip()
         if spec.get("id") != item["id"] or not prompt_text:
             raise ValueError(f"Malformed task definition: {item['path']}")
         if prompt_text != item["prompt"]:
@@ -237,7 +244,7 @@ def check_trial(record, *, max_turns=60, timeout_s=1800):
     up = record["upstream_score"]
     if up is not None and (type(up) is not int or up not in (0, 1)):
         raise ValueError("Upstream score must be 0, 1 or null")
-    if record["status"] not in STOPS:
+    if not isinstance(record["status"], str) or record["status"] not in STOPS:
         raise ValueError(f"Unknown terminal status: {record['status']!r}")
     for field in (
         "turns",
@@ -485,6 +492,7 @@ def reconcile_provider_evidence(
         raise ValueError("Unproxied provider request evidence cannot set base_path")
     acc_count = provider_data.get("accepted_count")
     rej_count = provider_data.get("rejected_count")
+    up_err_count = provider_data.get("upstream_error_count", 0)
     trunc_rej = provider_data.get("truncated_rejected_count", 0)
     unauth_count = provider_data.get("unauthenticated_count", 0)
     reqs = provider_data.get("requests")
@@ -493,18 +501,21 @@ def reconcile_provider_evidence(
         or acc_count < 0
         or type(rej_count) is not int
         or rej_count < 0
+        or type(up_err_count) is not int
+        or up_err_count < 0
         or type(trunc_rej) is not int
         or trunc_rej < 0
         or trunc_rej > rej_count
         or type(unauth_count) is not int
         or unauth_count < 0
-        or (not proxy_cfg and unauth_count > 0)
+        or (not proxy_cfg and (unauth_count > 0 or up_err_count > 0))
         or not isinstance(reqs, list)
-        or len(reqs) != acc_count + (rej_count - trunc_rej)
+        or len(reqs) != acc_count + (rej_count - trunc_rej) + up_err_count
     ):
         raise ValueError("Inconsistent request counts in provider request evidence")
     actual_acc = 0
     actual_rej = 0
+    actual_up_err = 0
     for idx, entry in enumerate(reqs, start=1):
         if (
             not isinstance(entry, dict)
@@ -518,7 +529,15 @@ def reconcile_provider_evidence(
             or type(entry.get("status_code")) is not int
         ):
             raise ValueError("Malformed entry in provider request evidence")
+        raw_violation = entry.get("violation")
+        if raw_violation is not None and not isinstance(raw_violation, bool):
+            raise ValueError("Invalid violation flag in provider request evidence")
+        is_violation = (not entry["accepted"]) if raw_violation is None else raw_violation
         if entry["accepted"]:
+            if is_violation:
+                raise ValueError(
+                    f"Accepted provider request {idx} cannot set violation=True"
+                )
             actual_acc += 1
             if (
                 entry["method"] != "POST"
@@ -541,13 +560,33 @@ def reconcile_provider_evidence(
                 raise ValueError(
                     f"Provider request {idx} lacks a verified HTTP 200 inference response"
                 )
-        else:
+        elif is_violation:
             actual_rej += 1
             if entry.get("response_valid") is True:
                 raise ValueError(
                     f"Rejected provider request {idx} cannot mark response_valid=True"
                 )
-    if actual_acc != acc_count or actual_rej + trunc_rej != rej_count:
+        else:
+            actual_up_err += 1
+            if (
+                entry["method"] != "POST"
+                or entry.get("model") != exp_model
+                or entry.get("reasoning_effort") != exp_effort
+                or classify_inference_endpoint(entry["path"], base_path=prov_base_path)
+                is None
+            ):
+                raise ValueError(
+                    f"Upstream-failed provider request {idx} violates execution profile or endpoint"
+                )
+            if entry.get("response_valid") is not False:
+                raise ValueError(
+                    f"Upstream-failed provider request {idx} must mark response_valid=False"
+                )
+    if (
+        actual_acc != acc_count
+        or actual_rej + trunc_rej != rej_count
+        or actual_up_err != up_err_count
+    ):
         raise ValueError("Provider request tally mismatch")
     if not proxy_cfg and (acc_count > 0 or len(reqs) > 0):
         raise ValueError("Unproxied trial cannot record gateway requests")
@@ -679,14 +718,16 @@ def pending(
         timeout_s = profile["timeout_s"]
     if product_meta is not None:
         check_product_meta(product, product_meta)
+    if not isinstance(plan_data, dict):
+        raise ValueError("Unverified MacArena plan")
     if (
-        not isinstance(plan_data, dict)
-        or plan_data.get("release") != EDITION
+        plan_data.get("release") != EDITION
         or plan_data.get("revision") != REVISION
         or plan_data.get("tasks_verified") is not True
     ):
         raise ValueError("Unverified MacArena plan")
-    if product not in plan_data.get("products", ()):
+    plan_products = plan_data.get("products")
+    if not isinstance(plan_products, list) or product not in plan_products:
         raise ValueError(f"Product {product!r} is not part of this plan")
     expected = inventory()
     trials = plan_data.get("trials")
@@ -694,9 +735,10 @@ def pending(
         raise ValueError("Incomplete MacArena plan inventory")
     by_id = {}
     for item, trial in zip(expected, trials, strict=True):
+        if not isinstance(trial, dict):
+            raise ValueError("Plan inventory differs from pinned MacArena manifest")
         if (
-            not isinstance(trial, dict)
-            or trial.get("id") != item["id"]
+            trial.get("id") != item["id"]
             or trial.get("category") != item["category"]
             or trial.get("sha256") != item["sha256"]
             or trial.get("prompt") != item["prompt"]
@@ -705,7 +747,12 @@ def pending(
         by_id[item["id"]] = trial
 
     selected = [item["id"] for item in expected] if ids is None else list(ids)
-    if not selected or len(selected) != len(set(selected)) or not set(selected).issubset(by_id):
+    if (
+        not selected
+        or not all(isinstance(uid, str) for uid in selected)
+        or len(selected) != len(set(selected))
+        or not set(selected).issubset(by_id)
+    ):
         raise ValueError("Unknown or duplicate MacArena task ID")
 
     runs_root = Path(runs_root)
@@ -739,9 +786,10 @@ def pending(
         if file.is_symlink() or not file.is_file():
             raise ValueError(f"Invalid result file for {product} {uid}")
         saved = json.loads(file.read_bytes())
+        if not isinstance(saved, dict):
+            raise ValueError(f"Stale or mismatched trial metadata for {product} {uid}")
         if (
-            not isinstance(saved, dict)
-            or saved.get("release") != EDITION
+            saved.get("release") != EDITION
             or saved.get("product") != product
             or saved.get("id") != uid
             or saved.get("category") != by_id[uid]["category"]
@@ -758,7 +806,9 @@ def pending(
             raise ValueError(
                 f"Post-action capture or grading failed for {product} {uid}; refusing automatic retry"
             )
-        if top_status is not None and top_status not in STOPS:
+        if top_status is not None and (
+            not isinstance(top_status, str) or top_status not in STOPS
+        ):
             raise ValueError(
                 f"Unknown MacArena result status for {product} {uid}: {top_status!r}"
             )
@@ -808,10 +858,11 @@ def pending(
         ):
             raise ValueError(f"Incomplete trial evidence for {product} {uid}")
         req = json.loads(req_file.read_bytes())
-        req_token = req.get("trial_token") if isinstance(req, dict) else None
+        if not isinstance(req, dict):
+            raise ValueError(f"Adapter request differs from recorded profile for {product} {uid}")
+        req_token = req.get("trial_token")
         if (
-            not isinstance(req, dict)
-            or req.get("product") != product
+            req.get("product") != product
             or req.get("task_id") != uid
             or not isinstance(req_token, str)
             or not req_token.strip()

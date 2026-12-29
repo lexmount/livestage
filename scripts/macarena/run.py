@@ -2956,27 +2956,37 @@ def eval_bash_spec(
     """Evaluate a MacArena [[bash_cmd, weight], ...] grader spec via the root grading channel."""
     checks = [item for item in spec if isinstance(item, list) and len(item) >= 2 and item[1] == 100]
     if not checks:
-        return 0, "no_100pt_check"
+        return None, "no_100pt_check"
+    first_exec_error: str | None = None
     for command, _ in checks:
         try:
             resp = run_grader_bash(ip, grader_key, str(command), timeout=timeout)
         except GraderCleanupError:
             raise
         except (OSError, ValueError) as exc:
-            return None, str(exc)
+            if first_exec_error is None:
+                first_exec_error = str(exc)
+            continue
         if not resp.get("cleanup_verified", True):
             raise GraderCleanupError("Guest evaluator cleanup was not verified")
         status = resp.get("status")
         output = str(resp.get("output") or "")
         error = str(resp.get("error") or "")
         if "SyntaxError" in error or "SyntaxError" in output:
-            return None, f"SyntaxError: {(error or output)[:240]}"
+            if first_exec_error is None:
+                first_exec_error = f"SyntaxError: {(error or output)[:240]}"
+            continue
         if status != "success":
-            if resp.get("returncode", 0) > 0:
-                continue
-            return None, f"Evaluator error ({status}): {(error or output)[:240]}"
+            if first_exec_error is None:
+                rc = resp.get("returncode")
+                first_exec_error = (
+                    f"Evaluator error ({status}, rc={rc}): {(error or output)[:240]}"
+                )
+            continue
         if "true" in output.strip().lower():
             return 1, None
+    if first_exec_error is not None:
+        return None, first_exec_error
     return 0, None
 
 
@@ -3582,6 +3592,7 @@ class _TrialGateway:
         self._expected_effort = ""
         self._accepted_count = 0
         self._rejected_count = 0
+        self._upstream_error_count = 0
         self._overflow_rejected_count = 0
         self._unauthenticated_count = 0
         self._in_flight_requests = 0
@@ -3642,6 +3653,7 @@ class _TrialGateway:
         method: str,
         path: str,
         accepted: bool,
+        violation: bool = False,
         model: str | None,
         reasoning_effort: str | None,
         body: bytes,
@@ -3657,6 +3669,7 @@ class _TrialGateway:
             "method": method[:16],
             "path": path[:256],
             "accepted": bool(accepted),
+            "violation": bool(violation) and not bool(accepted),
             "model": bounded_model,
             "reasoning_effort": bounded_effort,
             "body_sha256": digest,
@@ -3675,6 +3688,7 @@ class _TrialGateway:
         method: str,
         path: str,
         accepted: bool,
+        violation: bool = True,
         model: str | None,
         reasoning_effort: str | None,
         body: bytes,
@@ -3687,15 +3701,19 @@ class _TrialGateway:
                 self._rejected_count += 1
                 self._overflow_rejected_count += 1
                 return None
+            eff_violation = bool(violation) and not bool(accepted)
             if accepted:
                 self._accepted_count += 1
-            else:
+            elif eff_violation:
                 self._rejected_count += 1
+            else:
+                self._upstream_error_count += 1
             entry = self._build_provider_entry(
                 seq=len(self._provider_requests) + 1,
                 method=method,
                 path=path,
                 accepted=accepted,
+                violation=eff_violation,
                 model=model,
                 reasoning_effort=reasoning_effort,
                 body=body,
@@ -3736,12 +3754,13 @@ class _TrialGateway:
             if accepted:
                 self._accepted_count += 1
             else:
-                self._rejected_count += 1
+                self._upstream_error_count += 1
             entry = self._build_provider_entry(
                 seq=len(self._provider_requests) + 1,
                 method=method,
                 path=path,
                 accepted=accepted,
+                violation=False,
                 model=model,
                 reasoning_effort=reasoning_effort,
                 body=body,
@@ -3767,6 +3786,7 @@ class _TrialGateway:
             reqs = [dict(r) for r in self._provider_requests]
             acc = self._accepted_count
             rej = self._rejected_count
+            up_err = self._upstream_error_count
             overflow = self._overflow_rejected_count
             unauth = self._unauthenticated_count
             bpath = self._provider_base_path
@@ -3779,6 +3799,7 @@ class _TrialGateway:
             expected_reasoning_effort=expected_reasoning_effort,
             accepted_count=acc,
             rejected_count=rej,
+            upstream_error_count=up_err,
             truncated_rejected_count=overflow,
             unauthenticated_count=unauth,
             requests=reqs,
@@ -4538,6 +4559,7 @@ def invoke_adapter(
             expected_reasoning_effort=reasoning_effort,
             accepted_count=0,
             rejected_count=0,
+            upstream_error_count=0,
             unauthenticated_count=0,
             requests=[],
             **(
@@ -4564,7 +4586,7 @@ def invoke_adapter(
     profile_violation: str | None = None
     if provider_doc["rejected_count"] > 0:
         first_err = next(
-            (r.get("error") for r in provider_doc["requests"] if not r["accepted"]),
+            (r.get("error") for r in provider_doc["requests"] if r.get("violation")),
             "request violated execution profile",
         )
         profile_violation = f"Provider request violated execution profile: {first_err}"
@@ -4576,14 +4598,23 @@ def invoke_adapter(
         raw_st = decoded_dict.get("status")
         eff_st = "completed" if raw_st is None or raw_st == "" else raw_st
         if (
-            eff_st == "completed"
+            eff_st in ("completed", "max_turns")
             or _nonneg_int(decoded_dict.get("turns")) > 0
             or _nonneg_int(decoded_dict.get("input_tokens")) > 0
             or _nonneg_int(decoded_dict.get("output_tokens")) > 0
         ):
-            profile_violation = (
-                "Trial claimed model execution without any verified gateway provider request"
-            )
+            if provider_doc.get("upstream_error_count", 0) > 0:
+                first_up = next(
+                    (r.get("error") for r in provider_doc["requests"] if not r["accepted"]),
+                    "upstream provider failure",
+                )
+                profile_violation = (
+                    f"Trial claimed model execution without any successful provider response: {first_up}"
+                )
+            else:
+                profile_violation = (
+                    "Trial claimed model execution without any verified gateway provider request"
+                )
 
     if timed_out:
         elapsed_ms = max(wall_ms, timeout_s * 1000 + 1)
@@ -5157,14 +5188,18 @@ def _run_single_trial_locked(
                 ver_score = 0
                 status = "stopped" if (not crashed and raw_agent_status == "stopped") else "failed"
             else:
-                up_score, _ = eval_bash_spec(ip, grader_key, task_def.get("evaluator") or [])
+                up_score, up_err = eval_bash_spec(
+                    ip, grader_key, task_def.get("evaluator") or []
+                )
                 if ov and "evaluator" in ov:
                     ver_score, ver_err = eval_bash_spec(ip, grader_key, ov["evaluator"])
                     if ver_score is None:
                         raise RuntimeError(f"Verified override evaluator failed: {ver_err}")
                 else:
                     if up_score is None:
-                        raise RuntimeError("Upstream evaluator returned an execution error")
+                        raise RuntimeError(
+                            f"Upstream evaluator returned an execution error: {up_err}"
+                        )
                     ver_score = up_score
                 status = raw_agent_status
                 if status == "max_turns" and int(agent_out.get("turns") or 0) < max_turns:

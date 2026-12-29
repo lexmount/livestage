@@ -6301,14 +6301,16 @@ class MacArenaInventoryTests(unittest.TestCase):
                 self.assertNotIn("/v1/nonexistent", upstream_paths)
 
                 # Every invalid endpoint / non-200 / malformed-200 / incomplete-SSE run MUST get
-                # score=0, status='failed', accepted_count=0, rejected_count=1!
-                for bad_t in (
-                    t_bad_path,
-                    t_http_401,
-                    t_http_500,
-                    t_fake_200,
-                    t_err_200,
-                    t_bad_sse,
+                # score=0, status='failed', accepted_count=0! Disallowed path is a profile
+                # violation (rejected_count=1), while upstream errors on valid profile requests
+                # record upstream_error_count=1 without false rejected_count inflation.
+                for bad_t, exp_rej, exp_up_err in (
+                    (t_bad_path, 1, 0),
+                    (t_http_401, 0, 1),
+                    (t_http_500, 0, 1),
+                    (t_fake_200, 0, 1),
+                    (t_err_200, 0, 1),
+                    (t_bad_sse, 0, 1),
                 ):
                     rec = json.loads(
                         (runs_root / "openjiuwen" / bad_t["id"] / "result.json").read_bytes()
@@ -6327,9 +6329,25 @@ class MacArenaInventoryTests(unittest.TestCase):
                         ).read_bytes()
                     )
                     self.assertEqual(pdoc["accepted_count"], 0, bad_t["id"])
-                    self.assertEqual(pdoc["rejected_count"], 1, bad_t["id"])
+                    self.assertEqual(pdoc["rejected_count"], exp_rej, bad_t["id"])
+                    self.assertEqual(pdoc["upstream_error_count"], exp_up_err, bad_t["id"])
                     self.assertFalse(pdoc["requests"][0]["accepted"], bad_t["id"])
+                    self.assertEqual(
+                        pdoc["requests"][0]["violation"], exp_rej == 1, bad_t["id"]
+                    )
                     self.assertFalse(pdoc["requests"][0]["response_valid"], bad_t["id"])
+                    self.assertEqual(
+                        macarena.pending(
+                            plan_data,
+                            runs_root,
+                            "openjiuwen",
+                            [bad_t["id"]],
+                            profile=profile,
+                            product_meta=product_meta,
+                            require_proxy=True,
+                        ),
+                        [],
+                    )
 
                 # Valid complete SSE stream passes with score=1, accepted_count=1, rejected_count=0.
                 good_rec = json.loads(
@@ -6395,13 +6413,16 @@ class MacArenaInventoryTests(unittest.TestCase):
         import http.server
         import io
         import threading
-        import time
 
         runner = _load_runner()
         items = macarena.inventory()
         t_first, t_second = items[0], items[1]
         rev_a = "41f28a14943074793dea3c267b9be704c22058ad"
         rev_b = "351da92bc9ee8242a98d36f9aca8101055655d46"
+
+        llm_entered = threading.Event()
+        release_llm = threading.Event()
+        hold_first_call = {"active": True}
 
         class MockLLM(http.server.BaseHTTPRequestHandler):
             def log_message(self, fmt, *args):
@@ -6411,6 +6432,10 @@ class MacArenaInventoryTests(unittest.TestCase):
                 n = int(self.headers.get("Content-Length") or 0)
                 if n:
                     _ = self.rfile.read(n)
+                if hold_first_call["active"]:
+                    hold_first_call["active"] = False
+                    llm_entered.set()
+                    release_llm.wait(timeout=30.0)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -6458,7 +6483,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                 slow_adapter = bin_dir / "slow_adapter.py"
                 slow_adapter.write_text(
                     "#!/usr/bin/env python3\n"
-                    "import json, os, pathlib, sys, time, urllib.request\n"
+                    "import json, os, pathlib, sys, urllib.request\n"
                     "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
                     "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
                     "body = json.dumps({'model': req['model'], 'reasoning_effort': req['reasoning_effort'], 'messages': []}).encode()\n"
@@ -6468,11 +6493,12 @@ class MacArenaInventoryTests(unittest.TestCase):
                     "    headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']},\n"
                     "    method='POST',\n"
                     ")\n"
-                    "assert opener.open(r, timeout=5).status == 200\n"
-                    "time.sleep(1.5)\n"
+                    "with opener.open(r, timeout=30) as resp:\n"
+                    "    assert resp.status == 200\n"
+                    "    _ = resp.read()\n"
                     "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
                     "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
-                    "    'elapsed_ms': 1500, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "    'elapsed_ms': 100, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
                     "}))\n",
                     encoding="utf-8",
                 )
@@ -6597,7 +6623,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                                     "--ids",
                                     t_first["id"],
                                     "--timeout-s",
-                                    "15",
+                                    "45",
                                 ],
                             ):
                                 runner.main()
@@ -6606,79 +6632,89 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                     t1 = threading.Thread(target=run_runner_1)
                     t1.start()
+                    try:
+                        # Wait deterministically until Runner 1's sandboxed adapter is actively
+                        # blocked inside its authenticated provider request (handles cold macOS dyld).
+                        self.assertTrue(
+                            llm_entered.wait(timeout=30.0),
+                            f"Runner 1 never reached provider request: {r1_errors}",
+                        )
+                        attempt_1 = runs_root / "openjiuwen" / t_first["id"] / "attempt.json"
+                        in_prog_1 = (
+                            runs_root / "openjiuwen" / t_first["id"] / "clone_in_progress.json"
+                        )
+                        self.assertTrue(attempt_1.is_file())
+                        self.assertTrue(in_prog_1.is_file())
+                        self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 2)
+                        self.assertEqual(destroy_calls, [])
 
-                    # Wait until Runner 1 has cloned & booted its VM and established attempt.json.
-                    attempt_1 = runs_root / "openjiuwen" / t_first["id"] / "attempt.json"
-                    in_prog_1 = runs_root / "openjiuwen" / t_first["id"] / "clone_in_progress.json"
-                    deadline = time.monotonic() + 8.0
-                    while time.monotonic() < deadline and not attempt_1.is_file():
-                        time.sleep(0.03)
-                    self.assertTrue(attempt_1.is_file(), f"Runner 1 failed early: {r1_errors}")
-                    self.assertTrue(in_prog_1.is_file())
-                    self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 2)
-                    self.assertEqual(destroy_calls, [])
-
-                    # 1) Separate OS subprocess attempting reconcile_in_progress_clones or lock
-                    #    on the same runs_root MUST fail immediately via OS flock!
-                    sub_probe = real_run(
-                        [
-                            sys.executable,
-                            "-c",
-                            (
-                                "import importlib.util, pathlib, sys; "
-                                f"spec = importlib.util.spec_from_file_location('r', {str(MACARENA_SCRIPTS / 'run.py')!r}); "
-                                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
-                                f"m.reconcile_in_progress_clones(pathlib.Path({str(work)!r}), pathlib.Path({str(runs_root)!r}))"
-                            ),
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                    )
-                    self.assertNotEqual(sub_probe.returncode, 0)
-                    self.assertIn("already locked by another active runner", sub_probe.stderr)
-
-                    # 2) Concurrent second runner invocation (even for another product and task!)
-                    #    against the same out_dir MUST fail closed before metadata updates or
-                    #    clone reconciliation, leaving Runner 1's active VM untouched!
-                    err_buf = io.StringIO()
-                    with (
-                        ctxlib.redirect_stderr(err_buf),
-                        mock.patch.object(
-                            sys,
-                            "argv",
+                        # 1) Separate OS subprocess attempting reconcile_in_progress_clones or lock
+                        #    on the same runs_root MUST fail immediately via OS flock!
+                        sub_probe = real_run(
                             [
-                                "run.py",
-                                str(upstream),
-                                str(work),
-                                str(out_dir),
-                                "--product",
-                                "deepseek-harness",
-                                "--product-name",
-                                "deepseek-harness",
-                                "--product-revision",
-                                rev_b,
-                                "--adapter-cmd",
-                                str(fast_adapter),
-                                "--ids",
-                                t_second["id"],
+                                sys.executable,
+                                "-c",
+                                (
+                                    "import importlib.util, pathlib, sys; "
+                                    f"spec = importlib.util.spec_from_file_location('r', {str(MACARENA_SCRIPTS / 'run.py')!r}); "
+                                    "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                                    f"m.reconcile_in_progress_clones(pathlib.Path({str(work)!r}), pathlib.Path({str(runs_root)!r}))"
+                                ),
                             ],
-                        ),
-                        self.assertRaises(SystemExit) as r2_exit,
-                    ):
-                        runner.main()
-                    self.assertNotEqual(r2_exit.exception.code, 0)
-                    self.assertIn("already locked by another active runner", err_buf.getvalue())
-                    # Runner 1's live VM was NOT deleted by Runner 2, and products.json was untouched!
-                    self.assertEqual(destroy_calls, [])
-                    self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 2)
-                    self.assertEqual(
-                        list(json.loads((out_dir / "products.json").read_bytes())),
-                        ["openjiuwen"],
-                    )
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                        self.assertNotEqual(sub_probe.returncode, 0)
+                        self.assertIn("already locked by another active runner", sub_probe.stderr)
 
-                    # Let Runner 1 complete normally.
-                    t1.join(timeout=15.0)
+                        # 2) Concurrent second runner invocation (even for another product and task!)
+                        #    against the same out_dir MUST fail closed before metadata updates or
+                        #    clone reconciliation, leaving Runner 1's active VM untouched!
+                        err_buf = io.StringIO()
+                        with (
+                            ctxlib.redirect_stderr(err_buf),
+                            mock.patch.object(
+                                sys,
+                                "argv",
+                                [
+                                    "run.py",
+                                    str(upstream),
+                                    str(work),
+                                    str(out_dir),
+                                    "--product",
+                                    "deepseek-harness",
+                                    "--product-name",
+                                    "deepseek-harness",
+                                    "--product-revision",
+                                    rev_b,
+                                    "--adapter-cmd",
+                                    str(fast_adapter),
+                                    "--ids",
+                                    t_second["id"],
+                                ],
+                            ),
+                            self.assertRaises(SystemExit) as r2_exit,
+                        ):
+                            runner.main()
+                        self.assertNotEqual(r2_exit.exception.code, 0)
+                        self.assertIn(
+                            "already locked by another active runner", err_buf.getvalue()
+                        )
+                        # Runner 1's live VM was NOT deleted by Runner 2, and products.json was untouched!
+                        self.assertEqual(destroy_calls, [])
+                        self.assertEqual(len(runner.parse_utmctl_list(fake_utm("list"))), 2)
+                        self.assertEqual(
+                            list(json.loads((out_dir / "products.json").read_bytes())),
+                            ["openjiuwen"],
+                        )
+
+                        # Release Runner 1's LLM barrier so Runner 1 completes immediately.
+                        release_llm.set()
+                        t1.join(timeout=30.0)
+                    finally:
+                        release_llm.set()
+                        t1.join(timeout=30.0)
                     self.assertFalse(t1.is_alive())
                     self.assertEqual(r1_errors, [])
                     self.assertEqual(len(destroy_calls), 1)
@@ -6711,7 +6747,7 @@ class MacArenaInventoryTests(unittest.TestCase):
                             "--ids",
                             t_second["id"],
                             "--timeout-s",
-                            "15",
+                            "45",
                         ],
                     ):
                         runner.main()
@@ -6725,3 +6761,407 @@ class MacArenaInventoryTests(unittest.TestCase):
         finally:
             llm_srv.shutdown()
             llm_srv.server_close()
+
+    def test_transient_gateway_errors_retry_and_grader_errors_or_corrupt_json_fail_closed(self):
+        import contextlib as ctxlib
+        import http.server
+        import threading
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        t_outage, t_retry_sdk, t_eval_fail = items[:3]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=30,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+        plan_data = dict(
+            release=macarena.EDITION,
+            revision=macarena.REVISION,
+            source=macarena.SOURCE,
+            tasks_verified=True,
+            products=["openjiuwen"],
+            overrides=sorted(macarena.overrides()),
+            trials=[
+                dict(
+                    id=item["id"],
+                    category=item["category"],
+                    path=item["path"],
+                    sha256=item["sha256"],
+                    prompt=item["prompt"],
+                )
+                for item in items
+            ],
+        )
+
+        # 1) Malformed container/status values in check_trial, pending, export, and check_checkout
+        #    MUST raise ValueError cleanly (never TypeError or AttributeError).
+        for bad_status in (["completed"], {"s": "completed"}, 123):
+            with self.assertRaises(ValueError):
+                macarena.check_trial(
+                    {
+                        "score": 0,
+                        "upstream_score": 0,
+                        "status": bad_status,
+                        "turns": 1,
+                        "actions": 1,
+                        "elapsed_ms": 100,
+                        "input_tokens": 10,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 5,
+                        "trace": "a" * 64,
+                    }
+                )
+
+        prov_state = {"mode": "always_503", "calls": 0}
+
+        class FlakyProvider(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    _ = self.rfile.read(n)
+                prov_state["calls"] += 1
+                if prov_state["mode"] == "always_503" or (
+                    prov_state["mode"] == "fail_first_429" and prov_state["calls"] == 1
+                ):
+                    code = 503 if prov_state["mode"] == "always_503" else 429
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":{"message":"upstream busy"}}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(
+                    b'{"id":"cmpl-ok","choices":[{"message":{"role":"assistant","content":"ok"}}]}'
+                )
+
+        flaky_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FlakyProvider)
+        flaky_port = int(flaky_srv.server_address[1])
+        threading.Thread(target=flaky_srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                upstream = root / "upstream"
+                for target in items[:3]:
+                    tf = upstream / target["path"]
+                    tf.parent.mkdir(parents=True, exist_ok=True)
+                    tf.write_text(
+                        json.dumps(
+                            {
+                                "id": target["id"],
+                                "instruction": target["prompt"],
+                                "before_grading_delay_seconds": 0,
+                                "evaluator": [["echo true", 100]],
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                (upstream / "vm_files/server").mkdir(parents=True)
+                (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+                # Verify check_checkout rejects non-dict manifest or non-string domain/ids with ValueError.
+                manifest_p = upstream / "evaluation_examples/machine_0_test.json"
+                manifest_p.parent.mkdir(parents=True, exist_ok=True)
+                for bad_manifest in ([], {"macarena/system_apps": "not-a-list"}, {"macarena/system_apps": [123]}):
+                    manifest_p.write_text(json.dumps(bad_manifest), encoding="utf-8")
+                    with (
+                        mock.patch.object(
+                            macarena.subprocess,
+                            "check_output",
+                            side_effect=lambda cmd, **_k: (
+                                macarena.REVISION if "rev-parse" in cmd else ""
+                            ),
+                        ),
+                        self.assertRaises(ValueError),
+                    ):
+                        macarena.check_checkout(upstream)
+
+                work = root / "work"
+                _write_valid_utm_template(work)
+                (work / "guest_key").write_text("admin-key", encoding="utf-8")
+                out_dir = root / "out"
+                runs_root = out_dir / "runs"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+
+                # Verify pending() rejects non-dict result.json (e.g. []) or list top-level status
+                # with ValueError (never AttributeError or TypeError).
+                corrupt_task_dir = runs_root / "openjiuwen" / t_outage["id"]
+                corrupt_task_dir.mkdir(parents=True, exist_ok=True)
+                (corrupt_task_dir / "result.json").write_text("[]", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    macarena.pending(
+                        plan_data,
+                        runs_root,
+                        "openjiuwen",
+                        [t_outage["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
+                (corrupt_task_dir / "result.json").write_text(
+                    json.dumps(
+                        {
+                            "release": macarena.EDITION,
+                            "product": "openjiuwen",
+                            "id": t_outage["id"],
+                            "category": t_outage["category"],
+                            "task_sha256": t_outage["sha256"],
+                            "status": ["bad"],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    macarena.pending(
+                        plan_data,
+                        runs_root,
+                        "openjiuwen",
+                        [t_outage["id"]],
+                        profile=profile,
+                        product_meta=product_meta,
+                    )
+                (corrupt_task_dir / "result.json").unlink()
+
+                # Adapter sends a real profile-compliant gateway request; on 503 before touching guest,
+                # reports status='infra_failed' with turns=0, actions=0; on 429 retries once via SDK.
+                sdk_adapter = bin_dir / "sdk_retry_adapter.py"
+                sdk_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, pathlib, sys, urllib.error, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "body = json.dumps({'model': req['model'], 'reasoning_effort': req['reasoning_effort'], 'messages': [{'role':'user','content':'go'}]}).encode()\n"
+                    "headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['OPENAI_API_KEY']}\n"
+                    "last_err = None\n"
+                    "for attempt in range(2):\n"
+                    "    r = urllib.request.Request(os.environ['OPENAI_BASE_URL'] + '/chat/completions', data=body, headers=headers, method='POST')\n"
+                    "    try:\n"
+                    "        with opener.open(r, timeout=10) as resp:\n"
+                    "            _ = resp.read()\n"
+                    "            pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "                'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                    "                'elapsed_ms': 40, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                    "            }))\n"
+                    "            sys.exit(0)\n"
+                    "    except urllib.error.HTTPError as exc:\n"
+                    "        last_err = f'HTTP {exc.code}'\n"
+                    "        if exc.code == 503:\n"
+                    "            break\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'infra_failed', 'turns': 0, 'actions': 0, 'error': last_err or 'provider down'\n"
+                    "}))\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                sdk_adapter.chmod(0o755)
+
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = bin_dir / "stub-sandbox.sh"
+                    stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+                else:
+                    sandbox_patch = ctxlib.nullcontext()
+
+                real_run = subprocess.run
+
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_run(cmd, *args, **kwargs)
+
+                def fake_grader_provision(ip, bootstrap_key, grader_dir, **_kw):
+                    gk = grader_dir / "grader_root_ed25519"
+                    gk.write_text("root-key", encoding="utf-8")
+                    return gk
+
+                grader_mode = {"fail": False}
+
+                def conditional_grader_bash(ip, grader_key, script, timeout=30):
+                    if grader_mode["fail"]:
+                        return {
+                            "status": "error",
+                            "output": "",
+                            "error": "bash: missing_tool: command not found",
+                            "returncode": 127,
+                        }
+                    return {"status": "success", "output": "true", "returncode": 0}
+
+                by_id = {t["id"]: t for t in plan_data["trials"]}
+                with (
+                    sandbox_patch,
+                    mock.patch.dict(
+                        os.environ,
+                        {"LIVESTAGE_MODEL_BASE_URL": f"http://127.0.0.1:{flaky_port}/v1"},
+                    ),
+                    mock.patch.object(runner, "_utm_documents_dir", return_value=root / "utm_docs"),
+                    mock.patch.object(runner, "utmctl", side_effect=_make_fake_utmctl(work)),
+                    mock.patch.object(
+                        runner, "provision_grader_channel", side_effect=fake_grader_provision
+                    ),
+                    mock.patch.object(runner, "guest_http", return_value=b"png"),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(
+                        runner, "run_grader_bash", side_effect=conditional_grader_bash
+                    ),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                ):
+                    # 2a) Real gateway HTTP 503 outage before any guest contact preserves retryable
+                    #     InfraBootstrapError -> status='infra_failed' (NOT a permanent profile failure!).
+                    prov_state["mode"] = "always_503"
+                    prov_state["calls"] = 0
+                    with self.assertRaisesRegex(runner.InfraBootstrapError, "HTTP 503"):
+                        runner.run_single_trial(
+                            upstream=upstream,
+                            work=work,
+                            runs_root=runs_root,
+                            product="openjiuwen",
+                            product_meta=product_meta,
+                            profile=profile,
+                            trial_spec=by_id[t_outage["id"]],
+                            ov=None,
+                            template_name="LiveStageMacArena",
+                            adapter_cmd=str(sdk_adapter),
+                        )
+                    self.assertEqual(prov_state["calls"], 1)
+                    outage_rec = json.loads(
+                        (runs_root / "openjiuwen" / t_outage["id"] / "result.json").read_bytes()
+                    )
+                    self.assertEqual(outage_rec["status"], "infra_failed")
+                    self.assertEqual(
+                        macarena.pending(
+                            plan_data,
+                            runs_root,
+                            "openjiuwen",
+                            [t_outage["id"]],
+                            profile=profile,
+                            product_meta=product_meta,
+                        ),
+                        [t_outage["id"]],
+                    )
+
+                    # Rerun after upstream recovers -> succeeds cleanly with score=1!
+                    prov_state["mode"] = "healthy"
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[t_outage["id"]],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(sdk_adapter),
+                    )
+                    recovered_rec = json.loads(
+                        (runs_root / "openjiuwen" / t_outage["id"] / "result.json").read_bytes()
+                    )
+                    self.assertEqual(recovered_rec["status"], "completed")
+                    self.assertEqual(recovered_rec["trial"]["score"], 1)
+
+                    # 2b) Transient 429 on first gateway call followed by successful SDK retry
+                    #     succeeds cleanly and reconciles offline!
+                    prov_state["mode"] = "fail_first_429"
+                    prov_state["calls"] = 0
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[t_retry_sdk["id"]],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(sdk_adapter),
+                    )
+                    self.assertEqual(prov_state["calls"], 2)
+                    retry_rec = json.loads(
+                        (runs_root / "openjiuwen" / t_retry_sdk["id"] / "result.json").read_bytes()
+                    )
+                    self.assertEqual(retry_rec["status"], "completed")
+                    self.assertEqual(retry_rec["trial"]["score"], 1)
+                    retry_pdoc = json.loads(
+                        (
+                            runs_root
+                            / "openjiuwen"
+                            / t_retry_sdk["id"]
+                            / retry_rec["trace_dir"]
+                            / "provider_requests.json"
+                        ).read_bytes()
+                    )
+                    self.assertEqual(retry_pdoc["accepted_count"], 1)
+                    self.assertEqual(retry_pdoc["rejected_count"], 0)
+                    self.assertEqual(retry_pdoc["upstream_error_count"], 1)
+                    self.assertEqual(
+                        macarena.pending(
+                            plan_data,
+                            runs_root,
+                            "openjiuwen",
+                            [t_retry_sdk["id"]],
+                            profile=profile,
+                            product_meta=product_meta,
+                            require_proxy=True,
+                        ),
+                        [],
+                    )
+
+                    # 2c) Grader execution failure (nonzero returncode / missing tool) MUST NOT
+                    #     be silently converted into score=0; it raises and records post_action_failed!
+                    grader_mode["fail"] = True
+                    prov_state["mode"] = "healthy"
+                    with self.assertRaisesRegex(RuntimeError, "execution error"):
+                        runner.run_single_trial(
+                            upstream=upstream,
+                            work=work,
+                            runs_root=runs_root,
+                            product="openjiuwen",
+                            product_meta=product_meta,
+                            profile=profile,
+                            trial_spec=by_id[t_eval_fail["id"]],
+                            ov=None,
+                            template_name="LiveStageMacArena",
+                            adapter_cmd=str(sdk_adapter),
+                        )
+                    eval_fail_rec = json.loads(
+                        (runs_root / "openjiuwen" / t_eval_fail["id"] / "result.json").read_bytes()
+                    )
+                    self.assertEqual(eval_fail_rec["status"], "post_action_failed")
+                    self.assertNotIn("trial", eval_fail_rec)
+                    with self.assertRaisesRegex(ValueError, "Unfinalized established attempt"):
+                        macarena.pending(
+                            plan_data,
+                            runs_root,
+                            "openjiuwen",
+                            [t_eval_fail["id"]],
+                            profile=profile,
+                            product_meta=product_meta,
+                        )
+                    (runs_root / "openjiuwen" / t_eval_fail["id"] / "attempt.json").unlink()
+                    with self.assertRaisesRegex(
+                        ValueError, "Post-action capture or grading failed"
+                    ):
+                        macarena.pending(
+                            plan_data,
+                            runs_root,
+                            "openjiuwen",
+                            [t_eval_fail["id"]],
+                            profile=profile,
+                            product_meta=product_meta,
+                        )
+        finally:
+            flaky_srv.shutdown()
+            flaky_srv.server_close()

@@ -133,6 +133,8 @@ def export(
     if not meta_file.is_file() or meta_file.is_symlink():
         raise ValueError("Missing products.json metadata in run directory")
     plan_data = json.loads(plan_file.read_bytes())
+    if not isinstance(plan_data, dict):
+        raise ValueError("Invalid MacArena plan.json")
     saved_profile = check_profile(json.loads(profile_file.read_bytes()))
     for key, given in (
         ("model", model),
