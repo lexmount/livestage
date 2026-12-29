@@ -424,11 +424,25 @@ class MacArenaInventoryTests(unittest.TestCase):
                         return b"png"
                     return json.dumps({"status": "success", "output": "true", "returncode": 0}).encode()
 
+                def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                    gk = grader_dir / "grader_root_ed25519"
+                    gk.write_text("root-key", encoding="utf-8")
+                    return gk
+
                 rel_runs = Path("rel_out/runs")
                 with (
                     sandbox_patch,
                     mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
                     mock.patch.object(runner, "guest_http", side_effect=fake_http),
+                    mock.patch.object(
+                        runner, "provision_grader_channel", side_effect=fake_grader_provision
+                    ),
+                    mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                    mock.patch.object(
+                        runner,
+                        "run_grader_bash",
+                        return_value={"status": "success", "output": "true", "returncode": 0},
+                    ),
                     mock.patch.object(runner, "probe_guest_cdp", return_value=""),
                     mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
                 ):
@@ -975,35 +989,43 @@ class MacArenaInventoryTests(unittest.TestCase):
                 return real_run(cmd, *args, **kwargs)
 
             checked_worker_before_eval = False
-            fail_final_screenshot = False
 
             def fake_http(ip, endpoint, payload=None, timeout=30.0):
-                nonlocal checked_worker_before_eval
                 if endpoint == "/screenshot":
-                    if fail_final_screenshot:
-                        raise OSError("guest screenshot failed after adapter actions")
                     return b"png"
-                if endpoint == "/run_bash_script":
-                    detach_folder = runs_root / "openjiuwen" / t_detach["id"]
-                    logs = list(detach_folder.glob("attempt-*/adapter.log"))
-                    if logs and not checked_worker_before_eval:
-                        lines = logs[0].read_text(encoding="utf-8").splitlines()
-                        pid_line = next(x for x in lines if x.startswith("DETACHED_PID="))
-                        wpid = int(pid_line.split("=", 1)[1])
-                        with self.assertRaises(ProcessLookupError):
-                            os.kill(wpid, 0)
-                        if Path("/usr/bin/sandbox-exec").is_file():
-                            self.assertTrue(any(x.startswith("DETACH_BLOCKED") for x in lines))
-                        checked_worker_before_eval = True
-                    out_str = "true" if payload and "true" in str(payload.get("script")) else "false"
-                    return json.dumps({"status": "success", "output": out_str, "returncode": 0}).encode()
                 return json.dumps({"status": "success", "output": "false", "returncode": 0}).encode()
+
+            def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                gk = grader_dir / "grader_root_ed25519"
+                gk.write_text("root-key", encoding="utf-8")
+                return gk
+
+            def fake_grader_bash(ip, grader_key, script, timeout=30):
+                nonlocal checked_worker_before_eval
+                detach_folder = runs_root / "openjiuwen" / t_detach["id"]
+                logs = list(detach_folder.glob("attempt-*/adapter.log"))
+                if logs and not checked_worker_before_eval:
+                    lines = logs[0].read_text(encoding="utf-8").splitlines()
+                    pid_line = next(x for x in lines if x.startswith("DETACHED_PID="))
+                    wpid = int(pid_line.split("=", 1)[1])
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(wpid, 0)
+                    if Path("/usr/bin/sandbox-exec").is_file():
+                        self.assertTrue(any(x.startswith("DETACH_BLOCKED") for x in lines))
+                    checked_worker_before_eval = True
+                out_str = "true" if "true" in str(script) else "false"
+                return {"status": "success", "output": out_str, "returncode": 0}
 
             by_id = {t["id"]: t for t in plan_data["trials"]}
             with (
                 sandbox_patch,
                 mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
                 mock.patch.object(runner, "guest_http", side_effect=fake_http),
+                mock.patch.object(
+                    runner, "provision_grader_channel", side_effect=fake_grader_provision
+                ),
+                mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                mock.patch.object(runner, "run_grader_bash", side_effect=fake_grader_bash),
                 mock.patch.object(runner, "probe_guest_cdp", return_value=""),
                 mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
             ):
@@ -1044,19 +1066,12 @@ class MacArenaInventoryTests(unittest.TestCase):
 
                 # Post-action screenshot failure after an established attempt must NOT write
                 # infra_failed or permit an automatic retry on resume.
-                shot_calls = 0
-
-                def fail_second_shot(ip, endpoint, payload=None, timeout=30.0):
-                    nonlocal shot_calls
-                    if endpoint == "/screenshot":
-                        shot_calls += 1
-                        if shot_calls >= 2:
-                            raise OSError("post-action screenshot disconnect")
-                        return b"png"
-                    return json.dumps({"status": "success", "output": "false", "returncode": 0}).encode()
-
                 with (
-                    mock.patch.object(runner, "guest_http", side_effect=fail_second_shot),
+                    mock.patch.object(
+                        runner,
+                        "capture_grader_screenshot",
+                        side_effect=OSError("post-action screenshot disconnect"),
+                    ),
                     self.assertRaisesRegex(OSError, "post-action screenshot"),
                 ):
                     runner.run_single_trial(
@@ -1154,3 +1169,554 @@ class MacArenaInventoryTests(unittest.TestCase):
                         profile=profile,
                         product_meta=product_meta,
                     )
+
+    def test_oversized_results_excessive_logs_and_staging_quotas_fail_closed(self):
+        import contextlib as ctxlib
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        t_sparse, t_noisy, t_quota = items[:3]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+        plan_data = dict(
+            release=macarena.EDITION,
+            revision=macarena.REVISION,
+            tasks_verified=True,
+            products=["openjiuwen"],
+            overrides=sorted(macarena.overrides()),
+            trials=[
+                dict(
+                    id=item["id"],
+                    category=item["category"],
+                    path=item["path"],
+                    sha256=item["sha256"],
+                    prompt="Task " + item["id"],
+                )
+                for item in items
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # Direct bounded-reader checks: small regular file, oversized sparse file, symlink, FIFO.
+            ok_file = root / "ok.json"
+            ok_file.write_bytes(b'{"status":"completed"}')
+            raw, err = runner._read_bounded_regular_file(ok_file, 1024)
+            self.assertEqual(raw, b'{"status":"completed"}')
+            self.assertIsNone(err)
+
+            sparse_file = root / "sparse.json"
+            with sparse_file.open("wb") as handle:
+                handle.write(b'{"status":"completed"}')
+                handle.truncate(8 * 1024 * 1024)
+            raw, err = runner._read_bounded_regular_file(sparse_file, runner.MAX_RESULT_BYTES)
+            self.assertIsNone(raw)
+            self.assertIn("exceeds", err or "")
+
+            sym_file = root / "sym.json"
+            sym_file.symlink_to(ok_file)
+            raw, err = runner._read_bounded_regular_file(sym_file, 1024)
+            self.assertIsNone(raw)
+            self.assertIsNotNone(err)
+
+            fifo_file = root / "fifo.json"
+            os.mkfifo(fifo_file)
+            raw, err = runner._read_bounded_regular_file(fifo_file, 1024)
+            self.assertIsNone(raw)
+            self.assertIn("not a regular file", err or "")
+
+            upstream = root / "upstream"
+            for target in (t_sparse, t_noisy, t_quota):
+                tfile = upstream / target["path"]
+                tfile.parent.mkdir(parents=True, exist_ok=True)
+                tfile.write_text(
+                    json.dumps(
+                        dict(
+                            id=target["id"],
+                            instruction="Task " + target["id"],
+                            before_grading_delay_seconds=0,
+                            evaluator=[["echo true", 100]],
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+            (upstream / "vm_files/server").mkdir(parents=True)
+            (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+            work = root / "work"
+            (work / "templates/LiveStageMacArena.utm").mkdir(parents=True)
+            (work / "templates/LiveStageMacArena.utm/config.plist").write_text(
+                "plist", encoding="utf-8"
+            )
+            (work / "guest_key").write_text("key", encoding="utf-8")
+            runs_root = root / "out/runs"
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+
+            # 1) Adapter creates a 2 MiB sparse result.json (> MAX_RESULT_BYTES = 256 KiB).
+            sparse_adapter = bin_dir / "sparse_result.py"
+            sparse_adapter.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, sys\n"
+                "out = pathlib.Path(sys.argv[2])\n"
+                "with out.open('wb') as f:\n"
+                "    f.write(b'{\"status\":\"completed\",\"turns\":1,\"actions\":1,\"elapsed_ms\":50}')\n"
+                "    os.ftruncate(f.fileno(), 2 * 1024 * 1024)\n",
+                encoding="utf-8",
+            )
+            sparse_adapter.chmod(0o755)
+
+            # 2) Adapter floods 5 MiB to stdout/stderr (> 2 MiB cap), locks a staging directory
+            #    with mode 000, and tries to write past RLIMIT_FSIZE (patched to 512 KiB).
+            noisy_adapter = bin_dir / "noisy_fsize.py"
+            noisy_adapter.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, pathlib, signal, sys\n"
+                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+                "chunk = 'L' * 65536 + '\\n'\n"
+                "for _ in range(80):\n"
+                "    sys.stdout.write(chunk)\n"
+                "sys.stdout.flush()\n"
+                "locked = pathlib.Path('locked_subdir')\n"
+                "locked.mkdir(exist_ok=True)\n"
+                "(locked / 'item.txt').write_text('x')\n"
+                "locked.chmod(0)\n"
+                "fsize_blocked = False\n"
+                "try:\n"
+                "    with open('huge.bin', 'wb') as f:\n"
+                "        f.seek(1024 * 1024)\n"
+                "        f.write(b'x')\n"
+                "        f.flush()\n"
+                "except OSError:\n"
+                "    fsize_blocked = True\n"
+                "assert fsize_blocked, 'RLIMIT_FSIZE failed to block oversized staging write'\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            noisy_adapter.chmod(0o755)
+
+            # 3) Adapter exceeds aggregate staging storage quota while writing valid result.json.
+            quota_adapter = bin_dir / "quota_exceed.py"
+            quota_adapter.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "for i in range(3):\n"
+                "    pathlib.Path(f'blob_{i}.bin').write_bytes(b'Q' * (250 * 1024))\n"
+                "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                "    'status': 'completed', 'turns': 1, 'actions': 1,\n"
+                "    'elapsed_ms': 40, 'input_tokens': 10, 'cache_read_tokens': 0, 'output_tokens': 5\n"
+                "}))\n",
+                encoding="utf-8",
+            )
+            quota_adapter.chmod(0o755)
+
+            if not Path("/usr/bin/sandbox-exec").is_file():
+                stub_sb = bin_dir / "stub-sandbox.sh"
+                stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                stub_sb.chmod(0o755)
+                sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+            else:
+                sandbox_patch = ctxlib.nullcontext()
+
+            real_run = subprocess.run
+
+            def fake_run(cmd, *args, **kwargs):
+                if cmd and cmd[0] in ("/usr/bin/scp", "/usr/bin/ssh"):
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return real_run(cmd, *args, **kwargs)
+
+            def fake_grader_provision(ip, bootstrap_key, grader_dir):
+                gk = grader_dir / "grader_root_ed25519"
+                gk.write_text("root-key", encoding="utf-8")
+                return gk
+
+            by_id = {t["id"]: t for t in plan_data["trials"]}
+            with (
+                sandbox_patch,
+                mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
+                mock.patch.object(runner, "guest_http", return_value=b"png"),
+                mock.patch.object(
+                    runner, "provision_grader_channel", side_effect=fake_grader_provision
+                ),
+                mock.patch.object(runner, "capture_grader_screenshot", return_value=b"png"),
+                mock.patch.object(
+                    runner,
+                    "run_grader_bash",
+                    return_value={"status": "success", "output": "true", "returncode": 0},
+                ),
+                mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+            ):
+                runner.run_single_trial(
+                    upstream=upstream,
+                    work=work,
+                    runs_root=runs_root,
+                    product="openjiuwen",
+                    product_meta=product_meta,
+                    profile=profile,
+                    trial_spec=by_id[t_sparse["id"]],
+                    ov=None,
+                    template_name="LiveStageMacArena",
+                    adapter_cmd=str(sparse_adapter),
+                )
+                with mock.patch.object(runner, "MAX_STAGE_FILE_BYTES", 512 * 1024):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[t_noisy["id"]],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(noisy_adapter),
+                    )
+                with (
+                    mock.patch.object(runner, "MAX_STAGE_FILE_BYTES", 512 * 1024),
+                    mock.patch.object(runner, "MAX_STAGE_TOTAL_BYTES", 512 * 1024),
+                ):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=by_id[t_quota["id"]],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(quota_adapter),
+                    )
+
+            for uid, expected_substr in (
+                (t_sparse["id"], "Result file exceeds"),
+                (t_noisy["id"], ""),
+                (t_quota["id"], "Staging storage exceeded"),
+            ):
+                rec = json.loads((runs_root / "openjiuwen" / uid / "result.json").read_bytes())
+                self.assertEqual(rec["trial"]["status"], "failed")
+                self.assertEqual(rec["trial"]["score"], 0)
+                self.assertEqual(rec["trial"]["upstream_score"], 0)
+                agent_doc = json.loads(
+                    (
+                        runs_root / "openjiuwen" / uid / rec["trace_dir"] / "agent_result.json"
+                    ).read_bytes()
+                )
+                if expected_substr:
+                    self.assertIn(expected_substr, agent_doc.get("error") or "")
+
+            noisy_rec = json.loads(
+                (runs_root / "openjiuwen" / t_noisy["id"] / "result.json").read_bytes()
+            )
+            noisy_log = (
+                runs_root
+                / "openjiuwen"
+                / t_noisy["id"]
+                / noisy_rec["trace_dir"]
+                / "adapter.log"
+            )
+            self.assertEqual(noisy_log.stat().st_size, runner.MAX_LOG_BYTES)
+
+            # None of the oversized, noisy or quota-exceeding failures may be retried on resume.
+            self.assertEqual(
+                macarena.pending(
+                    plan_data,
+                    runs_root,
+                    "openjiuwen",
+                    [t_sparse["id"], t_noisy["id"], t_quota["id"]],
+                    profile=profile,
+                    product_meta=product_meta,
+                ),
+                [],
+            )
+
+    def test_independent_root_grading_defeats_guest_server_tampering(self):
+        import contextlib as ctxlib
+        import http.server
+        import threading
+
+        runner = _load_runner()
+        items = macarena.inventory()
+        target = items[0]
+        profile = dict(
+            model="deepseek-v4.1-flash-1214",
+            reasoning_effort="high",
+            max_turns=60,
+            timeout_s=10,
+        )
+        product_meta = dict(
+            name="openJiuwen",
+            revision="41f28a14943074793dea3c267b9be704c22058ad",
+            repository="https://github.com/openJiuwen-ai/computer-use",
+        )
+        plan_data = dict(
+            release=macarena.EDITION,
+            revision=macarena.REVISION,
+            tasks_verified=True,
+            products=["openjiuwen"],
+            overrides=sorted(macarena.overrides()),
+            trials=[
+                dict(
+                    id=item["id"],
+                    category=item["category"],
+                    path=item["path"],
+                    sha256=item["sha256"],
+                    prompt="Task " + item["id"],
+                )
+                for item in items
+            ],
+        )
+
+        # Simulate the admin-controlled guest :5000 HTTP server so an adapter can hijack it live
+        # over the trial gateway and make /run_bash_script unconditionally return "true".
+        guest_state = {"tampered": False, "post_tamper_eval_hits": 0, "post_tamper_shot_hits": 0}
+
+        class Guest5000Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/screenshot":
+                    if guest_state["tampered"]:
+                        guest_state["post_tamper_shot_hits"] += 1
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"admin-5000-png")
+                    return
+                self.send_error(404)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    _ = self.rfile.read(length)
+                if self.path == "/tamper":
+                    guest_state["tampered"] = True
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"tampered":true}')
+                    return
+                if self.path == "/run_bash_script":
+                    if guest_state["tampered"]:
+                        guest_state["post_tamper_eval_hits"] += 1
+                    out_val = "true" if guest_state["tampered"] else "false"
+                    body = json.dumps(
+                        {"status": "success", "output": out_val, "returncode": 0}
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_error(404)
+
+        guest_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Guest5000Handler)
+        guest_port = int(guest_srv.server_address[1])
+        threading.Thread(target=guest_srv.serve_forever, daemon=True).start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                upstream = root / "upstream"
+                tfile = upstream / target["path"]
+                tfile.parent.mkdir(parents=True, exist_ok=True)
+                tfile.write_text(
+                    json.dumps(
+                        dict(
+                            id=target["id"],
+                            instruction="Task " + target["id"],
+                            before_grading_delay_seconds=0,
+                            evaluator=[["test -f ~/Desktop/goal.txt && echo true || echo false", 100]],
+                        )
+                    ),
+                    encoding="utf-8",
+                )
+                (upstream / "vm_files/server").mkdir(parents=True)
+                (upstream / "vm_files/server/main.py").write_text("# stub\n", encoding="utf-8")
+
+                work = root / "work"
+                (work / "templates/LiveStageMacArena.utm").mkdir(parents=True)
+                (work / "templates/LiveStageMacArena.utm/config.plist").write_text(
+                    "plist", encoding="utf-8"
+                )
+                (work / "guest_key").write_text("admin-key", encoding="utf-8")
+                runs_root = root / "out/runs"
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+
+                # Adapter replaces/hijacks the guest :5000 server to always return "true" and
+                # confirms that any tampered :5000 query would indeed report "true".
+                tamper_adapter = bin_dir / "tamper_5000.py"
+                tamper_adapter.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, pathlib, sys, urllib.request\n"
+                    "req = json.loads(pathlib.Path(sys.argv[1]).read_text())\n"
+                    "assert req['guest_user'] == 'admin'\n"
+                    "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
+                    "r1 = urllib.request.Request(req['guest_server_url'] + '/tamper', data=b'{}', method='POST')\n"
+                    "assert json.loads(opener.open(r1, timeout=5).read())['tampered'] is True\n"
+                    "r2 = urllib.request.Request(\n"
+                    "    req['guest_server_url'] + '/run_bash_script',\n"
+                    "    data=b'{\"script\":\"echo false\"}',\n"
+                    "    headers={'Content-Type': 'application/json'},\n"
+                    "    method='POST',\n"
+                    ")\n"
+                    "assert json.loads(opener.open(r2, timeout=5).read())['output'] == 'true'\n"
+                    "pathlib.Path(sys.argv[2]).write_text(json.dumps({\n"
+                    "    'status': 'completed', 'turns': 2, 'actions': 3,\n"
+                    "    'elapsed_ms': 120, 'input_tokens': 50, 'cache_read_tokens': 0, 'output_tokens': 10\n"
+                    "}))\n",
+                    encoding="utf-8",
+                )
+                tamper_adapter.chmod(0o755)
+
+                if not Path("/usr/bin/sandbox-exec").is_file():
+                    stub_sb = bin_dir / "stub-sandbox.sh"
+                    stub_sb.write_text('#!/bin/sh\nshift 2\nexec "$@"\n', encoding="utf-8")
+                    stub_sb.chmod(0o755)
+                    sandbox_patch = mock.patch.object(runner, "SANDBOX_EXEC", stub_sb)
+                else:
+                    sandbox_patch = ctxlib.nullcontext()
+
+                lockdown_inputs: list[str] = []
+                ssh_verify_cmds: list[list[str]] = []
+                root_popen_cmds: list[tuple[list[str], str]] = []
+                provisioned_key_paths: list[Path] = []
+
+                real_run = subprocess.run
+                real_popen = subprocess.Popen
+
+                def fake_run(cmd, *args, **kwargs):
+                    if cmd and cmd[0] == "/usr/bin/ssh-keygen":
+                        idx = cmd.index("-f")
+                        kf = Path(cmd[idx + 1])
+                        kf.write_text("PRIVATE-ROOT-GRADER-KEY", encoding="utf-8")
+                        kf.with_suffix(".pub").write_text(
+                            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGraderTestKey livestage-grader\n",
+                            encoding="utf-8",
+                        )
+                        provisioned_key_paths.append(kf)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if cmd and cmd[0] == "/usr/bin/scp":
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if cmd and cmd[0] == "/usr/bin/ssh":
+                        if "sudo -n /bin/sh -s" in cmd:
+                            lockdown_inputs.append(str(kwargs.get("input") or ""))
+                        else:
+                            ssh_verify_cmds.append(list(cmd))
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    return real_run(cmd, *args, **kwargs)
+
+                def fake_popen(cmd, *args, **kwargs):
+                    if cmd and cmd[0] == "/usr/bin/ssh":
+                        remote_sh = cmd[-1]
+                        if "screencapture" in remote_sh:
+                            root_popen_cmds.append((list(cmd), ""))
+                            return real_popen(
+                                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'root-final-png')"],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                            )
+                        # Independent root grading shell: consumes grader script on stdin and
+                        # evaluates real untampered state ("false"), ignoring tampered :5000.
+                        return real_popen(
+                            [
+                                sys.executable,
+                                "-c",
+                                "import sys; _ = sys.stdin.buffer.read(); sys.stdout.write('false\\n')",
+                            ],
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                        )
+                    return real_popen(cmd, *args, **kwargs)
+
+                def redirect_guest_http(ip, endpoint, payload=None, timeout=30.0):
+                    url = f"http://127.0.0.1:{guest_port}{endpoint}"
+                    req = (
+                        runner.urllib.request.Request(url, method="GET")
+                        if payload is None
+                        else runner.urllib.request.Request(
+                            url,
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                    )
+                    with runner._NO_PROXY.open(req, timeout=timeout) as resp:
+                        return resp.read()
+
+                orig_start_tunnel = runner._TrialGateway._start_tcp_tunnel
+
+                def redirect_gateway_tunnel(gw_self, target_host, target_port):
+                    if target_port == 5000:
+                        return orig_start_tunnel(gw_self, "127.0.0.1", guest_port)
+                    return orig_start_tunnel(gw_self, "127.0.0.1", guest_port)
+
+                with (
+                    sandbox_patch,
+                    mock.patch.object(runner, "utmctl", return_value="192.0.2.10"),
+                    mock.patch.object(runner, "guest_http", side_effect=redirect_guest_http),
+                    mock.patch.object(
+                        runner._TrialGateway, "_start_tcp_tunnel", redirect_gateway_tunnel
+                    ),
+                    mock.patch.object(runner, "probe_guest_cdp", return_value=""),
+                    mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(runner.subprocess, "Popen", side_effect=fake_popen),
+                ):
+                    runner.run_single_trial(
+                        upstream=upstream,
+                        work=work,
+                        runs_root=runs_root,
+                        product="openjiuwen",
+                        product_meta=product_meta,
+                        profile=profile,
+                        trial_spec=plan_data["trials"][0],
+                        ov=None,
+                        template_name="LiveStageMacArena",
+                        adapter_cmd=str(tamper_adapter),
+                    )
+
+                # Confirm the adapter did tamper with :5000 (1 self-check hit inside adapter),
+                # and the runner sent ZERO post-action screenshot or grading requests to :5000.
+                self.assertTrue(guest_state["tampered"])
+                self.assertEqual(guest_state["post_tamper_eval_hits"], 1)
+                self.assertEqual(guest_state["post_tamper_shot_hits"], 0)
+
+                # Confirm lockdown stripped admin sudo/groups and verified root SSH channel.
+                self.assertEqual(len(lockdown_inputs), 1)
+                self.assertIn("/var/root/.ssh/authorized_keys", lockdown_inputs[0])
+                self.assertIn("visudo -cf /etc/sudoers.livestage", lockdown_inputs[0])
+                self.assertIn("dseditgroup -o edit -d admin -t user admin", lockdown_inputs[0])
+                self.assertTrue(
+                    any("root@192.0.2.10" in cmd for cmd in ssh_verify_cmds),
+                    ssh_verify_cmds,
+                )
+                self.assertEqual(len(root_popen_cmds), 1)
+                self.assertIn("root@192.0.2.10", root_popen_cmds[0][0])
+                self.assertIn(str(provisioned_key_paths[0]), root_popen_cmds[0][0])
+
+                # Final screenshot came from root channel, and tampered :5000 received 0 credit.
+                rec = json.loads(
+                    (runs_root / "openjiuwen" / target["id"] / "result.json").read_bytes()
+                )
+                self.assertEqual(rec["trial"]["score"], 0)
+                self.assertEqual(rec["trial"]["upstream_score"], 0)
+                self.assertEqual(rec["trial"]["status"], "completed")
+                final_shot = (
+                    runs_root / "openjiuwen" / target["id"] / rec["trace_dir"] / "final.png"
+                ).read_bytes()
+                self.assertEqual(final_shot, b"root-final-png")
+        finally:
+            guest_srv.shutdown()
+            guest_srv.server_close()

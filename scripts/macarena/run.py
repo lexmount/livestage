@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,19 @@ from livestage import macarena, macarena_results  # noqa: E402
 HERE = Path(__file__).resolve().parent
 DEFAULT_TEMPLATE = "LiveStageMacArena"
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+MAX_RESULT_BYTES = 256 * 1024
+MAX_LOG_BYTES = 2 * 1024 * 1024
+MAX_STAGE_FILE_BYTES = 16 * 1024 * 1024
+MAX_STAGE_TOTAL_BYTES = 64 * 1024 * 1024
+MAX_STAGE_FILES = 1024
+MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024
+MAX_GRADER_OUTPUT_BYTES = 256 * 1024
+_RLIMIT_TRAMPOLINE = (
+    "import os, resource, sys; "
+    "n = int(sys.argv[1]); "
+    "resource.setrlimit(resource.RLIMIT_FSIZE, (n, n)); "
+    "os.execv(sys.argv[2], sys.argv[2:])"
+)
 _SYSTEM_READ_SUBPATHS = (
     "/System",
     "/usr",
@@ -159,15 +173,270 @@ def run_guest_bash(ip: str, script: str, timeout: int = 30) -> dict:
     return json.loads(raw.decode("utf-8", errors="replace"))
 
 
-def eval_bash_spec(ip: str, spec: list) -> tuple[int | None, str | None]:
-    """Evaluate a MacArena [[bash_cmd, weight], ...] grader spec inside the guest VM."""
+def _ssh_base_opts(identity_file: Path) -> list[str]:
+    return [
+        "-i",
+        str(identity_file),
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "LogLevel=ERROR",
+    ]
+
+
+def _communicate_bounded(
+    proc: subprocess.Popen,
+    *,
+    input_bytes: bytes | None = None,
+    max_stdout: int,
+    max_stderr: int,
+    timeout: float,
+) -> tuple[bytes, bytes, bool, bool]:
+    """Communicate with a subprocess while bounding buffered stdout/stderr in memory."""
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+    out_total = 0
+    err_total = 0
+    out_over = False
+    err_over = False
+
+    def reader(pipe, chunks: list[bytes], limit: int, is_err: bool) -> None:
+        nonlocal out_total, err_total, out_over, err_over
+        if pipe is None:
+            return
+        try:
+            while True:
+                piece = pipe.read(32768)
+                if not piece:
+                    break
+                cur = err_total if is_err else out_total
+                if cur < limit:
+                    take = piece[: limit - cur]
+                    chunks.append(take)
+                    if len(take) < len(piece):
+                        if is_err:
+                            err_over = True
+                        else:
+                            out_over = True
+                else:
+                    if is_err:
+                        err_over = True
+                    else:
+                        out_over = True
+                if is_err:
+                    err_total += len(piece)
+                else:
+                    out_total += len(piece)
+        finally:
+            with contextlib.suppress(OSError):
+                pipe.close()
+
+    t_out = threading.Thread(
+        target=reader, args=(proc.stdout, out_chunks, max_stdout, False), daemon=True
+    )
+    t_err = threading.Thread(
+        target=reader, args=(proc.stderr, err_chunks, max_stderr, True), daemon=True
+    )
+    t_out.start()
+    t_err.start()
+    if proc.stdin is not None:
+        try:
+            if input_bytes:
+                proc.stdin.write(input_bytes)
+            proc.stdin.close()
+        except OSError:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5.0)
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        raise
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+    return b"".join(out_chunks), b"".join(err_chunks), out_over, err_over
+
+
+def provision_grader_channel(ip: str, bootstrap_key: Path, grader_dir: Path) -> Path:
+    """Install a root-only grading SSH key and revoke admin privilege escalation before trial start."""
+    grader_key = grader_dir / "grader_root_ed25519"
+    subprocess.run(
+        [
+            "/usr/bin/ssh-keygen",
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            "livestage-grader",
+            "-f",
+            str(grader_key),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    grader_key.chmod(0o600)
+    pub_line = (grader_dir / "grader_root_ed25519.pub").read_text(encoding="utf-8").strip()
+    lockdown_script = (
+        "set -eu\n"
+        "umask 077\n"
+        "mkdir -p /var/root/.ssh /etc/ssh/sshd_config.d\n"
+        "cat > /var/root/.ssh/authorized_keys <<'EOF_KEY'\n"
+        f"{pub_line}\n"
+        "EOF_KEY\n"
+        "chown -R root:wheel /var/root/.ssh\n"
+        "chmod 700 /var/root/.ssh\n"
+        "chmod 600 /var/root/.ssh/authorized_keys\n"
+        "if [ ! -f /etc/ssh/sshd_config.d/99-livestage-grader.conf ]; then\n"
+        "  printf 'PermitRootLogin prohibit-password\\n' > /etc/ssh/sshd_config.d/99-livestage-grader.conf\n"
+        "  chmod 644 /etc/ssh/sshd_config.d/99-livestage-grader.conf\n"
+        "  launchctl kickstart -k system/com.openssh.sshd 2>/dev/null || true\n"
+        "fi\n"
+        "chown -R root:wheel /opt/homebrew /usr/local 2>/dev/null || true\n"
+        "chmod -R go-w /opt/homebrew /usr/local 2>/dev/null || true\n"
+        "printf 'Defaults !lecture\\nroot ALL=(ALL) ALL\\n' > /etc/sudoers.livestage\n"
+        "chown root:wheel /etc/sudoers.livestage\n"
+        "chmod 440 /etc/sudoers.livestage\n"
+        "/usr/sbin/visudo -cf /etc/sudoers.livestage >/dev/null\n"
+        "mv /etc/sudoers.livestage /etc/sudoers\n"
+        "rm -rf /etc/sudoers.d/*\n"
+        "dseditgroup -o edit -d admin -t user admin 2>/dev/null || true\n"
+        "dseditgroup -o edit -d admin -t user wheel 2>/dev/null || true\n"
+        'RAND_PW=$(head -c 32 /dev/urandom | base64 | tr -d "\\n")\n'
+        'dscl . -passwd /Users/admin "$RAND_PW" 2>/dev/null || true\n'
+    )
+    subprocess.run(
+        [
+            "/usr/bin/ssh",
+            "-T",
+            *_ssh_base_opts(bootstrap_key),
+            f"admin@{ip}",
+            "sudo -n /bin/sh -s",
+        ],
+        input=lockdown_script,
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=90,
+    )
+    verify = subprocess.run(
+        [
+            "/usr/bin/ssh",
+            "-T",
+            *_ssh_base_opts(grader_key),
+            f"root@{ip}",
+            'test "$(/usr/bin/id -u)" = 0 && ! /usr/bin/sudo -n -u admin /usr/bin/sudo -n true 2>/dev/null',
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if verify.returncode != 0:
+        raise RuntimeError(
+            f"Unable to verify independent root grading channel: {verify.stderr.strip()[:200]}"
+        )
+    return grader_key
+
+
+def capture_grader_screenshot(ip: str, grader_key: Path, timeout: float = 30.0) -> bytes:
+    """Revoke admin SSH access and capture final guest screenshot via the root SSH channel."""
+    remote_cmd = (
+        "set -eu; umask 077; "
+        "rm -f /Users/admin/.ssh/authorized_keys; "
+        "ADMIN_UID=$(/usr/bin/id -u admin); "
+        "TMP_SHOT=/var/root/.livestage-final-$$.png; "
+        'trap "rm -f $TMP_SHOT" EXIT; '
+        '/bin/launchctl asuser "$ADMIN_UID" /usr/sbin/screencapture -x "$TMP_SHOT"; '
+        '/bin/cat "$TMP_SHOT"'
+    )
+    proc = subprocess.Popen(
+        ["/usr/bin/ssh", "-T", *_ssh_base_opts(grader_key), f"root@{ip}", remote_cmd],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        out, err, out_over, _ = _communicate_bounded(
+            proc,
+            max_stdout=MAX_SCREENSHOT_BYTES,
+            max_stderr=4096,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Timed out capturing final guest screenshot via root channel") from exc
+    if proc.returncode != 0 or not out:
+        raise RuntimeError(
+            f"Root screenshot capture failed ({proc.returncode}): {err.decode('utf-8', 'replace')[:200]}"
+        )
+    if out_over:
+        raise RuntimeError(f"Guest screenshot exceeded {MAX_SCREENSHOT_BYTES} bytes")
+    return out
+
+
+def run_grader_bash(ip: str, grader_key: Path, script: str, timeout: int = 30) -> dict:
+    """Execute a grader script via the root SSH channel using an immutable root-owned script."""
+    remote_cmd = (
+        "set -eu; umask 022; "
+        "GRADER_SCRIPT=/private/var/run/.livestage-grader-$$.sh; "
+        'trap "rm -f $GRADER_SCRIPT" EXIT; '
+        '/bin/cat > "$GRADER_SCRIPT"; '
+        '/usr/sbin/chown root:wheel "$GRADER_SCRIPT"; '
+        '/bin/chmod 0444 "$GRADER_SCRIPT"; '
+        "ADMIN_UID=$(/usr/bin/id -u admin); "
+        "cd /Users/admin; "
+        '/bin/launchctl asuser "$ADMIN_UID" /usr/bin/sudo -n -u admin /usr/bin/env -i '
+        "HOME=/Users/admin USER=admin LOGNAME=admin LANG=en_US.UTF-8 "
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin "
+        "PYTHONNOUSERSITE=1 "
+        '/bin/bash --noprofile --norc "$GRADER_SCRIPT"'
+    )
+    proc = subprocess.Popen(
+        ["/usr/bin/ssh", "-T", *_ssh_base_opts(grader_key), f"root@{ip}", remote_cmd],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        out_b, err_b, _, _ = _communicate_bounded(
+            proc,
+            input_bytes=script.encode("utf-8"),
+            max_stdout=MAX_GRADER_OUTPUT_BYTES,
+            max_stderr=MAX_GRADER_OUTPUT_BYTES,
+            timeout=float(timeout + 15),
+        )
+    except subprocess.TimeoutExpired:
+        return {"status": "error", "output": "", "error": "timeout", "returncode": -1}
+    out_s = out_b.decode("utf-8", errors="replace")
+    err_s = err_b.decode("utf-8", errors="replace")
+    return {
+        "status": "success" if proc.returncode == 0 else "error",
+        "output": out_s,
+        "error": err_s,
+        "returncode": proc.returncode,
+    }
+
+
+def eval_bash_spec(ip: str, grader_key: Path, spec: list) -> tuple[int | None, str | None]:
+    """Evaluate a MacArena [[bash_cmd, weight], ...] grader spec via the root grading channel."""
     checks = [item for item in spec if isinstance(item, list) and len(item) >= 2 and item[1] == 100]
     if not checks:
         return 0, "no_100pt_check"
     for command, _ in checks:
         try:
-            resp = run_guest_bash(ip, str(command), timeout=30)
-        except (OSError, ValueError, urllib.error.URLError) as exc:
+            resp = run_grader_bash(ip, grader_key, str(command), timeout=30)
+        except (OSError, ValueError) as exc:
             return None, str(exc)
         status = resp.get("status")
         output = str(resp.get("output") or "")
@@ -175,6 +444,8 @@ def eval_bash_spec(ip: str, spec: list) -> tuple[int | None, str | None]:
         if "SyntaxError" in error or "SyntaxError" in output:
             return None, f"SyntaxError: {(error or output)[:240]}"
         if status != "success":
+            if resp.get("returncode", 0) > 0:
+                continue
             return None, f"Evaluator error ({status}): {(error or output)[:240]}"
         if "true" in output.strip().lower():
             return 1, None
@@ -272,6 +543,94 @@ def _read_bounded_tail(path: Path, max_bytes: int = 4096, max_chars: int = 400) 
         size = handle.seek(0, os.SEEK_END)
         handle.seek(max(0, size - max_bytes), os.SEEK_SET)
         return handle.read().decode("utf-8", errors="replace")[-max_chars:]
+
+
+def _read_bounded_regular_file(path: Path, max_bytes: int) -> tuple[bytes | None, str | None]:
+    """Read at most max_bytes from a regular non-symlink file without unbounded allocation."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        return None, f"Rejected non-regular result file: {exc}"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "Result path is not a regular file"
+        if st.st_size > max_bytes:
+            return None, f"Result file exceeds {max_bytes} bytes ({st.st_size})"
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            piece = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not piece:
+                break
+            chunks.append(piece)
+            total += len(piece)
+            if total > max_bytes:
+                return None, f"Result stream exceeds {max_bytes} bytes"
+        return b"".join(chunks), None
+    finally:
+        os.close(fd)
+
+
+def _restore_staging_permissions(root: Path) -> None:
+    """Ensure untrusted mode changes inside staging cannot block TemporaryDirectory cleanup."""
+    with contextlib.suppress(OSError):
+        if not root.is_symlink():
+            root.chmod(0o700)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        base = Path(dirpath)
+        for dname in dirnames:
+            dp = base / dname
+            with contextlib.suppress(OSError):
+                if not dp.is_symlink():
+                    dp.chmod(0o700)
+        for fname in filenames:
+            fp = base / fname
+            with contextlib.suppress(OSError):
+                if not fp.is_symlink():
+                    fp.chmod(0o600)
+
+
+def _staging_usage_exceeded(root: Path, max_bytes: int, max_files: int) -> str | None:
+    """Check aggregate apparent + allocated bytes and entry count inside the staging directory."""
+    total_bytes = 0
+    total_files = 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        total_files += len(dirnames) + len(filenames)
+        if total_files > max_files:
+            return f"Staging file count exceeded {max_files}"
+        base = Path(dirpath)
+        for name in filenames:
+            with contextlib.suppress(OSError):
+                st = (base / name).lstat()
+                blocks_bytes = getattr(st, "st_blocks", 0) * 512
+                total_bytes += max(st.st_size, blocks_bytes)
+                if total_bytes > max_bytes:
+                    return f"Staging storage exceeded {max_bytes} bytes ({total_bytes})"
+    return None
+
+
+def _drain_bounded_log(pipe, dest: Path, max_bytes: int) -> None:
+    """Write at most max_bytes from pipe to dest while draining remaining output."""
+    written = 0
+    try:
+        with dest.open("wb") as handle:
+            while True:
+                chunk = pipe.read(32768)
+                if not chunk:
+                    break
+                if written < max_bytes:
+                    take = chunk[: max_bytes - written]
+                    handle.write(take)
+                    written += len(take)
+    except OSError:
+        pass
+    finally:
+        with contextlib.suppress(OSError):
+            pipe.close()
 
 
 def _sbpl_quote(path: Path) -> str:
@@ -743,42 +1102,76 @@ def invoke_adapter(
                 env["OPENAI_API_KEY"] = "livestage-sandbox-proxy"
 
             started = time.monotonic()
+            deadline = started + timeout_s + grace_s
             timed_out = False
+            quota_error: str | None = None
             returncode = None
-            with log_file.open("wb") as log_handle:
-                proc = subprocess.Popen(
-                    [
-                        str(SANDBOX_EXEC),
-                        "-f",
-                        str(policy_file),
-                        exec_path,
-                        str(staged_req),
-                        str(staged_out),
-                    ],
-                    cwd=sbox_cwd,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_handle,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-                try:
-                    returncode = proc.wait(timeout=timeout_s + grace_s)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    _terminate_process_group(proc.pid, proc, trial_token)
-                finally:
-                    _terminate_process_group(proc.pid, proc, trial_token)
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    _RLIMIT_TRAMPOLINE,
+                    str(MAX_STAGE_FILE_BYTES),
+                    str(SANDBOX_EXEC),
+                    "-f",
+                    str(policy_file),
+                    exec_path,
+                    str(staged_req),
+                    str(staged_out),
+                ],
+                cwd=sbox_cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            log_thread = threading.Thread(
+                target=_drain_bounded_log,
+                args=(proc.stdout, log_file, MAX_LOG_BYTES),
+                daemon=True,
+            )
+            log_thread.start()
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        _terminate_process_group(proc.pid, proc, trial_token)
+                        break
+                    try:
+                        returncode = proc.wait(timeout=min(0.25, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        q_err = _staging_usage_exceeded(
+                            sbox, MAX_STAGE_TOTAL_BYTES, MAX_STAGE_FILES
+                        )
+                        if q_err is not None:
+                            quota_error = q_err
+                            _terminate_process_group(proc.pid, proc, trial_token)
+                            break
+            finally:
+                _terminate_process_group(proc.pid, proc, trial_token)
+                log_thread.join(timeout=2.0)
+                _restore_staging_permissions(sbox)
             wall_ms = max(1, round((time.monotonic() - started) * 1000))
 
+            if quota_error is None:
+                quota_error = _staging_usage_exceeded(
+                    sbox, MAX_STAGE_TOTAL_BYTES, MAX_STAGE_FILES
+                )
             staged_bytes = None
-            if staged_out.is_file() and not staged_out.is_symlink():
-                staged_bytes = staged_out.read_bytes()
+            size_error: str | None = quota_error
+            if size_error is None:
+                staged_bytes, size_error = _read_bounded_regular_file(
+                    staged_out, MAX_RESULT_BYTES
+                )
     finally:
         gateway.close()
 
     decoded_dict: dict | None = None
-    if staged_bytes is not None:
+    if staged_bytes is not None and size_error is None:
         with contextlib.suppress(OSError, ValueError):
             loaded = json.loads(staged_bytes)
             if isinstance(loaded, dict):
@@ -821,7 +1214,8 @@ def invoke_adapter(
         raise InfraBootstrapError(f"Pre-action adapter bootstrap failure: {reason[:240]}")
 
     if (
-        staged_bytes is not None
+        size_error is None
+        and staged_bytes is not None
         and decoded_dict is not None
         and _valid_structured_output(
             decoded_dict,
@@ -844,18 +1238,19 @@ def invoke_adapter(
             "over_turns": over_turns,
         }
 
-    # Any other crash, nonzero exit, or missing/malformed result during an established trial
-    # is preserved as a terminal zero-credit failed (or timed-out) attempt, never infra_failed.
+    # Any other crash, nonzero exit, quota/size violation, or missing/malformed result during
+    # an established trial is preserved as a terminal zero-credit failed attempt.
     in_tok = _nonneg_int(salvaged.get("input_tokens"))
     actual_ms = max(wall_ms, _nonneg_int(salvaged.get("elapsed_ms")))
     over_time = actual_ms > timeout_s * 1000
     turns_val = _nonneg_int(salvaged.get("turns"))
+    err_detail = size_error or _read_bounded_tail(log_file)
     crash_payload = dict(
         task_id=task_id,
         trial_token=trial_token,
         status="timeout" if over_time else "failed",
         exit_code=returncode,
-        error=_read_bounded_tail(log_file),
+        error=err_detail,
         turns=turns_val,
         actions=_nonneg_int(salvaged.get("actions")),
         elapsed_ms=actual_ms,
@@ -928,183 +1323,179 @@ def run_single_trial(
     attempt_established = False
 
     try:
-        with file_lock(work / "utm_clone.lock"):
-            utmctl("clone", template_name, "--name", clone_name)
-            utmctl("start", clone_name)
+        with tempfile.TemporaryDirectory(prefix="livestage-macarena-grader-") as raw_grader:
+            grader_dir = Path(raw_grader).resolve()
+            with file_lock(work / "utm_clone.lock"):
+                utmctl("clone", template_name, "--name", clone_name)
+                utmctl("start", clone_name)
 
-        for _ in range(60):
-            candidate = utmctl("ip-address", clone_name).splitlines()
-            if candidate and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", candidate[0].strip()):
-                ip = candidate[0].strip()
-                break
-            time.sleep(3)
-        if not ip:
-            raise RuntimeError(f"Timed out waiting for UTM clone IP ({clone_name})")
+            for _ in range(60):
+                candidate = utmctl("ip-address", clone_name).splitlines()
+                if candidate and re.fullmatch(
+                    r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+", candidate[0].strip()
+                ):
+                    ip = candidate[0].strip()
+                    break
+                time.sleep(3)
+            if not ip:
+                raise RuntimeError(f"Timed out waiting for UTM clone IP ({clone_name})")
 
-        # Stage and start official MacArena :5000 server inside the disposable guest.
-        stage = trace_dir / "vm_stage"
-        shutil.copytree(upstream / "vm_files/server", stage / "server")
-        shutil.copy2(HERE / "guest-start.sh", stage / "install.sh")
-        ssh_opts = [
-            "-i",
-            str(guest_key),
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "LogLevel=ERROR",
-        ]
-        subprocess.run(
-            ["/usr/bin/scp", "-rq", *ssh_opts, str(stage), f"admin@{ip}:~/vm_files"],
-            check=True,
-            timeout=120,
-        )
-        shutil.rmtree(stage, ignore_errors=True)
-        subprocess.run(
-            ["/usr/bin/ssh", "-T", *ssh_opts, f"admin@{ip}", "sh ~/vm_files/install.sh"],
-            check=True,
-            timeout=120,
-        )
+            # Stage and start official MacArena :5000 server inside the disposable guest.
+            stage = trace_dir / "vm_stage"
+            shutil.copytree(upstream / "vm_files/server", stage / "server")
+            shutil.copy2(HERE / "guest-start.sh", stage / "install.sh")
+            ssh_opts = _ssh_base_opts(guest_key)
+            subprocess.run(
+                ["/usr/bin/scp", "-rq", *ssh_opts, str(stage), f"admin@{ip}:~/vm_files"],
+                check=True,
+                timeout=120,
+            )
+            shutil.rmtree(stage, ignore_errors=True)
+            subprocess.run(
+                ["/usr/bin/ssh", "-T", *ssh_opts, f"admin@{ip}", "sh ~/vm_files/install.sh"],
+                check=True,
+                timeout=120,
+            )
 
-        # Upload task fixtures and run pre_command (with reviewed override if applicable).
-        for upload in task_def.get("pre_upload_files") or []:
-            rel = str(upload["local_path"]).lstrip("/")
-            src = (upstream / rel).resolve()
-            if not src.is_relative_to(upstream.resolve()):
-                raise ValueError(f"Task upload path escapes checkout: {rel}")
-            dst = str(upload.get("path") or upload["vm_path"])
-            upload_guest_file(ip, src, dst)
-        pre_cmd = (ov or {}).get("pre_command", task_def.get("pre_command"))
-        if pre_cmd:
-            pre_resp = run_guest_bash(ip, str(pre_cmd), timeout=180)
-            if pre_resp.get("status") != "success":
-                raise RuntimeError(
-                    f"pre_command failed: {(pre_resp.get('error') or pre_resp.get('output') or '')[:240]}"
-                )
-        pre_delay = float(task_def.get("before_action_delay_seconds") or 0)
-        if pre_delay > 0:
-            time.sleep(min(pre_delay, 30.0))
+            # Upload task fixtures and run pre_command (with reviewed override if applicable).
+            for upload in task_def.get("pre_upload_files") or []:
+                rel = str(upload["local_path"]).lstrip("/")
+                src = (upstream / rel).resolve()
+                if not src.is_relative_to(upstream.resolve()):
+                    raise ValueError(f"Task upload path escapes checkout: {rel}")
+                dst = str(upload.get("path") or upload["vm_path"])
+                upload_guest_file(ip, src, dst)
+            pre_cmd = (ov or {}).get("pre_command", task_def.get("pre_command"))
+            if pre_cmd:
+                pre_resp = run_guest_bash(ip, str(pre_cmd), timeout=180)
+                if pre_resp.get("status") != "success":
+                    raise RuntimeError(
+                        f"pre_command failed: {(pre_resp.get('error') or pre_resp.get('output') or '')[:240]}"
+                    )
+            pre_delay = float(task_def.get("before_action_delay_seconds") or 0)
+            if pre_delay > 0:
+                time.sleep(min(pre_delay, 30.0))
 
-        (trace_dir / "start.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
-        cdp_url = probe_guest_cdp(ip, trial_spec["prompt"])
+            (trace_dir / "start.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
+            cdp_url = probe_guest_cdp(ip, trial_spec["prompt"])
+            grader_key = provision_grader_channel(ip, guest_key, grader_dir)
 
-        # Persist a durable marker before launching the product adapter so an interrupted or
-        # post-action-failed attempt can never appear unrun or silently receive a fresh retry.
-        attempt_doc = dict(
-            release=macarena.EDITION,
-            product=product,
-            product_meta=product_meta,
-            profile=profile,
-            id=uid,
-            category=trial_spec["category"],
-            task_sha256=trial_spec["sha256"],
-            trace_dir=stamp,
-            state="established",
-        )
-        _atomic_write_bytes(
-            attempt_file,
-            (json.dumps(attempt_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
-        )
-        if res_file.is_file():
-            with contextlib.suppress(OSError, ValueError):
-                if json.loads(res_file.read_bytes()).get("status") == "infra_failed":
-                    res_file.unlink()
-        attempt_established = True
-
-        try:
-            agent_out = invoke_adapter(
-                adapter_cmd,
+            # Persist a durable marker before launching the product adapter so an interrupted or
+            # post-action-failed attempt can never appear unrun or silently receive a fresh retry.
+            attempt_doc = dict(
+                release=macarena.EDITION,
                 product=product,
                 product_meta=product_meta,
                 profile=profile,
-                task_id=uid,
-                instruction=trial_spec["prompt"],
-                guest_ip=ip,
-                guest_key=guest_key,
-                guest_cdp=cdp_url,
-                trace_dir=trace_dir,
-                protected_roots=(upstream, work, runs_root.parent, runs_root),
-                adapter_roots=adapter_roots,
+                id=uid,
+                category=trial_spec["category"],
+                task_sha256=trial_spec["sha256"],
+                trace_dir=stamp,
+                state="established",
             )
-        except InfraBootstrapError:
-            attempt_established = False
+            _atomic_write_bytes(
+                attempt_file,
+                (json.dumps(attempt_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8"),
+            )
+            if res_file.is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    if json.loads(res_file.read_bytes()).get("status") == "infra_failed":
+                        res_file.unlink()
+            attempt_established = True
+
+            try:
+                agent_out = invoke_adapter(
+                    adapter_cmd,
+                    product=product,
+                    product_meta=product_meta,
+                    profile=profile,
+                    task_id=uid,
+                    instruction=trial_spec["prompt"],
+                    guest_ip=ip,
+                    guest_key=guest_key,
+                    guest_cdp=cdp_url,
+                    trace_dir=trace_dir,
+                    protected_roots=(upstream, work, runs_root.parent, runs_root, grader_dir),
+                    adapter_roots=adapter_roots,
+                )
+            except InfraBootstrapError:
+                attempt_established = False
+                with contextlib.suppress(OSError):
+                    attempt_file.unlink()
+                raise
+
+            # Capture final screenshot and grade strictly via the independent root SSH channel
+            # (never via the admin-controlled :5000 server).
+            (trace_dir / "final.png").write_bytes(
+                capture_grader_screenshot(ip, grader_key, timeout=30.0)
+            )
+
+            over_time = bool(agent_out.get("timed_out"))
+            over_turns = bool(agent_out.get("over_turns")) or (
+                int(agent_out.get("turns") or 0) > max_turns
+            )
+            crashed = bool(agent_out.get("crashed"))
+            if over_time:
+                up_score = 0
+                ver_score = 0
+                status = "timeout"
+            elif over_turns:
+                up_score = 0
+                ver_score = 0
+                raw_st = str(agent_out.get("status") or "")
+                status = raw_st if raw_st in ("max_turns", "failed") else "max_turns"
+            elif crashed:
+                up_score = 0
+                ver_score = 0
+                status = "failed"
+            else:
+                raw_wait = task_def.get("before_grading_delay_seconds")
+                wait_s = float(5 if raw_wait is None else raw_wait)
+                if wait_s > 0:
+                    time.sleep(min(wait_s, 30.0))
+
+                up_score, _ = eval_bash_spec(ip, grader_key, task_def.get("evaluator") or [])
+                if ov and "evaluator" in ov:
+                    ver_score, ver_err = eval_bash_spec(ip, grader_key, ov["evaluator"])
+                    if ver_score is None:
+                        raise RuntimeError(f"Verified override evaluator failed: {ver_err}")
+                else:
+                    if up_score is None:
+                        raise RuntimeError("Upstream evaluator returned an execution error")
+                    ver_score = up_score
+                status = str(agent_out.get("status") or "completed")
+
+            agent_bytes = (trace_dir / "agent_result.json").read_bytes()
+            trace_sha = hashlib.sha256(agent_bytes).hexdigest()
+            trial = dict(
+                score=int(ver_score),
+                upstream_score=up_score,
+                status=status,
+                turns=int(agent_out.get("turns") or 0),
+                actions=int(agent_out.get("actions") or 0),
+                elapsed_ms=int(agent_out["elapsed_ms"]),
+                input_tokens=int(agent_out.get("input_tokens") or 0),
+                cache_read_tokens=int(agent_out.get("cache_read_tokens") or 0),
+                output_tokens=int(agent_out.get("output_tokens") or 0),
+                trace=trace_sha,
+            )
+            macarena.check_trial(trial, max_turns=max_turns, timeout_s=timeout_s)
+            record = dict(
+                release=macarena.EDITION,
+                product=product,
+                product_meta=product_meta,
+                profile=profile,
+                id=uid,
+                category=trial_spec["category"],
+                task_sha256=trial_spec["sha256"],
+                trace_dir=stamp,
+                trial=trial,
+            )
+            encoded = (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            _atomic_write_bytes(trace_dir / "result.json", encoded)
+            _atomic_write_bytes(res_file, encoded)
             with contextlib.suppress(OSError):
                 attempt_file.unlink()
-            raise
-
-        (trace_dir / "final.png").write_bytes(guest_http(ip, "/screenshot", timeout=30.0))
-
-        over_time = bool(agent_out.get("timed_out"))
-        over_turns = bool(agent_out.get("over_turns")) or (
-            int(agent_out.get("turns") or 0) > max_turns
-        )
-        crashed = bool(agent_out.get("crashed"))
-        if over_time:
-            up_score = 0
-            ver_score = 0
-            status = "timeout"
-        elif over_turns:
-            up_score = 0
-            ver_score = 0
-            raw_st = str(agent_out.get("status") or "")
-            status = raw_st if raw_st in ("max_turns", "failed") else "max_turns"
-        elif crashed:
-            up_score = 0
-            ver_score = 0
-            status = "failed"
-        else:
-            raw_wait = task_def.get("before_grading_delay_seconds")
-            wait_s = float(5 if raw_wait is None else raw_wait)
-            if wait_s > 0:
-                time.sleep(min(wait_s, 30.0))
-
-            up_score, _ = eval_bash_spec(ip, task_def.get("evaluator") or [])
-            if ov and "evaluator" in ov:
-                ver_score, ver_err = eval_bash_spec(ip, ov["evaluator"])
-                if ver_score is None:
-                    raise RuntimeError(f"Verified override evaluator failed: {ver_err}")
-            else:
-                if up_score is None:
-                    raise RuntimeError("Upstream evaluator returned an execution error")
-                ver_score = up_score
-            status = str(agent_out.get("status") or "completed")
-
-        agent_bytes = (trace_dir / "agent_result.json").read_bytes()
-        trace_sha = hashlib.sha256(agent_bytes).hexdigest()
-        trial = dict(
-            score=int(ver_score),
-            upstream_score=up_score,
-            status=status,
-            turns=int(agent_out.get("turns") or 0),
-            actions=int(agent_out.get("actions") or 0),
-            elapsed_ms=int(agent_out["elapsed_ms"]),
-            input_tokens=int(agent_out.get("input_tokens") or 0),
-            cache_read_tokens=int(agent_out.get("cache_read_tokens") or 0),
-            output_tokens=int(agent_out.get("output_tokens") or 0),
-            trace=trace_sha,
-        )
-        macarena.check_trial(trial, max_turns=max_turns, timeout_s=timeout_s)
-        record = dict(
-            release=macarena.EDITION,
-            product=product,
-            product_meta=product_meta,
-            profile=profile,
-            id=uid,
-            category=trial_spec["category"],
-            task_sha256=trial_spec["sha256"],
-            trace_dir=stamp,
-            trial=trial,
-        )
-        encoded = (json.dumps(record, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        _atomic_write_bytes(trace_dir / "result.json", encoded)
-        _atomic_write_bytes(res_file, encoded)
-        with contextlib.suppress(OSError):
-            attempt_file.unlink()
     except Exception as exc:  # noqa: BLE001
         if attempt_established:
             post_fail = dict(

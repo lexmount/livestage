@@ -1,6 +1,6 @@
 # MacArena (49 native macOS tasks)
 
-Evaluate computer-use agents on the 49 MIT-licensed native macOS tasks from [MacPaw/MacArena](https://github.com/MacPaw/MacArena/tree/dcdc7d366da12641578ab90f085d69db91651c58/evaluation_examples/macarena) (`dcdc7d3`). Each trial boots a fresh APFS clone of a stopped macOS Sequoia UTM guest (`1920 × 1200`), runs the official task setup over the guest server on port `5000`, invokes the selected agent adapter in an isolated directory without host secrets or grader files, grades the final guest state, and destroys the disposable VM.
+Evaluate computer-use agents on the 49 MIT-licensed native macOS tasks from [MacPaw/MacArena](https://github.com/MacPaw/MacArena/tree/dcdc7d366da12641578ab90f085d69db91651c58/evaluation_examples/macarena) (`dcdc7d3`). Every trial boots a fresh APFS clone of a stopped macOS Sequoia UTM guest (`1920 × 1200`), runs official setup over guest port `5000`, provisions a per-trial `root` SSH grading key while revoking `admin` privilege escalation inside the guest, invokes the selected agent adapter in a default-deny macOS Seatbelt sandbox without host secrets or grader files, grades the final guest state through the independent `root` SSH channel (never via the `admin`-controlled `:5000` server), and destroys the disposable VM.
 
 [Browse all 49 tasks, categories, overrides and SHA-256 digests](tasks.csv).
 

@@ -38,7 +38,7 @@ if [ "${1:-}" = "finish" ]; then
   WORK=$2
   NAME=${3:-LiveStageMacArena}
   guest_ip
-  ssh_guest 'test "$(/usr/sbin/sysctl -n hw.model)" != "" && rm -rf "$HOME/vm_files"; osascript -e "tell application \"System Settings\" to quit" || true'
+  ssh_guest 'test "$(/usr/sbin/sysctl -n hw.model)" != "" && sudo -n sh -c "mkdir -p /etc/ssh/sshd_config.d /etc/sudoers.d && printf \"PermitRootLogin prohibit-password\n\" > /etc/ssh/sshd_config.d/99-livestage-grader.conf && chmod 644 /etc/ssh/sshd_config.d/99-livestage-grader.conf && printf \"admin ALL=(ALL) NOPASSWD: ALL\n\" > /etc/sudoers.d/livestage-bootstrap && chmod 440 /etc/sudoers.d/livestage-bootstrap && chown -R root:wheel /opt/homebrew /usr/local 2>/dev/null || true && chmod -R go-w /opt/homebrew /usr/local 2>/dev/null || true" && rm -rf "$HOME/vm_files"; osascript -e "tell application \"System Settings\" to quit" || true'
   sleep 2
   utmctl stop "$NAME"
   i=0
