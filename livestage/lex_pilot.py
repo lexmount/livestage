@@ -157,11 +157,27 @@ def evidence(trace):
     }
 
 
+def check_grade(result, data):
+    from .osworld import numeric_score
+
+    if (
+        hashlib.sha256(data).hexdigest() != result["evidence"].get("evaluation.json")
+        or numeric_score(json.loads(data)) != numeric_score(result["score"])
+        or type(result["score"]) not in (int, float)
+        or not 0 <= result["score"] <= 1
+    ):
+        raise ValueError("Official score mismatch")
+
+
 def cached(path, config):
     if not path.exists():
         return False
     result = json.loads(path.read_bytes())
     trace = path.parent / result["trace"]
+    grade = trace / "evaluation.json"
+    if not grade.is_file():
+        raise ValueError("Missing official score")
+    check_grade(result, grade.read_bytes())
     if (
         result["protocol"] != config
         or not path.samefile(trace / "result.json")

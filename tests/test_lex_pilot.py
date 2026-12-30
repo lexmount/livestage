@@ -154,6 +154,47 @@ class PilotTests(unittest.TestCase):
             )
         self.assertEqual(json.loads(output), protocol(ROOT, "A", "013", official_openai=True))
 
+    def test_selection_requires_the_original_grade(self):
+        import hashlib
+
+        read = runpy.run_path(str(ROOT / "scripts/lex-selection.py"))["read_trial"]
+        config = dict(protocol(ROOT, "B", "013"), task_sha256="abc")
+        location = f"results/{fingerprint(config)}/freefall/013/result.json"
+        for grade in (b"0", b'{"score":0,"phases":[0,0]}'):
+            result = dict(
+                protocol=config,
+                product="lex-freefall",
+                id="013",
+                sha256="abc",
+                trace="tmpabc",
+                decision_failures=[],
+                score=0,
+                recordings=[dict(file="end.jpg", sha256="image")],
+                task_seconds=1800,
+                task_turns=500,
+                actions=1,
+                observations=[dict(kept=1, grabs=1, turns=1)],
+                turns=1,
+                seconds=1,
+                status="done",
+                decisions={},
+                requests=[],
+                evidence={"evaluation.json": hashlib.sha256(grade).hexdigest(), "end.jpg": "image"},
+            )
+
+            def load(row, data):
+                with patch("subprocess.check_output", side_effect=[json.dumps(row).encode(), data]):
+                    return read("host", location, "B", "013")
+
+            self.assertEqual(load(result, grade)["score"], 0)
+            for altered, data in [
+                (dict(result, score=1), grade),
+                (dict(result, score=1), b"1"),
+                (dict(result, score=False), grade),
+            ]:
+                with self.assertRaises(ValueError):
+                    load(altered, data)
+
     def test_restart_keeps_zero_and_rejects_modified_evidence(self):
         config = protocol(ROOT, "B", "013")
         with tempfile.TemporaryDirectory() as tmp:
@@ -162,6 +203,7 @@ class PilotTests(unittest.TestCase):
             trace = root / "attempt"
             trace.mkdir()
             (trace / "desktop-0.jpg").write_bytes(b"capture")
+            (trace / "evaluation.json").write_bytes(b'{"score":0,"phases":[0,0]}')
             self.assertFalse(cached(index, config))
             result = dict(
                 trace=trace.name,
@@ -176,6 +218,10 @@ class PilotTests(unittest.TestCase):
             os.link(trace / "result.json", index)
             with patch.dict(os.environ, {}, clear=True):
                 self.assertTrue(cached(index, config))
+                index.write_text(json.dumps(dict(result, score=1)))
+                with self.assertRaises(ValueError):
+                    cached(index, config)
+                index.write_text(json.dumps(result))
             for field in (
                 "task",
                 "upstream",

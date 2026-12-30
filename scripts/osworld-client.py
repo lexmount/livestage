@@ -745,7 +745,7 @@ async def run(a, uid, gate, prepare, released):
             first = score
         if len(phases) > 1:
             (work / "phases.json").write_text(json.dumps(phases))
-        if isinstance(score["score"], dict):
+        if a.official or isinstance(score["score"], dict):
             (work / "evaluation.json").write_text(json.dumps(score["score"], allow_nan=False))
         score["score"] = numeric_score(score["score"])
         result = dict(

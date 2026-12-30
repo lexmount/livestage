@@ -13,7 +13,7 @@ from statistics import mean
 # With -I the installed package may predate this pinned runner snapshot.
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from livestage.lex_pilot import fingerprint, protocol  # noqa: E402
+from livestage.lex_pilot import check_grade, fingerprint, protocol  # noqa: E402
 
 POOL = json.loads((ROOT / "docs/next-run.json").read_bytes())["benchmarks"]["osworld-v21"][
     "selection"
@@ -68,7 +68,7 @@ def read_trial(host, location, candidate, uid, *, official_openai=False):
     key = path.parents[2].name
     if len(key) != 64 or not all(ch in "0123456789abcdef" for ch in key):
         raise ValueError("Unexpected trial key")
-    # Read only the result index. Screenshots and action text stay on the host.
+    # Screenshots and action text stay on the host.
     remote = f"acttempo/osworld-v21/direct-pilot/lex040/results/{key}/freefall/{uid}/result.json"
     result = json.loads(
         subprocess.check_output(["ssh", "-T", "-o", "BatchMode=yes", host, "cat " + remote])
@@ -82,7 +82,6 @@ def read_trial(host, location, candidate, uid, *, official_openai=False):
         or result["id"] != uid
         or result["sha256"] != config["task_sha256"]
         or result["decision_failures"]
-        or not 0 <= result["score"] <= 1
         or (config["live"] and not result.get("recordings"))
         or result["task_seconds"] != config["budget"]["seconds_per_task"]
         or result["task_turns"] != 500
@@ -98,6 +97,10 @@ def read_trial(host, location, candidate, uid, *, official_openai=False):
     trace = result["trace"]
     if not re.fullmatch(r"tmp[a-z0-9_]+", trace):
         raise ValueError("Unexpected trial trace")
+    grade = f"{remote.rsplit('/', 1)[0]}/{trace}/evaluation.json"
+    check_grade(
+        result, subprocess.check_output(["ssh", "-T", "-o", "BatchMode=yes", host, "cat " + grade])
+    )
     turns = result["turns"]
     if "turns.jsonl" in result["evidence"]:
         log = f"{remote.rsplit('/', 1)[0]}/{trace}/turns.jsonl"
