@@ -138,6 +138,8 @@ LiveStage code is licensed under [Apache 2.0](https://github.com/lexmount/livest
 
 Bug reports, scoring corrections, new agents and harder tasks are all welcome. Start with [CONTRIBUTING](https://github.com/lexmount/livestage/blob/main/CONTRIBUTING.md) or [open an issue](https://github.com/lexmount/livestage/issues/new/choose).
 
+Keep the conversation in the issue or pull request. If you need to discuss something privately, leave a public contact email there and a maintainer will email you. Never post credentials.
+
 [Development guide](https://github.com/lexmount/livestage/blob/main/docs/development.md) · [Changelog](https://github.com/lexmount/livestage/blob/main/CHANGELOG.md) · [Security](https://github.com/lexmount/livestage/blob/main/SECURITY.md)
 
 ## Cite LiveStage
