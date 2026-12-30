@@ -4,9 +4,11 @@ Use the [runner repository](https://github.com/lexmount/livestage) for tasks, ad
 
 ## Choose a contribution
 
+A category groups tracks. Each track contains benchmarks with a common goal. A method can compete on several benchmarks. Each result identifies the method, benchmark and version.
+
 | Change | Where to start and what to include |
 | --- | --- |
-| Topic | Propose the question, audience and tracks in a website issue. Reuse a navigation group when possible. A topic has no score. |
+| Category | Reuse an existing category when possible. For a new one, open a website issue with the audience, question and tracks it covers. |
 | Track | Explain why existing tracks cannot compare these methods fairly. Define the environment, input, output, timing and common metrics. Describe the protocol in [TRACKS.md](TRACKS.md) and supply the command to prepare, run and grade it. |
 | Benchmark | Follow [AGENTS.md](AGENTS.md). Pin the inventory, hashes and scorer. Test clean setup, restart and invalid input. Nominate one shareable example ID and its exact input before testing, or explain why none can be shared. |
 | Method | Provide a standalone adapter or reproducible configuration, version, permissions and reset steps. Exercise a bounded live case before publishing. |
