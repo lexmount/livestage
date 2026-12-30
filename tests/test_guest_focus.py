@@ -20,7 +20,7 @@ class FocusTests(unittest.TestCase):
         for hits in [[], [editor, editor], [sheet, ("text",)]]:
             self.assertIsNone(choose(hits))
 
-    def test_chrome_toolbar_and_page_focus_are_distinct(self):
+    def test_active_control_in_chrome_and_document_viewer(self):
         focused = runpy.run_path(str(SCRIPTS / "osworld-focus.py"))["focused_control"]
         at = SimpleNamespace(
             STATE_FOCUSED=1,
@@ -42,6 +42,13 @@ class FocusTests(unittest.TestCase):
                 self.getState = lambda: SimpleNamespace(contains=lambda flag: flag != 1 or active)
                 self.queryComponent = lambda: SimpleNamespace(getExtents=lambda _: (1, 2, 80, 24))
                 self.getAttributes = lambda: ["class:OmniboxViewViews"]
+
+        page = Node("text", active=True)
+        page.name = "page-label-entry"
+        self.assertEqual(focused(page, "Evince", (), at)[1], "AXTextField")
+        page.name = "annotation"
+        with self.assertRaises(ValueError):
+            focused(page, "Evince", (), at)
 
         def read(bar, *fields):
             window = Node("frame", None, Node("document web", *fields), Node("tool bar", bar))

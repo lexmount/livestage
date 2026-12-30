@@ -59,8 +59,9 @@ the same 500 turns and 3,600 seconds across phases. The limits remain 500
 input receipts and 4,096 output tokens per request. The selection summary counts completed turns
 from the hashed turn log. It also reports planning attempts, including plans
 cancelled before execution. Requests without usage data contribute no tokens
-to the recorded subtotal and are counted separately. A denied key stays blocked. Unknown focus
-allows two replans. Luna checks have a 30-second deadline.
+to the recorded subtotal and are counted separately. A denied key stays
+blocked. Two consecutive focus failures allow replanning. A successful
+input turn resets the count. Luna checks have a 30-second deadline.
 
 ### Reproduce the pilot
 

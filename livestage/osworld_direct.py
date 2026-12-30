@@ -296,6 +296,7 @@ async def drive(
             super()._stop_on_refused(cmd, why)
 
         async def _turn(self, turn):
+            nonlocal focus_retries
             screens.stats["turns"] += 1
             if pilot:
                 before = len(steps)
@@ -312,6 +313,10 @@ async def drive(
                     )
             outcome = await super()._turn(turn)
             if pilot:
+                # A successful alternative (e.g. clicking a launcher result)
+                # breaks the refusal streak. A wait or another denial does not.
+                if len(steps) > before and not self._refused_turn:
+                    focus_retries = 0
                 # Keep Freefall's task queue, notes and safety state across review.
                 # Only defer the first completion claim, never a refusal or timeout.
                 if (

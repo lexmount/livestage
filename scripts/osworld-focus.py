@@ -38,6 +38,7 @@ def current():
         "/usr/lib/libreoffice/program/soffice.bin": "soffice",
         "/opt/google/chrome/chrome": "Google Chrome",
         "/usr/bin/gedit": "gedit",
+        "/usr/bin/evince": "Evince",
         "/usr/bin/nautilus": "org.gnome.Nautilus",
         "/usr/lib/firefox/firefox": "Firefox",
     }
@@ -99,6 +100,8 @@ def focused_control(window, app, classes, at):
             if not role or (kind == "paragraph" and app != "soffice"):
                 raise ValueError
             name = node.name or ""
+            if app == "Evince" and (role != "AXTextField" or name != "page-label-entry"):
+                raise ValueError
             if len(name) > 160:
                 raise ValueError
             box = list(node.queryComponent().getExtents(at.DESKTOP_COORDS))

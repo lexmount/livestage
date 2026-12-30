@@ -227,6 +227,7 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
             ([calc, calc], False, 2),
             ([None, field, None, field, None, field], False, 3),
             ([None, None, None, field], False, 0),
+            ([None, "navigate", None, "navigate", None, field], False, 1),
         ]:
             sent = []
             feed = SimpleNamespace(latest=frame)
@@ -244,6 +245,8 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
                 active.append(next(states, "finished"))
                 if len(fields) > 2 and active[-1] != "finished":
                     yield f"click {100 * len(active)} 200\n"
+                if active[-1] == "navigate":
+                    return
                 if active[-1] == "finished":
                     yield 'done "Finished"\n'
                 else:
