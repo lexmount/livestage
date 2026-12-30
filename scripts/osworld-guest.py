@@ -453,7 +453,12 @@ shutil.rmtree("/tmp/LIBERO.git")
             return base64.b64encode(data.getvalue()).decode()
 
         # Verify input readiness without clicking or changing the task desktop.
-        execute("import pyautogui as g; assert tuple(g.size()) == (1920, 1080)")
+        keys = sorted({key for cmd in GUEST_KEYS for key in x11_keys(cmd)})
+        execute(
+            "import pyautogui as g; assert tuple(g.size()) == (1920, 1080); "
+            f"missing = [k for k in {keys!r} if not g.platformModule.keyboardMapping.get(k)]; "
+            "assert not missing, missing"
+        )
         if mode and task_id != "048":
             execute(network_policy(mode, guest["Gateway"], upstream))
         if os.getenv("OSWORLD_LIVE") == "1":
@@ -737,12 +742,15 @@ def send_action(cmd, execute, stamp=None):
     if stamp:
         if len(code.encode()) >= 100000:
             return None
-        guarded = focus_source() + f"""
+        guarded = (
+            focus_source()
+            + f"""
 focus = read()
 if focus and focus['stamp'] == {stamp!r}:
     {code}
     print("sent")
 """
+        )
         return code if execute(prefix + guarded).strip() == "sent" else None
     if len(code.encode()) < 100000:
         execute(prefix + code)
@@ -770,6 +778,11 @@ def paste(value):
         f"input={value},stdout=subprocess.DEVNULL,"
         "stderr=subprocess.DEVNULL,check=True,timeout=5); g.hotkey('ctrl','v')"
     )
+
+
+def x11_keys(cmd):
+    # X11 calls Super_L "winleft". PyAutoGUI silently ignores "super".
+    return ["winleft"] if cmd == "super" else cmd.split("+")
 
 
 def action(cmd):
@@ -809,7 +822,7 @@ def action(cmd):
             return paste("b'<'")
         return f"g.press({cmd[-1]!r})"
     if cmd in GUEST_KEYS:
-        return f"g.hotkey(*{cmd.split('+')!r})"
+        return f"g.hotkey(*{x11_keys(cmd)!r})"
     op, *pts = cmd.split()
     coords = list(map(int, pts))
     if len(coords) != (4 if op == "drag" else 2) or any(

@@ -160,27 +160,60 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         async def decide(self, questions, **kw):
             return [
-                Answer(q.name, q.kind, probability=float(q.name == "step_done"), score=0)
+                Answer(
+                    q.name,
+                    q.kind,
+                    probability=float(
+                        q.name == "step_done" and active and active[-1] == "finished"
+                    ),
+                    score=0,
+                )
                 for q in questions
             ]
 
-        for focus, changed, expected in [(None, False, 0), (field, True, 0), (field, False, 1)]:
+        calc = dict(app="soffice", element=dict(role="AXTextField", title="Name Box"), stamp="X")
+        for fields, changed, expected in [
+            ([None], False, 0),
+            ([field], True, 0),
+            ([field], False, 1),
+            ([calc, calc], False, 2),
+            ([None, field, None, field, None, field], False, 3),
+            ([None, None, None, field], False, 0),
+        ]:
             sent = []
-            replies = iter(["press return\n", 'done "Finished"\n'])
+            feed = SimpleNamespace(latest=frame)
+            states = iter(fields)
+            active = []
 
-            async def stream(self, messages, *, images, replies=replies, **kw):
+            async def stream(
+                self, messages, *, images, states=states, active=active, fields=fields, **kw
+            ):
                 self.timing = StreamTiming()
                 self.timing.output_tokens = 1
-                yield next(replies, 'done "Finished"\n')
+                active.append(next(states, "finished"))
+                if len(fields) > 2 and active[-1] != "finished":
+                    yield f"click {100 * len(active)} 200\n"
+                if active[-1] == "finished":
+                    yield 'done "Finished"\n'
+                else:
+                    yield "press return\n"
 
-            async def rpc(action, focus=focus, sent=sent, changed=changed):
+            async def rpc(action, active=active, sent=sent, changed=changed, feed=feed):
                 if action == "focus":
-                    return dict(focus=focus)
+                    return dict(focus=active[-1])
+                if not changed:
+                    buf = io.BytesIO()
+                    Image.new("RGB", (1920, 1080), ("red", "green", "blue")[len(active) % 3]).save(
+                        buf, "JPEG"
+                    )
+                    feed.latest = base64.b64encode(buf.getvalue()).decode()
+                if isinstance(action, str) and action.startswith("click "):
+                    return dict(frame=feed.latest)
                 sent.append(action)
-                return dict(changed=True) if changed else dict(frame=frame)
+                return dict(changed=True) if changed else dict(frame=feed.latest)
 
             with (
-                self.subTest(focus=focus, changed=changed),
+                self.subTest(fields=fields, changed=changed),
                 tempfile.TemporaryDirectory() as tmp,
                 patch.dict(os.environ, {"OPENAI_API_KEY": "fixture", "HOME": tmp}),
                 patch.object(OpenAIResponses, "stream", stream),
@@ -190,10 +223,13 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
                 await drive(
                     dict(
                         frame=frame,
-                        instruction="Run the search in the search field.",
+                        instruction="Select two cells in Calc."
+                        if fields[0] is calc
+                        else "Run the search in the search field.",
+                        interactive=fields[0] is calc,
                         keyboard=["enter"],
                     ),
-                    SimpleNamespace(latest=frame),
+                    feed,
                     rpc,
                     Path(tmp),
                     steps,
@@ -208,10 +244,41 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
                     3600,
                     pilot=protocol(ROOT, "A", "013"),
                 )
-                self.assertEqual(sent, [dict(key="enter", stamp="X")] if focus else [])
-                self.assertEqual(len(steps), expected)
+                self.assertEqual(sent, [dict(key="enter", stamp="X")] * (expected + int(changed)))
+                self.assertEqual(sum(step[1] == "enter" for step in steps), expected)
 
     async def test_queue_zoom_notes_empty_turn_and_acknowledged_click(self):
+        replies = iter(
+            [
+                "",
+                'note "cyan"\ntask add "check status"\ninspect 100 100 200 200\n',
+                "click 500 500\n",
+                'done "Complete"\n',
+            ]
+        )
+
+        screenshots = await self.run_guest(lambda _: next(replies, 'done "Complete"\n'))
+        self.assertTrue(
+            any(
+                "cyan" in text and "check status" in text and images > 1
+                for text, images in screenshots
+            )
+        )
+        self.assertIn("previous reply contained no text", screenshots[1][0])
+
+    async def test_idle_inspections_replan_then_reset_after_receipt(self):
+        def plan(history):
+            if len(history) > 8 or any("No desktop input" in text for text, _ in history[:-1]):
+                return 'done "Complete"\n'
+            if "No desktop input" in history[-1][0]:
+                return "click 500 500\n"
+            return "inspect 100 100 200 200\n"
+
+        history = await self.run_guest(plan)
+        self.assertGreaterEqual(len(history), 5)
+        self.assertNotIn("No desktop input", history[-1][0])
+
+    async def run_guest(self, plan):
         try:
             from freefall import __version__
         except ImportError:
@@ -239,19 +306,10 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
             feed.latest = frame("green")
             return {"frame": feed.latest}
 
-        replies = iter(
-            [
-                "",
-                'note "cyan"\ntask add "check status"\ninspect 100 100 200 200\n',
-                "click 500 500\n",
-                'done "Complete"\n',
-            ]
-        )
-
         async def stream(self, messages, *, images, **kw):
             screenshots.append((messages[-1].content, len(images)))
             self.timing.output_tokens = 1
-            output = next(replies, 'done "Complete"\n')
+            output = plan(screenshots)
             if output:
                 yield output
 
@@ -289,13 +347,7 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sent, ["click 960 540"])
             self.assertEqual(len(steps), 1)
             self.assertGreaterEqual(observations[0]["changes"], 1)
-            self.assertTrue(
-                any(
-                    "cyan" in text and "check status" in text and images > 1
-                    for text, images in screenshots
-                )
-            )
-            self.assertIn("previous reply contained no text", screenshots[1][0])
+            return screenshots
 
 
 class SelectionTests(unittest.TestCase):

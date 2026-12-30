@@ -103,6 +103,15 @@ class KeyboardTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 GUEST["action"](invalid)
 
+    def test_launcher_key_reaches_the_x11_backend(self):
+        posted = []
+        # PyAutoGUI X11 silently drops unknown key names.
+        mapping = {"winleft": "Super_L", "win": "Super_L", "super": None}
+        gui = SimpleNamespace(hotkey=lambda key: posted.append(mapping.get(key)))
+        cmd = guest_keyboard(press("cmd"), GUEST["GUEST_KEYS"])
+        exec(GUEST["action"](cmd), {"g": gui})
+        self.assertEqual(posted, ["Super_L"])
+
     def test_guest_commands(self):
         for keys, expected in [
             (["cmd"], "super"),
