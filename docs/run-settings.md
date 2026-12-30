@@ -47,7 +47,9 @@ least 4,096 total tokens and rejects answers over the original visible limit.
 
 The original selection runs used one full frame per turn. The new pilot
 samples at 4 Hz and gives the planner up to three recent 1280 × 720 frames
-plus requested crops. The latest full frame sets the coordinates. Chrome
+plus requested crops. The latest full frame sets the coordinates. The planner
+sees the remaining time and input budget. Up to 3,000 characters from 15
+earlier notes supplement the last five notes for the active task. Chrome
 exposes keyboard focus through the guest accessibility service. The runner
 checks the focused control again before dispatch and withholds the key if
 the target changed.

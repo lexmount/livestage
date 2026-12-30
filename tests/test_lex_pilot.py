@@ -332,6 +332,21 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(history), 5)
         self.assertNotIn("No desktop input", history[-1][0])
 
+    async def test_planner_retains_early_findings_after_many_notes(self):
+        facts = [f"finding-{i:02d}" for i in range(12)]
+        replies = iter(
+            [
+                "".join(f'note "{fact}"\n' for fact in facts[:6]) + "inspect 100 100 200 200\n",
+                "".join(f'note "{fact}"\n' for fact in facts[6:]) + "inspect 300 300 200 200\n",
+                "click 500 500\n",
+            ]
+        )
+        history = await self.run_guest(lambda _: next(replies, 'done "Complete"\n'))
+        last = history[-1][0]
+        for fact in facts:
+            self.assertIn(fact, last)
+        self.assertIn("499 inputs left", last)
+
     async def test_review_finds_an_unfinished_step_before_submitting(self):
         def plan(history):
             if len(history) == 1:
