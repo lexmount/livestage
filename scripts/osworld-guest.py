@@ -565,7 +565,19 @@ def network_policy(mode, gateway, *ports):
     commands = ["iptables -N LEX_EGRESS"]
     commands += ["iptables " + rule.replace("-A OUTPUT", "-A LEX_EGRESS") for rule in rules]
     commands.append("iptables -I OUTPUT 1 -j LEX_EGRESS")
-    commands += ["ip6tables -I OUTPUT 1 ! -o lo -j REJECT"]
+    # Traffic exiting a nested Docker bridge bypasses OUTPUT. Keep traffic
+    # to fixture bridges under Docker's own rules, including published ports.
+    commands += [
+        "iptables -N LEX_FORWARD",
+        "iptables -A LEX_FORWARD -o docker+ -j RETURN",
+        "iptables -A LEX_FORWARD -o br-+ -j RETURN",
+        "iptables -A LEX_FORWARD -p tcp -m conntrack --ctstate ESTABLISHED "
+        "--ctdir REPLY --ctorigdstport 3000 -j RETURN",
+        "iptables -A LEX_FORWARD -j LEX_EGRESS",
+        "iptables -I FORWARD 1 -j LEX_FORWARD",
+        "ip6tables -I OUTPUT 1 ! -o lo -j REJECT",
+        "ip6tables -I FORWARD 1 -j REJECT",
+    ]
     return f"""import subprocess, ipaddress
 from pathlib import Path
 script = {chr(10).join(commands)!r}
