@@ -72,7 +72,10 @@ async def channel(req):
     async def exchange(cmd):
         proc.stdin.write((cmd + "\n").encode())
         await proc.stdin.drain()
-        data = await asyncio.wait_for(proc.stdout.readline(), 12)
+        # Guest.swift types up to 512 characters at 50 ms each. The outer
+        # trial deadline also bounds this wait, including a final input.
+        timeout = 35 if cmd.startswith("editor-text ") else 12
+        data = await asyncio.wait_for(proc.stdout.readline(), timeout)
         if not data:
             raise RuntimeError("Guest helper disconnected")
         return data.decode().strip()
@@ -110,54 +113,68 @@ async def run(req):
     start = time.monotonic()
     receipts = []
     stats = {}
-    async with channel(req) as control, channel(req) as camera:
+    error = None
+    try:
+        async with asyncio.timeout(req["timeout_s"]):
+            async with channel(req) as control, channel(req) as camera:
 
-        async def grab():
-            data = base64.b64decode(await camera("screen"), validate=True)
-            with Image.open(io.BytesIO(data)) as image:
-                if image.size != (1280, 800):
-                    raise ValueError("Guest geometry mismatch")
-            return data
+                async def grab():
+                    data = base64.b64decode(await camera("screen"), validate=True)
+                    with Image.open(io.BytesIO(data)) as image:
+                        if image.size != (1280, 800):
+                            raise ValueError("Guest geometry mismatch")
+                    return data
 
-        async def focus():
-            parts = (await control("focus")).split()
-            if len(parts) == 2 and parts[1].startswith("AX"):
-                return dict(app=parts[0], role=parts[1], focused=True)
-            return None
+                async def focus():
+                    parts = (await control("focus")).split()
+                    if len(parts) == 2 and parts[1].startswith("AX"):
+                        return dict(app=parts[0], role=parts[1], focused=True)
+                    return None
 
-        async def send(command):
-            wire = guest_command(command)
-            reply = await control(wire)
-            if reply not in ("ok", "denied", "unavailable"):
-                raise RuntimeError("Invalid guest receipt")
-            receipts.append(
-                [
-                    round(time.monotonic() - start, 3),
-                    wire.split()[0],
-                    reply,
-                    hashlib.sha256(wire.encode()).hexdigest(),
-                ]
-            )
-            return reply == "ok"
+                async def send(command):
+                    wire = guest_command(command)
+                    reply = await control(wire)
+                    if reply not in ("ok", "denied", "unavailable"):
+                        raise RuntimeError("Invalid guest receipt")
+                    receipts.append(
+                        [
+                            round(time.monotonic() - start, 3),
+                            wire.split()[0],
+                            reply,
+                            hashlib.sha256(wire.encode()).hexdigest(),
+                        ]
+                    )
+                    return reply == "ok"
 
-        status = await drive(req["instruction"], grab, send, focus, stats, macarena=True)
+                status = await drive(req["instruction"], grab, send, focus, stats, macarena=True)
+    except TimeoutError:
+        status = "timeout"
+        error = "Guest or trial deadline exceeded"
+    except Exception as exc:
+        status = "failed"
+        error = type(exc).__name__
     failures = [
         x
         for x in stats.get("decision_failures", [])
         if x["reason"] != "CancelledError" and not x["retry"]
     ]
     if failures:
-        raise RuntimeError("Decision route unavailable")
+        status = "failed"
+        error = "Decision route unavailable"
     return dict(
-        status={"done": "completed", "timeout": "timeout", "max_turns": "max_turns"}.get(
-            status, "stopped"
-        ),
+        status={
+            "failed": "failed",
+            "done": "completed",
+            "timeout": "timeout",
+            "max_turns": "max_turns",
+        }.get(status, "stopped"),
         outcome=status,
         turns=stats.get("turns", 0),
         actions=sum(r[2] == "ok" for r in receipts),
-        elapsed_ms=round(1000 * (time.monotonic() - start)),
+        elapsed_ms=max(1, round(1000 * (time.monotonic() - start))),
         receipts=receipts,
-        capture=stats["capture"],
+        capture=stats.get("capture", {}),
+        **({"error": error} if error else {}),
     )
 
 

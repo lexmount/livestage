@@ -254,8 +254,14 @@ class PilotTests(unittest.TestCase):
 
     def test_network_restricted_to_guest(self):
         for mode in ("offline", "online"):
-            code = GUEST["network_policy"](mode, "172.18.0.1", 40213)
+            code = GUEST["network_policy"](mode, "172.18.0.1", 40213, 45321, 45322)
             compile(code, "guest", "exec")
+            for port in (45321, 45322):
+                self.assertIn(f"172.18.0.1 --dport {port} -j ACCEPT", code)
+            self.assertNotIn("ESTABLISHED,RELATED", code)
+            self.assertIn("--ctdir REPLY", code)
+            self.assertNotIn("udp --dport 53", code)
+            self.assertNotIn("tcp --dport 53", code)
             self.assertIn("172.18.0.1 --dport 40213", code)
             self.assertIn("LEX_EGRESS -j REJECT", code)
             self.assertEqual("--dports 80,443" in code, mode == "online")
@@ -725,3 +731,83 @@ class MacPilotWorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["actions"], 1)
             self.assertGreaterEqual(result["capture"]["changes"], 1)
             self.assertEqual(set(observed), {(endpoint, macarena.LEX_PLANNER, 4096)})
+
+    async def test_guest_receipt_after_long_text_and_terminal_failures(self):
+        from contextlib import asynccontextmanager
+
+        try:
+            import freefall
+        except ImportError:
+            self.skipTest("Requires Freefall")
+        if freefall.__version__ != "0.4.0":
+            self.skipTest("Requires Freefall 0.4.0")
+        from livestage import macarena
+        from livestage.lex_pilot import REVISION
+
+        adapter = runpy.run_path(str(ROOT / "scripts/macarena/lex-adapter.py"))
+        req = dict(
+            product="lex-freefall",
+            product_revision=REVISION,
+            model=macarena.LEX_PLANNER,
+            reasoning_effort=macarena.LEX_EFFORT,
+            instruction="Type a paragraph",
+            max_turns=60,
+            timeout_s=1800,
+            guest_ip="127.0.0.1",
+        )
+
+        @asynccontextmanager
+        async def guest(req):
+            async def call(cmd):
+                return "ok"
+
+            yield call
+
+        for fault in ("decision", "exception"):
+
+            async def drive(task, grab, send, focus, stats, fault=fault, **options):
+                stats.update(turns=2, capture={"changes": 1})
+                await send("click 20 20")
+                if fault == "exception":
+                    raise RuntimeError("private guest data")
+                stats["decision_failures"] = [dict(reason="Unavailable", retry=False)]
+                return "done"
+
+            run = adapter["run"]
+            with (
+                patch.dict(run.__globals__, channel=guest),
+                patch.dict(os.environ, OPENAI_BASE_URL="http://127.0.0.1:12345/v1"),
+                patch("livestage.freefall_mac.drive", drive),
+            ):
+                result = await run(req)
+            self.assertEqual(
+                (result["status"], result["actions"], result["turns"]), ("failed", 1, 2)
+            )
+            self.assertEqual(result["receipts"][0][1:3], ["click", "ok"])
+            self.assertEqual(result["capture"]["changes"], 1)
+            self.assertTrue(result["error"])
+            self.assertNotIn("private guest data", json.dumps(result))
+
+    async def test_mac_helper_can_finish_maximum_editor_text(self):
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        adapter = runpy.run_path(str(ROOT / "scripts/macarena/lex-adapter.py"))
+        proc = Mock()
+        proc.stdin.drain = AsyncMock()
+        proc.wait = AsyncMock()
+
+        async def delayed():
+            await asyncio.sleep(26)
+            return b"ok\n"
+
+        proc.stdout.readline = delayed
+        req = dict(guest_ssh_port=1234, guest_ssh_key="fixture", timeout_s=1800)
+        with (
+            patch.dict(os.environ, TMPDIR="/tmp"),
+            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
+        ):
+            async with adapter["channel"](req) as send:
+                self.assertEqual(
+                    await send("editor-text " + base64.b64encode(b"x" * 512).decode()), "ok"
+                )
