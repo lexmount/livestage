@@ -25,6 +25,7 @@ def protocol(root, candidate, uid):
         "scripts/osworld-focus.py",
         "scripts/lex-pilot.py",
         "livestage/osworld_live.py",
+        "livestage/provider_errors.py",
         "livestage/osworld_direct.py",
         "livestage/freefall_profile.py",
         "livestage/lex_pilot.py",

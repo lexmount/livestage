@@ -237,9 +237,23 @@ class MethodIsolationTests(unittest.TestCase):
 
 class GameRecovery(unittest.TestCase):
     def test_error_after_play_is_not_a_provider_outage(self):
-        from types import SimpleNamespace
         from livestage.game_session import failure_streak
 
         self.assertEqual(failure_streak(24, SimpleNamespace(status="error", commands=35)), 0)
         self.assertEqual(failure_streak(24, SimpleNamespace(status="error", commands=0)), 25)
         self.assertEqual(failure_streak(24, None), 25)
+
+    def test_provider_spending_limit_ends_session_even_after_play(self):
+        from livestage.game_session import failure_streak
+
+        for commands in (0, 20):
+            result = SimpleNamespace(
+                status="error",
+                commands=commands,
+                error="HTTP 402 from localhost: Budget exceeded: provider budget exceeded",
+            )
+            with self.assertRaisesRegex(RuntimeError, "No credits remaining"):
+                failure_streak(0, result)
+        for error in ("Task time budget exceeded", "HTTP 503 from localhost"):
+            result = SimpleNamespace(status="error", commands=0, error=error)
+            self.assertEqual(failure_streak(0, result), 1)

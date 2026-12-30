@@ -2,6 +2,10 @@
 
 
 def exhausted(message):
-    return any(code in message.lower() for code in (
-        "credit_balance_exhausted", "no credits remaining", "insufficient_quota",
-    ))
+    text = message.lower()
+    if "http 402" in text and "budget exceeded" in text:
+        return True
+    return any(
+        code in text
+        for code in ("credit_balance_exhausted", "no credits remaining", "insufficient_quota")
+    )
