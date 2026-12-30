@@ -37,3 +37,16 @@ For a new live task, include a command that prepares the inputs, runs the agent 
 ## Open a pull request
 
 Use a short title such as `fix: count a spoken interruption once`. Describe what a user can reproduce, which checks you ran and any effect on existing results. Remove account details and private recordings before sharing evidence. Follow the [security policy](SECURITY.md) for sensitive reports.
+
+## Comparing results
+
+Before submitting a new result or updating one, reconcile each method's run
+with the benchmark manifest. In the PR's `## Comparability` section, link
+public evidence and explain expected versus accounted cases, including
+failures, retries and exclusions. Identify the dataset split and revision,
+scoring rules and baseline. Explain any changes and how much they could
+affect the comparison. Group methods that share the same evidence.
+
+A complete run can span machines, operators or days. Show how the batches
+fit together. Keep incomplete runs out of the ranking. The [reviewer and
+maintainer](docs/references/review-guidelines.md#result-comparability) check the evidence before approval.

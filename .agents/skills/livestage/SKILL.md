@@ -3,6 +3,11 @@ name: livestage
 description: Evaluate spoken computer-use agents and audit paired evidence for LiveStage reports.
 ---
 
+Before submitting results, [check comparability](https://github.com/lexmount/livestage/blob/main/CONTRIBUTING.md#comparing-results).
+Include `## Comparability` in the PR with coverage per method, dataset and
+grader revisions, evidence and the impact of differences. Account for failures
+and retries across batches. Keep partial results out of the ranking.
+
 Use the [shared benchmark report skill](https://github.com/lexmount/webstone/blob/v0.12.0/.agents/skills/benchmark-report/SKILL.md) and its evaluation design, audit, presentation and release references. The local entry point below covers computer-use inputs. Webstone's browser CLI has no native Mac adapter.
 
 Before the first run or a refresh, check the [contribution guide](https://github.com/lexmount/livestage/blob/main/CONTRIBUTING.md#choose-a-contribution) and [site catalog](https://github.com/lexmount/livestage-site/blob/main/benchmarks/catalog.json). Strongly recommend an optional screen recording of the same `example.taskId` or `demoTaskId` for each method. Match the input, mode and seed. Keep raw captures private. Record the task, method, edition and measured or replay status for handoff. Refresh the demo with new results or omit it. Never reuse an earlier clip as current, include replays in scores or publish without explicit permission. Missing demos do not block results.
