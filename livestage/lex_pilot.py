@@ -12,12 +12,15 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def protocol(root, candidate, uid):
+def protocol(root, candidate, uid, *, official_openai=False):
     plan = json.loads((root / "docs/next-run.json").read_bytes())
     budget = plan["benchmarks"]["osworld-v21"]
     if uid not in budget["selection"] or plan["upstream"]["revision"] != REVISION:
         raise ValueError("Outside the locked pilot")
     method = plan["methods"]["lex-freefall"]
+    if official_openai:
+        for route in (method["candidates"]["A"], plan["routes"]["decider"]):
+            route.update(provider="openai", model=route["model"].removeprefix("lex-openai/"))
     sources = [
         "scripts/osworld-client.py",
         "scripts/osworld-host.sh",
@@ -39,6 +42,7 @@ def protocol(root, candidate, uid):
         overrides=method["overrides"],
         planner=method["candidates"][candidate],
         routes=plan["routes"],
+        desktop=budget["lex_freefall"],
         budget={
             k: budget[k]
             for k in ("plan_sha256", "seconds_per_task", "freefall_turns", "freefall_max_tokens")

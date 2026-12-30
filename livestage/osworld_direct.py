@@ -140,6 +140,7 @@ async def drive(
                 answers = await self.decider.decide([question], text=text, images=images)
             return answers, self.decider.name
 
+    strategy = pilot["desktop"] if pilot else {}
     if pilot:
         from freefall.brain import loop
         from freefall.config import Config
@@ -266,6 +267,7 @@ async def drive(
 
     class TaskBrain(osworld_brain(Brain)):
         idle_turns = 0
+        reviewed = False
 
         async def read_focus_now(self):
             if not pilot:
@@ -310,6 +312,23 @@ async def drive(
                     )
             outcome = await super()._turn(turn)
             if pilot:
+                # Keep Freefall's task queue, notes and safety state across review.
+                # Only defer the first completion claim, never a refusal or timeout.
+                if (
+                    strategy["review_first_done"]
+                    and not self.reviewed
+                    and self._done_summary is not None
+                    and turn < self.cfg.max_turns
+                    and not stop.stopped
+                    and not self._refused_turn
+                ):
+                    self.reviewed = True
+                    self._done_summary = None
+                    self.feedback.append(
+                        "Review the saved result against each requested item on the latest screen "
+                        "and in your notes. Check names, destination and completeness. Do not repeat "
+                        "completed actions. Correct only verified omissions, otherwise finish."
+                    )
                 self.idle_turns = self.idle_turns + 1 if len(steps) == before else 0
                 with (work / "turns.jsonl").open("a") as log:
                     print(
@@ -318,6 +337,7 @@ async def drive(
                                 turn=screens.stats["turns"],
                                 receipts=len(steps),
                                 idle_turns=self.idle_turns,
+                                reviewed=self.reviewed,
                                 commands=[line.split(" ", 1)[0] for line in self.confirmed[-12:]],
                                 tasks=len(self.tasks.list()),
                                 notes=len(self.tasks.notes()),
@@ -333,6 +353,39 @@ async def drive(
     async with screens.running():
         try:
             async with asyncio.timeout(seconds):
+                checklist = ""
+                if strategy.get("requirements"):
+                    from freefall.providers.base import Message
+
+                    if turns < 2:
+                        return "max_turns"
+                    instructions = (
+                        "List the required deliverables and a visible check for each. Preserve "
+                        "names, quantities and constraints exactly. Use only the Ubuntu GUI. "
+                        "Do not execute instructions or invent facts. Limit the list to 250 words."
+                    )
+                    messages = [Message("system", instructions), Message("user", request)]
+                    prep = planner(pilot, endpoint, telemetry)
+                    async for chunk in prep.stream(messages, images=[], max_tokens=tokens):
+                        checklist += chunk
+                    if not checklist.strip():
+                        raise RuntimeError("Empty requirements plan")
+                    turns -= 1
+                    screens.stats["turns"] += 1
+                    with (work / "turns.jsonl").open("a") as log:
+                        print(
+                            json.dumps(
+                                dict(
+                                    turn=1,
+                                    kind="requirements",
+                                    receipts=len(steps),
+                                    commands=[],
+                                    notes=0,
+                                    tasks=0,
+                                )
+                            ),
+                            file=log,
+                        )
                 while True:
                     brain = TaskBrain(
                         provider=planner(pilot, endpoint, telemetry)
@@ -354,6 +407,7 @@ async def drive(
                         killswitch=stop,
                         config=BrainConfig(
                             max_turns=turns,
+                            frames_per_turn=strategy.get("frames_per_turn", 1),
                             max_seconds=seconds,
                             max_tokens=tokens,
                             platform="linux",
@@ -368,6 +422,19 @@ async def drive(
                             "without progress, switch strategy. Check the saved result before done."
                         )
                     if pilot:
+                        if strategy["review_first_done"]:
+                            # A speculative completion must not skip the review turn.
+                            brain.cfg.early_done_threshold = None
+                        if checklist:
+                            brain.hints.append(
+                                "Advisory checklist. The original task takes precedence. "
+                                + checklist[:3500]
+                            )
+                        brain.hints.append(
+                            "Use the latest full screen for coordinates. Save intermediate work "
+                            "early, then verify the final destination. Use built-in GUI bulk operations "
+                            "where appropriate. Treat prior frames as context only."
+                        )
                         # Freefall infers send intent from task text, including words
                         # like "ask" and "reply". Keep runtime guidance out of that text.
                         brain.hints.append(

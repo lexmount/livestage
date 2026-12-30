@@ -35,15 +35,28 @@ to its own questions. It controls only the guest GUI.
 | User simulator | DeepSeek Flash, high | Same |
 | Model judge, when required | DeepSeek Flash, low | Same |
 
-Token VA requests use the `lex-openai/` prefix. DeepSeek requests go to
+Token VA requests use the `lex-openai/` prefix. To use OpenAI directly,
+pass `--official-openai` to either pilot command and set `OPENAI_API_KEY`
+on the controller in place of the two Token VA variables. This route sends
+Terra and Luna requests to `https://api.openai.com/v1` without the prefix.
+It ignores `OPENAI_BASE_URL` and has a separate cache key. DeepSeek requests go to
 its official Chat Completions endpoint. The upstream task grades the guest.
 No model substitutes for a programmatic check. For model checks and simulated
 replies, the API allowance includes hidden reasoning. The adapter reserves at
 least 4,096 total tokens and rejects answers over the original visible limit.
-The planner samples at 4 Hz,
-uses one 1280 × 720 frame per turn plus requested crops, and receives up to
-4,096 output tokens per request. Stop at 500 turns, 500 input receipts or
-3,600 seconds across phases. The selection summary counts completed turns
+
+The original selection runs used one full frame per turn. The new pilot
+samples at 4 Hz and gives the planner up to three recent 1280 × 720 frames
+plus requested crops. The latest full frame sets the coordinates. Chrome
+exposes keyboard focus through the guest accessibility service. The runner
+checks the focused control again before dispatch and withholds the key if
+the target changed.
+
+Each phase starts with a checklist from the same planner. When the planner
+first reports completion and has time and turns left, it gets another turn
+to check the result and correct omissions. Planning and review count toward
+the same 500 turns and 3,600 seconds across phases. The limits remain 500
+input receipts and 4,096 output tokens per request. The selection summary counts completed turns
 from the hashed turn log. It also reports planning attempts, including plans
 cancelled before execution. Requests without usage data contribute no tokens
 to the recorded subtotal and are counted separately. A denied key stays blocked. Unknown focus

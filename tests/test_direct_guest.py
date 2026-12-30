@@ -268,6 +268,10 @@ class GuestSetup(unittest.TestCase):
         )["clean_browser_launch"]
         args = ["google-chrome", "--remote-debugging-port=1337"]
         self.assertEqual(clean(args), [*args, "--hide-crash-restore-bubble"])
+        self.assertEqual(
+            clean(args, accessible=True),
+            [*args, "--hide-crash-restore-bubble", "--force-renderer-accessibility"],
+        )
         self.assertEqual(len(args), 2)
         self.assertEqual(clean(["socat", "tcp:localhost:1337"]), ["socat", "tcp:localhost:1337"])
 

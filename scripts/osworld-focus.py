@@ -44,25 +44,45 @@ def current():
     app = allowed.get(executable)
     if not app:
         return None
-    apps = [a for a in at.Registry.getDesktop(0) if a.get_process_id() == pid]
+    apps = [a for a in at.Registry.getDesktop(0) if a is not None and a.get_process_id() == pid]
     if len(apps) != 1:
         return None
-    windows = [w for w in apps[0] if w.getState().contains(at.STATE_ACTIVE)]
+    windows = [w for w in apps[0] if w is not None and w.getState().contains(at.STATE_ACTIVE)]
     if len(windows) != 1 or windows[0].getRoleName() != "frame":
         return None
+    hit = focused_control(windows[0], app, classes, at)
+    if not hit or owner() != identity:
+        return None
+    _, role, name, _, _ = hit
+    stamp = hashlib.sha256(json.dumps([identity, hit]).encode()).hexdigest()
+    return dict(app=app, element=dict(role=role, title=name, editable=True), stamp=stamp)
+
+
+def focused_control(window, app, classes, at):
     hits = []
+    documents = []
+    chrome = app == "Google Chrome"
     visited = 0
     deadline = time.monotonic() + 1.8
 
-    def visit(node, path):
+    def visit(node, path, web=False, toolbar=False):
         nonlocal visited
         visited += 1
         if visited > 1200 or len(path) > 30 or time.monotonic() > deadline:
             raise TimeoutError
+        if node is None:
+            return
         state = node.getState().contains
         if not state(at.STATE_SHOWING):
             return
         kind = node.getRoleName()
+        if chrome and kind == "document web" and not web:
+            # Chrome keeps the last page control marked focused while the
+            # browser toolbar owns the keyboard. Inspect the toolbar first.
+            documents.append((node, path))
+            return
+        if kind == "password text" and not state(at.STATE_FOCUSED):
+            return
         if kind in {"terminal", "alert", "dialog", "password text", "menu"}:
             raise ValueError
         if state(at.STATE_FOCUSED) and kind not in {"root pane", "frame"}:
@@ -84,6 +104,11 @@ def current():
             box = list(node.queryComponent().getExtents(at.DESKTOP_COORDS))
             if min(box[2:]) <= 0:
                 raise ValueError
+            if chrome:
+                address = toolbar and not web and "class:OmniboxViewViews" in node.getAttributes()
+                if address:
+                    kind, name = "address", "Address and search bar"
+                path = [*path, node.path]
             hits.append((kind, role, name, path, box))
         # Never enumerate virtual spreadsheet cells or the entire document.
         if kind in {"table", "sheet", "tree table", "list", "menu bar"}:
@@ -91,15 +116,13 @@ def current():
         if node.childCount > 128:
             return
         for i in range(node.childCount):
-            visit(node[i], path + [i])
+            visit(node[i], path + [i], web, toolbar or kind == "tool bar")
 
-    visit(windows[0], [])
-    hit = choose(hits)
-    if not hit or owner() != identity:
-        return None
-    _, role, name, _, _ = hit
-    stamp = hashlib.sha256(json.dumps([identity, hit]).encode()).hexdigest()
-    return dict(app=app, element=dict(role=role, title=name, editable=True), stamp=stamp)
+    visit(window, [])
+    if chrome and not (len(hits) == 1 and hits[0][0] == "address"):
+        for node, path in documents:
+            visit(node, path, web=True)
+    return choose(hits)
 
 
 def read():

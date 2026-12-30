@@ -16,9 +16,10 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from livestage.lex_pilot import REVISION, cached, digest, fingerprint, protocol
-
+# With -I the installed package may predate this pinned runner snapshot.
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from livestage.lex_pilot import REVISION, cached, digest, fingerprint, protocol  # noqa: E402
 
 
 def route(path, body, config):
@@ -27,7 +28,7 @@ def route(path, body, config):
     role = path.removeprefix("/v1/")
     if role == "decisions" and body.get("model") == "gpt-6-luna":
         body["model"] = config["routes"]["decider"]["model"]
-        return "token_va", role
+        return config["routes"]["decider"]["provider"], role
     if role in ("simulator", "judge") and set(body) == {"messages", "max_tokens"}:
         body.update(config["routes"][role])
         return "deepseek", "chat/completions"
@@ -44,6 +45,17 @@ def route(path, body, config):
     ):
         raise ValueError("DeepSeek thinking disabled")
     return plan["provider"], role
+
+
+def connection(provider):
+    if provider == "openai":
+        return "https://api.openai.com/v1", os.environ["OPENAI_API_KEY"]
+    if provider == "deepseek":
+        return "https://api.deepseek.com", os.environ["DEEPSEEK_API_KEY"]
+    url = "https://token-va.local.lexmount.net/v1"
+    if provider != "token_va" or os.getenv("TOKEN_VA_BASE_URL", "").rstrip("/") != url:
+        raise ValueError("Unexpected Token VA endpoint")
+    return url, os.environ["TOKEN_VA_API_KEY"]
 
 
 def handler(config, token, client):
@@ -75,12 +87,7 @@ def handler(config, token, client):
                 provider, api = route(self.path, body, config)
             except ValueError:
                 return self.send_error(400)
-            url = (
-                "https://api.deepseek.com"
-                if provider == "deepseek"
-                else os.environ["TOKEN_VA_BASE_URL"].rstrip("/")
-            )
-            key = os.environ[provider.upper() + "_API_KEY"]
+            url, key = connection(provider)
             record = {
                 k: body[k]
                 for k in (
@@ -219,8 +226,9 @@ def main():
     p.add_argument("--host")
     p.add_argument("--port", type=int)
     p.add_argument("--check", action="store_true")
+    p.add_argument("--official-openai", action="store_true")
     args = p.parse_args()
-    config = protocol(ROOT, args.candidate, args.task)
+    config = protocol(ROOT, args.candidate, args.task, official_openai=args.official_openai)
     if args.check:
         print(json.dumps(config))
         return
@@ -230,11 +238,16 @@ def main():
         p.error("Provide --host for the isolated Ubuntu worker")
     import httpx
 
-    if os.getenv("TOKEN_VA_BASE_URL", "").rstrip("/") != "https://token-va.local.lexmount.net/v1":
+    # A cached worker exits without a model call. Read credentials lazily.
+    if (
+        not args.official_openai
+        and os.getenv("TOKEN_VA_BASE_URL", "").rstrip("/")
+        != "https://token-va.local.lexmount.net/v1"
+    ):
         raise ValueError("Unexpected Token VA endpoint")
     token = secrets.token_urlsafe(32)
     with (
-        httpx.Client(timeout=240) as client,
+        httpx.Client(timeout=240, trust_env=False) as client,
         http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler(config, token, client)) as server,
     ):
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -244,6 +257,8 @@ def main():
             "env -i HOME=$HOME PATH=/usr/bin:/bin env/bin/python -I runner/scripts/lex-pilot.py "
             f"{args.candidate} {args.task} --port {port}"
         )
+        if args.official_openai:
+            command += " --official-openai"
         subprocess.run(
             [
                 "ssh",

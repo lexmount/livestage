@@ -53,6 +53,53 @@ class PilotTests(unittest.TestCase):
                 protocol(ROOT, "B", "013"),
             )
 
+    def test_direct_openai_is_distinct_and_never_changes_deepseek(self):
+        direct = protocol(ROOT, "A", "013", official_openai=True)
+        proxy = protocol(ROOT, "A", "013")
+        self.assertNotEqual(fingerprint(direct), fingerprint(proxy))
+        self.assertEqual(direct["planner"]["model"], "gpt-6.1-terra")
+        for path, model in [("responses", "gpt-6.1-terra"), ("decisions", "gpt-6-luna")]:
+            body = dict(model=model, stream=True, max_output_tokens=4096)
+            self.assertEqual(CLI["route"]("/v1/" + path, body, direct), ("openai", path))
+            self.assertEqual(body["model"], model)
+        flash = protocol(ROOT, "B", "013", official_openai=True)
+        self.assertEqual(flash["planner"], protocol(ROOT, "B", "013")["planner"])
+        self.assertEqual(flash["routes"]["decider"], direct["routes"]["decider"])
+        with patch.dict(
+            os.environ,
+            {
+                "OPENAI_API_KEY": "official-fixture",
+                "OPENAI_BASE_URL": "https://invalid.example",
+                "TOKEN_VA_API_KEY": "proxy-fixture",
+            },
+            clear=True,
+        ):
+            self.assertEqual(
+                CLI["connection"]("openai"), ("https://api.openai.com/v1", "official-fixture")
+            )
+            with self.assertRaises(ValueError):
+                CLI["connection"]("token_va")
+
+    def test_isolated_cli_reports_the_current_snapshot_without_credentials(self):
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = subprocess.check_output(
+                [
+                    sys.executable,
+                    "-I",
+                    str(ROOT / "scripts/lex-pilot.py"),
+                    "A",
+                    "013",
+                    "--official-openai",
+                    "--check",
+                ],
+                cwd=tmp,
+                env={"PATH": os.defpath},
+            )
+        self.assertEqual(json.loads(output), protocol(ROOT, "A", "013", official_openai=True))
+
     def test_restart_keeps_zero_and_rejects_modified_evidence(self):
         config = protocol(ROOT, "B", "013")
         with tempfile.TemporaryDirectory() as tmp:
@@ -82,6 +129,7 @@ class PilotTests(unittest.TestCase):
                 "routes",
                 "planner",
                 "budget",
+                "desktop",
                 "network",
                 "grading",
             ):
@@ -190,6 +238,9 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
             ):
                 self.timing = StreamTiming()
                 self.timing.output_tokens = 1
+                if not images:
+                    yield "Check the requested field."
+                    return
                 active.append(next(states, "finished"))
                 if len(fields) > 2 and active[-1] != "finished":
                     yield f"click {100 * len(active)} 200\n"
@@ -278,7 +329,21 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(history), 5)
         self.assertNotIn("No desktop input", history[-1][0])
 
-    async def run_guest(self, plan):
+    async def test_review_finds_an_unfinished_step_before_submitting(self):
+        def plan(history):
+            if len(history) == 1:
+                return "click 500 500\n"
+            if len(history) == 3:
+                return "click 300 200\n"
+            return 'done "Complete"\n'
+
+        history = await self.run_guest(plan, expected=["click 960 540", "click 576 216"])
+        self.assertIn("Verify both indicators", history[0][0])
+        self.assertGreaterEqual(history[1][1], 2)
+        self.assertIn("Review the saved result", history[2][0])
+        self.assertEqual(sum("Review the saved result" in t for t, _ in history), 1)
+
+    async def run_guest(self, plan, expected=None):
         try:
             from freefall import __version__
         except ImportError:
@@ -307,6 +372,10 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
             return {"frame": feed.latest}
 
         async def stream(self, messages, *, images, **kw):
+            if not images:
+                self.timing.output_tokens = 1
+                yield "Verify both indicators"
+                return
             screenshots.append((messages[-1].content, len(images)))
             self.timing.output_tokens = 1
             output = plan(screenshots)
@@ -344,8 +413,16 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
                 3600,
                 pilot=protocol(ROOT, "B", "013"),
             )
-            self.assertEqual(sent, ["click 960 540"])
-            self.assertEqual(len(steps), 1)
+            self.assertEqual(sent, expected or ["click 960 540"])
+            self.assertEqual(len(steps), len(sent))
+            if expected:
+                log = [
+                    json.loads(line)
+                    for line in (Path(tmp) / "turns.jsonl").read_text().splitlines()
+                ]
+                self.assertEqual(log[0]["kind"], "requirements")
+                self.assertEqual(len(log), len(screenshots) + 1)
+                self.assertEqual(log[-1]["turn"], observations[0]["turns"])
             self.assertGreaterEqual(observations[0]["changes"], 1)
             return screenshots
 

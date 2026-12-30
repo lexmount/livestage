@@ -92,6 +92,11 @@
         "050"
       ],
       "freefall_turns": 500,
+      "lex_freefall": {
+        "requirements": true,
+        "frames_per_turn": 3,
+        "review_first_done": true
+      },
       "freefall_max_tokens": 4096,
       "selection": [
         "013",

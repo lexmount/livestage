@@ -176,11 +176,30 @@ def install_flatpak(execute, command, *args, **kwargs):
             time.sleep(2)
 
 
-def clean_browser_launch(command):
+# Only inside a disposable pilot VM. Chrome started from the dock must expose
+# the same AT-SPI controls as Chrome started by a task fixture.
+CHROME_LAUNCHER = r"""
+from pathlib import Path
+source = Path("/usr/share/applications/google-chrome.desktop")
+target = Path.home() / ".local/share/applications" / source.name
+if source.exists() and not target.exists():
+    target.parent.mkdir(parents=True, exist_ok=True)
+    launcher = source.read_text()
+    binary = "Exec=/usr/bin/google-chrome-stable "
+    if binary not in launcher:
+        raise RuntimeError("Unknown guest Chrome launcher")
+    target.write_text(launcher.replace(binary, binary + "--force-renderer-accessibility --hide-crash-restore-bubble "))
+"""
+
+
+def clean_browser_launch(command, *, accessible=False):
     # The VM snapshot was taken with Chrome running. Its restore popup covers
     # task controls and can reopen tabs unrelated to the benchmark.
     if isinstance(command, list) and command[:1] == ["google-chrome"]:
-        return [*command, "--hide-crash-restore-bubble"]
+        flags = ["--hide-crash-restore-bubble"]
+        if accessible and "--force-renderer-accessibility" not in command:
+            flags.append("--force-renderer-accessibility")
+        return [*command, *flags]
     return command
 
 
@@ -254,6 +273,9 @@ def serve(cid, port, web_port, caddy, task_id, cache):
             return
         stack.enter_context(reserve_sites(root, source, sites))
         execute(GUEST_SPACE)
+        mode = os.getenv("LEX_NETWORK")
+        if mode:
+            execute(CHROME_LAUNCHER)
         names = stack.enter_context(loopback_sites(sites))
         execute(guest_hosts(names))
         if task_id == "082":
@@ -314,7 +336,7 @@ assert p.poll() is None""")
         original_launch = env.setup_controller.launch
 
         def launch_clean(command, shell=False):
-            return original_launch(clean_browser_launch(command), shell=shell)
+            return original_launch(clean_browser_launch(command, accessible=bool(mode)), shell=shell)
 
         env.setup_controller.launch = launch_clean
         if task_id == "035":
@@ -395,7 +417,6 @@ subprocess.run(["git","config","--global","url.file:///tmp/LIBERO.git.insteadOf"
 """)
         # Task 048 restricts sudo during setup. Apply the same guest rules
         # before that transition, without changing the resulting permissions.
-        mode = os.getenv("LEX_NETWORK")
         if mode and task_id == "048":
             execute(network_policy(mode, guest["Gateway"], upstream))
         if not env._setup_task(task, False)[0]:

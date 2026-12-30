@@ -20,6 +20,45 @@ class FocusTests(unittest.TestCase):
         for hits in [[], [editor, editor], [sheet, ("text",)]]:
             self.assertIsNone(choose(hits))
 
+    def test_chrome_toolbar_and_page_focus_are_distinct(self):
+        focused = runpy.run_path(str(SCRIPTS / "osworld-focus.py"))["focused_control"]
+        at = SimpleNamespace(
+            STATE_FOCUSED=1,
+            STATE_ENABLED=2,
+            STATE_VISIBLE=3,
+            STATE_EDITABLE=4,
+            STATE_SINGLE_LINE=5,
+            STATE_SHOWING=6,
+            DESKTOP_COORDS=0,
+        )
+
+        class Node(list):
+            def __init__(self, role, *children, active=False):
+                super().__init__(children)
+                self.name = ""
+                self.path = role
+                self.childCount = len(children)
+                self.getRoleName = lambda: role
+                self.getState = lambda: SimpleNamespace(contains=lambda flag: flag != 1 or active)
+                self.queryComponent = lambda: SimpleNamespace(getExtents=lambda _: (1, 2, 80, 24))
+                self.getAttributes = lambda: ["class:OmniboxViewViews"]
+
+        def read(bar, *fields):
+            window = Node("frame", None, Node("document web", *fields), Node("tool bar", bar))
+            return focused(window, "Google Chrome", (), at)
+
+        entry = Node("entry", active=True)
+        secret = Node("password text", active=True)
+        # The page can retain its focused state when the real address bar opens.
+        self.assertEqual(read(entry, secret)[0], "address")
+        self.assertEqual(read(None, entry, Node("password text"))[0], "entry")
+        # A web page using the same class name is not the native omnibox.
+        self.assertEqual(read(None, Node("tool bar", entry))[0], "entry")
+        self.assertIsNone(read(None, entry, entry))
+        for blocked in [secret, Node("push button", active=True), Node("dialog")]:
+            with self.assertRaises(ValueError):
+                read(None, blocked)
+
     def test_recheck_before_posting_enter(self):
         interact = GUEST["interact"]
         task = SimpleNamespace(id="001", instruction="Search")

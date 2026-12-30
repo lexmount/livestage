@@ -10,9 +10,11 @@ import sys
 from pathlib import Path
 from statistics import mean
 
-from livestage.lex_pilot import fingerprint, protocol
-
+# With -I the installed package may predate this pinned runner snapshot.
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from livestage.lex_pilot import fingerprint, protocol  # noqa: E402
+
 POOL = json.loads((ROOT / "docs/next-run.json").read_bytes())["benchmarks"]["osworld-v21"][
     "selection"
 ]
@@ -61,7 +63,7 @@ def completed_turns(data, digest, attempts):
     return len(finished)
 
 
-def read_trial(host, location, candidate, uid):
+def read_trial(host, location, candidate, uid, *, official_openai=False):
     path = Path(location)
     key = path.parents[2].name
     if len(key) != 64 or not all(ch in "0123456789abcdef" for ch in key):
@@ -71,7 +73,7 @@ def read_trial(host, location, candidate, uid):
     result = json.loads(
         subprocess.check_output(["ssh", "-T", "-o", "BatchMode=yes", host, "cat " + remote])
     )
-    expected = protocol(ROOT, candidate, uid)
+    expected = protocol(ROOT, candidate, uid, official_openai=official_openai)
     config = result["protocol"]
     if (
         fingerprint(config) != key
@@ -134,6 +136,7 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--pairs", type=int, choices=range(1, len(POOL) + 1), default=1)
     parser.add_argument("--start-pair", type=int, default=1, help="First pair, numbered from 1")
+    parser.add_argument("--official-openai", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.start_pair <= args.pairs:
         parser.error("Start pair must be within the requested selection")
@@ -159,6 +162,7 @@ def main():
                             uid,
                             "--host",
                             args.host,
+                            *(["--official-openai"] if args.official_openai else []),
                         ],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
@@ -179,7 +183,9 @@ def main():
                         break
             if run.returncode or not location:
                 raise SystemExit(f"Trial interrupted. See {log}")
-            row = read_trial(args.host, location, candidate, uid)
+            row = read_trial(
+                args.host, location, candidate, uid, official_openai=args.official_openai
+            )
             print(row, flush=True)
             rows.append(row)
             tmp = args.output / "summary.tmp"
