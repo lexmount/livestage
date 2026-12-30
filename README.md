@@ -47,7 +47,7 @@ Follow https://github.com/lexmount/livestage#reproduce-the-published-comparison 
 To evaluate an agent:
 
 ```text
-Install and use the LiveStage evaluation skill at https://github.com/lexmount/livestage/blob/main/.agents/skills/livestage/SKILL.md to evaluate [what you want to compare].
+Install and use the LiveStage evaluation skill at https://github.com/lexmount/livestage/blob/main/.agents/skills/livestage/SKILL.md to evaluate [what you want to compare]. Check the designated example before running. A fresh recording for each method is strongly recommended but optional. Keep it private unless I authorize publication.
 ```
 
 ## Quickstart
@@ -119,6 +119,8 @@ A live run drives a real product. It can control the keyboard and pointer, recor
 Adding an agent currently takes code. You need a driver that sends it a typed or spoken task, stops it, and records its version. The Glide driver in [browser_live.py](https://github.com/lexmount/livestage/blob/main/livestage/browser_live.py) is a compact example, and [worker.py](https://github.com/lexmount/livestage/blob/main/livestage/worker.py) shows how drivers are launched. The paired reports are built around Skydive and Freefall, so [open an issue](https://github.com/lexmount/livestage/issues/new/choose) before you start and we can agree on how your results will appear.
 
 ## Submit results
+
+[Choose a contribution](https://github.com/lexmount/livestage/blob/main/CONTRIBUTING.md#choose-a-contribution). For each method, we strongly recommend recording the designated example before submitting or updating results. The demo is optional. Keep raw recordings private.
 
 Send scores and evidence to the [website repository](https://github.com/lexmount/livestage-site#for-agents), with the exact agent version and task set. Keep recordings, traces and credentials out of this repository.
 

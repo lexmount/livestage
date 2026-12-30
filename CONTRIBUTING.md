@@ -2,6 +2,22 @@
 
 Use the [runner repository](https://github.com/lexmount/livestage) for tasks, adapters and scoring. Submit leaderboard results, evidence links and dashboard changes to [livestage-site](https://github.com/lexmount/livestage-site#for-agents).
 
+## Choose a contribution
+
+| Change | Where to start and what to include |
+| --- | --- |
+| Topic | Propose the question, audience and tracks in a website issue. Reuse a navigation group when possible. A topic has no score. |
+| Track | Explain why existing tracks cannot compare these methods fairly. Define the environment, input, output, timing and common metrics. Describe the protocol in [TRACKS.md](TRACKS.md) and supply the command to prepare, run and grade it. |
+| Benchmark | Follow [AGENTS.md](AGENTS.md). Pin the inventory, hashes and scorer. Test clean setup, restart and invalid input. Nominate one shareable example ID and its exact input before testing, or explain why none can be shared. |
+| Method | Provide a standalone adapter or reproducible configuration, version, permissions and reset steps. Exercise a bounded live case before publishing. |
+| Result or update | Use the [livestage-site submission guide](https://github.com/lexmount/livestage-site#for-agents). Include the method build, dataset and scorer revisions, configuration, counts, failures and evidence. Identify what changed since the previous run. |
+
+### Record the same example
+
+We strongly recommend one optional screen recording per method on each benchmark, including reruns. Before running, find the benchmark in the [website catalog](https://github.com/lexmount/livestage-site/blob/main/benchmarks/catalog.json). Use `example.taskId` or the designated `demoTaskId` when there is no example. If neither exists, propose a task before recording. Keep the same input, mode, seed and reset state across methods. Never pick a better-looking attempt after scoring.
+
+Show the prompt, actions and final state at normal speed, including failures. For a CLI or API, show a sanitized terminal. Keep recording outside the timed path. Label a separate replay and exclude it from scores. Keep raw files private. Only share a reviewed, redacted clip with explicit permission for public release. Include the task ID, method, result edition and whether this was the measured attempt or a replay. Refresh the link on updates or omit it. A missing demo never blocks a result or replaces required evidence.
+
 ## Check a change
 
 Use Python 3.13 and Node.js 22. Follow the [installation steps](README.md#reproduce-the-published-comparison) first. From the repository root, run:
