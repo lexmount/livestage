@@ -34,6 +34,8 @@ Dec 27, 2026 · OSWorld shows the mean score out of 100. The other five axes sho
 
 **[Full leaderboard, reports and trial records](https://livestage.lexmount.io/#overview-title)** · [Freefall vs. Skydive](https://yours.lexmount.cn/artifact-site/s/yIKQMdPi634m)
 
+[Webstone](https://webstone.lexmount.io/) helps you choose search tools, browsers and browser agents for your agent.
+
 ## For agents
 
 Copy one of these into your coding agent.
