@@ -37,7 +37,9 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("tracks", help="List supported evidence editions as JSON")
     snapshot = commands.add_parser("snapshot", help="Validate evidence and export leaderboard data")
-    snapshot.add_argument("--comparison", type=Path)
+    mode = snapshot.add_mutually_exclusive_group()
+    mode.add_argument("--comparison", type=Path)
+    mode.add_argument("--single-method", action="store_true")
     snapshot.add_argument("files", nargs="+", type=Path)
     for key, (_, help_text) in COMMANDS.items():
         commands.add_parser(key, add_help=False, help=help_text)
@@ -52,7 +54,11 @@ def main():
     else:
         from .studies import snapshots
 
-        if args.comparison:
+        if args.single_method:
+            from .singles import snapshot as single_snapshot
+
+            results = [single_snapshot(path) for path in args.files]
+        elif args.comparison:
             from .comparison import load
 
             results = [result for _, _, result in load(args.files, args.comparison)]
