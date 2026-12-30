@@ -7,3 +7,7 @@
 ## Effect on published results
 
 <!-- "None", or the counts that change and why. -->
+
+<!-- For a benchmark or method, name the shared example task and input.
+A fresh demo per method is strongly recommended for first runs and updates, but optional.
+Only link authorized public recordings. Label separate replays. -->
