@@ -1,6 +1,10 @@
 <div align="center">
 
+<img src="https://raw.githubusercontent.com/lexmount/livestage-site/main/web/public/brand/livestage.svg" width="72" height="72" alt="">
+
 <h1>LiveStage</h1>
+
+<strong>让电脑操作智能体在实时交互任务中同台竞技。</strong>
 
 [English](../README.md) · **简体中文**
 
@@ -12,9 +16,13 @@
 
 [评测结果](#评测结果) · [快速开始](#快速开始) · [评测方向](#评测方向) · [评测原则](#评测原则) · [实机评测](#实机评测) · [提交成绩](#提交成绩) · [参与贡献](../CONTRIBUTING.md)
 
+![Skydive 与 Freefall 并排操作。两边先一直点蓝键，用户插话后，Skydive 改点红键，Freefall 还在点蓝键。](assets/interruption.gif)
+
+<em>两边都在点蓝键。用户插话后，谁能改点红键？橙圈标出点击位置。演示按原速播放，不计入成绩。</em>
+
 </div>
 
-**LiveStage 是面向实时电脑操作智能体的开源评测框架。** 它整合了多套基准，覆盖桌面和浏览器任务、限时游戏及全双工语音交互。
+这个开源评测框架覆盖桌面和浏览器操作、限时游戏和全双工语音交互。
 
 ## 评测结果
 
@@ -99,15 +107,6 @@ flowchart LR
 2. **看实际结果。** 按网页或应用的最终状态、点击记录和录到的声音判分。智能体说“做完了”不算分。OSWorld 有部分题目使用该题库自带的模型判分。
 3. **保留失败。** 测完但没做对的题，照样计入总数。评测中断后只补测缺少的题。如果因为设置问题需要重跑，报告会标明替换了哪些用例。
 4. **一次只量一件事。** 听懂、停手和停止说话是三项不同的成绩。没有测到的，就写明没有测到。
-
-<details>
-<summary>看演示：Skydive 和 Freefall 听到插话后如何反应</summary>
-
-![Skydive 与 Freefall 并排操作。两边先一直点蓝键，用户插话后，Skydive 改点红键，Freefall 还在点蓝键。](assets/interruption.gif)
-
-*要求是一直点蓝键，听到插话就改点红键。橙色圆圈是点击位置。这是按真实速度录制的示范，不计入成绩。*
-
-</details>
 
 ## 实机评测
 

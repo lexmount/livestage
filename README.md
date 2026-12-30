@@ -1,6 +1,10 @@
 <div align="center">
 
+<img src="https://raw.githubusercontent.com/lexmount/livestage-site/main/web/public/brand/livestage.svg" width="72" height="72" alt="">
+
 <h1>LiveStage</h1>
+
+<strong>A stage to compare computer-use agents on real-time interactive tasks.</strong>
 
 **English** · [简体中文](https://github.com/lexmount/livestage/blob/main/docs/README.zh-CN.md)
 
@@ -12,9 +16,13 @@
 
 [Results](#results) · [Quickstart](#quickstart) · [Tracks](#evaluation-tracks) · [Approach](#evaluation-approach) · [Live runs](#prepare-a-new-live-run) · [Submit results](#submit-results) · [Contributing](https://github.com/lexmount/livestage/blob/main/CONTRIBUTING.md)
 
+![Skydive and Freefall side by side. Each clicks Blue until the caller interrupts. Skydive switches to Red and Freefall keeps clicking Blue.](https://raw.githubusercontent.com/lexmount/livestage/main/docs/assets/interruption.gif)
+
+<em>Both agents click Blue. Which one switches to Red when interrupted? Orange rings mark clicks. This real-time demo is unscored.</em>
+
 </div>
 
-**LiveStage is an open-source evaluation framework for real-time computer-use agents.** It brings together benchmarks for desktop and browser tasks, timed games and full-duplex voice interactions.
+LiveStage is an open-source framework for testing desktop and browser tasks, timed games and full-duplex voice interactions.
 
 ## Results
 
@@ -99,15 +107,6 @@ flowchart LR
 2. **Grade what happened.** Scores come from the page, the application state, the click record or the captured audio. An agent saying “done” earns nothing. Some OSWorld tasks use that benchmark's own model judge.
 3. **Keep the failures.** A finished trial that failed stays in the total. An interrupted run resumes only its missing trials. If a setup problem forces a rerun, the report identifies the replaced trials.
 4. **Measure one thing at a time.** Understanding speech, stopping an action and falling silent are separate results. A missing measurement is reported as missing.
-
-<details>
-<summary>Watch Skydive and Freefall respond to an interruption</summary>
-
-![Skydive and Freefall side by side. Each clicks Blue until the caller interrupts. Skydive switches to Red and Freefall keeps clicking Blue.](https://raw.githubusercontent.com/lexmount/livestage/main/docs/assets/interruption.gif)
-
-*Both agents were told to click Blue and switch to Red when interrupted. Orange rings mark clicks. This is a real-time example recording and does not count toward the scores.*
-
-</details>
 
 ## Prepare a new live run
 
