@@ -96,6 +96,13 @@ def guest_pixels(cmd):
     return " ".join([match[1], *pixels])
 
 
+def panel_budget(seconds, elapsed, steps, offset):
+    if seconds == 1800:
+        used = sum(cmd != "screen" for _, cmd, _ in steps)
+        return max(0, seconds - elapsed), max(0, 500 - used)
+    return 605, max(0, 200 - (len(steps) - offset))
+
+
 def panel(live=False):
     template = (here / "desktop/remote.html").read_text()
     events = (
@@ -152,7 +159,7 @@ class DecisionCounts:
             if fields["retry"]:
                 self.counts["retries"] += 1
             print("Decision request", reason, fields["elapsed_ms"], "ms", flush=True)
-        elif type_ == "decision_error":
+        elif type_ in {"decision_error", "decider_fallback"}:
             self.counts["errors"] += 1
         elif type_ == "decision":
             for answer in fields["answers"]:
@@ -270,8 +277,28 @@ async def run(a, uid, gate, prepare, released):
         sys.path.insert(0, str(a.launcher.resolve().parent))
         import ubuntu_executor as remote
 
+    pilot = getattr(a, "pilot", None)
     plan = json.loads(a.plan.read_bytes())
-    if not os.getenv("OPENAI_API_KEY"):
+    shared = a.product == "skydive" and getattr(a, "seconds", 600) == 1800
+    rules = None
+    if shared:
+        manifest = json.loads((here.parent / "docs/next-run.json").read_bytes())
+        b = manifest["benchmarks"]["osworld-v21"]
+        if (
+            a.seconds != b["seconds_per_task"]
+            or b["inputs_per_task"] != 500
+            or bool(a.live) == (uid in b["no_live_capture"])
+        ):
+            raise ValueError("Unexpected desktop budget or display policy")
+        rules = dict(
+            task_seconds=a.seconds,
+            task_inputs=500,
+            network="online" if uid in b["online"] else "offline",
+            routes={role: manifest["routes"][role] for role in ("simulator", "judge")},
+        )
+        if not os.getenv("DEEPSEEK_API_KEY"):
+            raise RuntimeError("Set DEEPSEEK_API_KEY for the shared evaluation protocol")
+    elif not os.getenv("OPENAI_API_KEY"):
         raise RuntimeError("Set OPENAI_API_KEY for the OSWorld evaluator")
     trial = next(t for t in plan["trials"] if t["id"] == uid and t["product"] == a.product)
     if not (uid.isascii() and uid.isdigit() and len(uid) == 3):
@@ -282,7 +309,7 @@ async def run(a, uid, gate, prepare, released):
     previous = index.read_bytes() if index.exists() else None
     if previous and not pending(plan, a.output, a.product, [uid], confirm_guest=a.confirm_guest):
         raise RuntimeError("Already evaluated")
-    if a.live:
+    if a.live and a.record_video:
         from livestage.osworld_live import video_sync
 
         video_sync(a.live)
@@ -291,7 +318,7 @@ async def run(a, uid, gate, prepare, released):
         if not a.official or not sys.platform.startswith("linux"):
             raise ValueError("Local execution requires the Ubuntu Freefall worker")
         host_root = a.checkout.resolve().parent
-        for script in ("osworld-host.sh", "osworld-guest.py"):
+        for script in () if pilot else ("osworld-host.sh", "osworld-guest.py"):
             if (host_root / script).read_bytes() != (here / script).read_bytes():
                 raise ValueError(f"Install the matching {script} on the OSWorld host")
     else:
@@ -317,9 +344,14 @@ async def run(a, uid, gate, prepare, released):
     )
     if a.host == "local":
         command = ["bash", "osworld-host.sh", uid]
+        if pilot:
+            command[1] = str(here / "osworld-host.sh")
+            env["LEX_NETWORK"] = pilot["network"]
         env.update(flags)
         env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
     else:
+        if shared:
+            flags["LEX_NETWORK"] = rules["network"]
         assignments = " ".join(f"{k}={v}" for k, v in flags.items())
         command = [
             "ssh",
@@ -356,7 +388,14 @@ async def run(a, uid, gate, prepare, released):
             if "model_request" not in response:
                 return response
             request = response["model_request"]
-            answer = await asyncio.to_thread(judge, a, request)
+            if pilot or shared:
+                from livestage.lex_pilot import backend
+
+                answer = await asyncio.to_thread(
+                    backend, request, routes=rules["routes"] if shared else None
+                )
+            else:
+                answer = await asyncio.to_thread(judge, a, request)
             print(uid, "official model", request["kind"], flush=True)
             proc.stdin.write((json.dumps(answer) + "\n").encode())
             await proc.stdin.drain()
@@ -399,28 +438,40 @@ async def run(a, uid, gate, prepare, released):
                 from livestage.osworld_direct import drive
 
                 capture = (
-                    feed.capture(None, work / f"desktop-{len(phases)}.mp4", a.live, recordings)
+                    feed.capture(
+                        None,
+                        work / f"desktop-{len(phases)}.mp4",
+                        a.live if a.record_video else None,
+                        recordings,
+                    )
                     if a.live
                     else contextlib.nullcontext()
                 )
-                async with capture:
-                    start = time.monotonic()
-                    status = await drive(
-                        first,
-                        feed,
-                        rpc,
-                        work,
-                        steps,
-                        offset,
-                        total,
-                        observations,
-                        approvals,
-                        decisions,
-                        a.tokens,
-                        uid,
-                        bool(a.live),
-                        a.seconds,
-                    )
+                # The VM launcher already inherited the host environment.
+                # Only the single-guest pilot process uses a private home.
+                from livestage.lex_pilot import guest_home
+
+                home = guest_home(work) if pilot else contextlib.nullcontext()
+                with home:
+                    async with capture:
+                        start = time.monotonic()
+                        status = await drive(
+                            first,
+                            feed,
+                            rpc,
+                            work,
+                            steps,
+                            offset,
+                            total,
+                            observations,
+                            approvals,
+                            decisions,
+                            a.tokens,
+                            uid,
+                            bool(a.live),
+                            a.seconds,
+                            **({"pilot": pilot} if pilot else {}),
+                        )
                     return status, time.monotonic() - start
             failure = []
             async with async_playwright() as pw:
@@ -445,7 +496,10 @@ async def run(a, uid, gate, prepare, released):
                             or page.context.pages != [page]
                         ):
                             raise ValueError("Left page")
-                        if time.monotonic() >= deadline or len(steps) - offset >= 200:
+                        if (
+                            time.monotonic() >= deadline
+                            or not panel_budget(a.seconds, total, steps, offset)[1]
+                        ):
                             return None
                         cmd = guest_pixels(cmd)
                         if modifiers and cmd.split()[0] in {
@@ -505,14 +559,20 @@ async def run(a, uid, gate, prepare, released):
 
                 review = Review()
                 capture = (
-                    feed.capture(page, work / f"desktop-{len(phases)}.mp4", a.live, recordings)
+                    feed.capture(
+                        page,
+                        work / f"desktop-{len(phases)}.mp4",
+                        a.live if a.record_video else None,
+                        recordings,
+                    )
                     if a.live
                     else contextlib.nullcontext()
                 )
                 try:
                     async with capture:
                         start = time.monotonic()
-                        deadline = start + 605
+                        limit = panel_budget(a.seconds, total, steps, offset)[0]
+                        deadline = start + limit
                         if sky:
                             if launch("remote") != "submitted":
                                 raise RuntimeError("Not submitted")
@@ -521,12 +581,15 @@ async def run(a, uid, gate, prepare, released):
                                 end = SessionEnd()
                                 stopped = False
                                 observed = None
-                                for tick in range(605):
+                                for tick in range(int(limit) + 1):
                                     if failure:
                                         raise failure[0]
                                     if await page.evaluate("window.done"):
                                         break
-                                    if len(steps) - offset >= 200 or time.monotonic() > deadline:
+                                    if (
+                                        not panel_budget(a.seconds, total, steps, offset)[1]
+                                        or time.monotonic() > deadline
+                                    ):
                                         break
                                     if tick % 5 == 0:
                                         try:
@@ -564,7 +627,7 @@ async def run(a, uid, gate, prepare, released):
                                     status = "finish"
                                 elif stopped:
                                     status = "stopped"
-                                elif len(steps) - offset >= 200:
+                                elif not panel_budget(a.seconds, total, steps, offset)[1]:
                                     status = "step_limit"
                                 else:
                                     status = "timeout"
@@ -653,6 +716,15 @@ async def run(a, uid, gate, prepare, released):
 
         while True:
             started = time.time()
+            if shared:
+                left, inputs = panel_budget(a.seconds, total, steps, len(steps))
+                if not left or not inputs:
+                    status = "timeout" if not left else "step_limit"
+                    score = await rpc("grade")
+                    if "score" in score:
+                        break
+                    first = score
+                    continue
             offset = len(steps)
             status, elapsed = await run_phase(first)
             (work / "steps.json").write_text(json.dumps(steps))
@@ -673,7 +745,7 @@ async def run(a, uid, gate, prepare, released):
             first = score
         if len(phases) > 1:
             (work / "phases.json").write_text(json.dumps(phases))
-        if isinstance(score["score"], dict):
+        if a.official or isinstance(score["score"], dict):
             (work / "evaluation.json").write_text(json.dumps(score["score"], allow_nan=False))
         score["score"] = numeric_score(score["score"])
         result = dict(
@@ -685,6 +757,8 @@ async def run(a, uid, gate, prepare, released):
             release=plan["release"],
             trace=work.name,
         )
+        if shared:
+            result.update(rules)
         if a.live:
             result["recordings"] = recordings
             if not sky:
@@ -694,7 +768,10 @@ async def run(a, uid, gate, prepare, released):
             if a.official:
                 result["decision_policy"] = "brain-deadline"
                 result["interface"] = DIRECT_INTERFACE
-                result["phase_seconds"] = a.seconds
+                if pilot or a.seconds == 3600:
+                    result.update(task_seconds=a.seconds, task_turns=500)
+                else:
+                    result["phase_seconds"] = a.seconds
                 result["execution_host"] = "local" if a.host == "local" else "ssh"
                 result["planner_policy"] = PLANNER_POLICY
                 result["blank_turns"] = decisions.blanks
@@ -711,7 +788,59 @@ async def run(a, uid, gate, prepare, released):
         delivered = sum(cmd != "screen" and not cmd.startswith("ask ") for _, cmd, _ in steps)
         if score["actions"] != delivered:
             raise RuntimeError("Guest action count differs from acknowledged inputs")
-        print(result, flush=True)
+        if pilot:
+            import httpx
+
+            from livestage.lex_pilot import evidence
+
+            audit = httpx.get(
+                os.environ["OPENAI_BASE_URL"] + "/audit",
+                timeout=40,
+                headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
+            )
+            audit.raise_for_status()
+            requests = audit.json()
+            failures = [
+                k
+                for k in decisions.counts
+                if k
+                not in {
+                    "step_done",
+                    "needs_replan",
+                    "replan_requested",
+                    "retries",
+                    "CancelledError",
+                }
+            ]
+            result.update(
+                product="lex-freefall",
+                model=pilot["planner"]["model"],
+                decider=pilot["routes"]["decider"]["model"],
+                protocol=pilot,
+                requests=requests,
+                decision_failures=failures,
+                decision_policy="strict-luna-30s",
+                turns=sum(x["turns"] for x in observations),
+                evidence=evidence(work),
+            )
+            if (
+                failures
+                or not requests
+                or any(
+                    r["status"] != 200
+                    or (
+                        r.get("resolved")
+                        and r["resolved"]
+                        not in {r["model"], r["model"].removeprefix("lex-openai/")}
+                    )
+                    for r in requests
+                )
+            ):
+                (work / "invalid.json").write_text(json.dumps(result))
+                raise RuntimeError(f"Incomplete provider protocol: {failures}")
+            print(uid, status, score["score"], result["turns"], delivered, flush=True)
+        else:
+            print(result, flush=True)
         (work / "result.json").write_text(json.dumps(result, allow_nan=False))
         if previous is None:
             os.link(work / "result.json", index)
@@ -723,7 +852,9 @@ async def run(a, uid, gate, prepare, released):
             os.replace(work / "promote", index)
     finally:
         try:
-            await close_guest(proc, graded=(work / "result.json").is_file())
+            await close_guest(
+                proc, graded=(work / "result.json").is_file() or (work / "invalid.json").is_file()
+            )
         finally:
             receiver.cancel()
             await asyncio.gather(receiver, return_exceptions=True)
@@ -751,28 +882,40 @@ if __name__ == "__main__":
     ):
         raise ValueError("Use the official endpoint or a local credential relay")
     for name in tuple(os.environ):
-        if name not in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "LIVESTAGE_FOREGROUND", "HOME"}:
+        if name not in {
+            "OPENAI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENAI_BASE_URL",
+            "LIVESTAGE_FOREGROUND",
+            "HOME",
+        }:
             del os.environ[name]
     os.environ["PATH"] = os.defpath
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--live", type=Path, help="Absolute path to FFmpeg for continuous desktop capture"
     )
+    parser.add_argument("--record-video", action="store_true")
     parser.add_argument("host")
     parser.add_argument("plan", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("ids", nargs="+")
     parser.add_argument("product", choices=("skydive", "freefall"))
     parser.add_argument("--launcher", type=Path)
-    parser.add_argument("--seconds", type=int, choices=(600, 1800), default=600)
+    parser.add_argument("--seconds", type=int, choices=(600, 1800, 3600), default=600)
     parser.add_argument("--checkout", type=Path, required=True)
     parser.add_argument("--judge-python", type=Path, required=True)
     parser.add_argument("--confirm-guest", action="store_true")
     parser.add_argument("--official", action="store_true")
     parser.add_argument("--tokens", type=int, choices=[600, 16384])
     args = parser.parse_args()
-    if not args.official and (not args.launcher or args.seconds != 600):
-        parser.error("The panel requires a launcher and a 600-second budget")
+    if args.record_video and (not args.live or "050" in args.ids):
+        parser.error("Video requires a recording-eligible live task")
+    if not args.official and (
+        not args.launcher
+        or args.seconds not in ((600, 1800) if args.product == "skydive" else (600,))
+    ):
+        parser.error("Unsupported panel budget or missing launcher")
     if args.tokens and not args.official:
         parser.error("--tokens requires --official")
     if args.official and not args.tokens:
@@ -795,7 +938,8 @@ if __name__ == "__main__":
             saved = json.loads(file.read_bytes())
             if args.official and (
                 saved.get("interface") != DIRECT_INTERFACE
-                or saved.get("phase_seconds") != args.seconds
+                or saved.get("task_seconds", saved.get("phase_seconds")) != args.seconds
+                or (args.seconds == 3600 and saved.get("task_turns") != 500)
                 or saved.get("execution_host") != ("local" if args.host == "local" else "ssh")
             ):
                 parser.error("Use a new output for direct guest execution or a changed budget")

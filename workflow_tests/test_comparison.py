@@ -67,11 +67,12 @@ class ExportTests(unittest.TestCase):
                 product="freefall",
                 model="gpt-6-luna",
                 keyboard="guest-v1",
-                interface="direct-v3",
+                interface="direct-v4",
                 decision_policy="brain-deadline",
                 planner_policy=PLANNER_POLICY,
                 execution_host="local",
-                phase_seconds=600,
+                task_seconds=3600,
+                task_turns=500,
                 max_tokens=16384,
                 guest_confirmations=0,
                 blank_turns=[],
@@ -97,13 +98,13 @@ class ExportTests(unittest.TestCase):
             records = dict(self.api["ubuntu"](self.root, plan))
             snapshot = self.root / "ubuntu/freefall/050/result.json"
             saved = json.loads(snapshot.read_bytes())
-            for invalid in (dict(interface="unknown"), dict(recordings=[{"file": "desktop.mp4"}])):
+            for invalid in (dict(task_seconds=600), dict(task_turns=200), dict(interface="unknown"), dict(recordings=[{"file": "desktop.mp4"}])):
                 snapshot.write_text(json.dumps({**saved, **invalid}))
                 with self.assertRaises(ValueError):
                     dict(self.api["ubuntu"](self.root, plan))
         self.assertNotIn("input_mode", records["050"]["trial"])
         trial = records["084"]["trial"]
-        self.assertEqual(trial["input_mode"], "direct-v3")
+        self.assertEqual(trial["input_mode"], "direct-v4")
         section = dict(baseline="approved", records=records)
         result = compare(reference, section, revision=REV)
         self.assertEqual(result["samples"][1], dict(skydive=0.4, freefall=0.06))
@@ -214,16 +215,45 @@ class MethodIsolationTests(unittest.TestCase):
         from pathlib import Path
         from tempfile import TemporaryDirectory
 
-        from livestage.comparison import HYBRID, LEGACY_REV, load
-        from livestage.freefall_profile import GEMINI_FALLBACK, LUNA, REV
+        from livestage.comparison import LEGACY_REV, load
+        from livestage.freefall_profile import GEMINI_FALLBACK, LUNA, REALTIME, REV
 
         with TemporaryDirectory() as root:
             p = Path(root) / "cohort.json"
             for revision, live in [
-                (LEGACY_REV, HYBRID),
+                (LEGACY_REV, REALTIME),
                 (REV, GEMINI_FALLBACK),
-                (REV, dict(HYBRID, audio=HYBRID["actions"])),
+                (REV, dict(actions=REALTIME, audio=GEMINI_FALLBACK)),
             ]:
                 p.write_text(json.dumps(dict(revision=revision, live=live, planner=LUNA)))
                 with self.assertRaisesRegex(ValueError, "Unknown release"):
                     list(load([], p))
+
+            for revision, live in [(LEGACY_REV, GEMINI_FALLBACK), (REV, REALTIME)]:
+                p.write_text(json.dumps(dict(revision=revision, live=live, planner=LUNA, studies={})))
+                with self.assertRaisesRegex(ValueError, "Incomplete comparison"):
+                    list(load([], p))
+
+
+class GameRecovery(unittest.TestCase):
+    def test_error_after_play_is_not_a_provider_outage(self):
+        from livestage.game_session import failure_streak
+
+        self.assertEqual(failure_streak(24, SimpleNamespace(status="error", commands=35)), 0)
+        self.assertEqual(failure_streak(24, SimpleNamespace(status="error", commands=0)), 25)
+        self.assertEqual(failure_streak(24, None), 25)
+
+    def test_provider_spending_limit_ends_session_even_after_play(self):
+        from livestage.game_session import failure_streak
+
+        for commands in (0, 20):
+            result = SimpleNamespace(
+                status="error",
+                commands=commands,
+                error="HTTP 402 from localhost: Budget exceeded: provider budget exceeded",
+            )
+            with self.assertRaisesRegex(RuntimeError, "No credits remaining"):
+                failure_streak(0, result)
+        for error in ("Task time budget exceeded", "HTTP 503 from localhost"):
+            result = SimpleNamespace(status="error", commands=0, error=error)
+            self.assertEqual(failure_streak(0, result), 1)

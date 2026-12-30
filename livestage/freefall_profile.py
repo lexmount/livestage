@@ -195,7 +195,9 @@ async def listen(path, playback, route):
     pcm = read_speech(path).tobytes()
     agent = LiveAgent(
         s,
-        make_backend(route, cfg, silence_ms=cfg.live_silence_ms),
+        make_backend(
+            route, cfg, silence_ms=cfg.live_silence_ms, **({"speak": True} if route == REALTIME else {})
+        ),
         Resolver(s.query, None, s.ring.newest),
         decisions(),
         speak=True,

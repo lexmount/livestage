@@ -1,40 +1,14 @@
-# Freefall and lex-freefall
+# Freefall
 
-## Full suite
+Use the [current comparison plan](run-settings.md) for the next evaluation.
+The commands below target the pinned 0.3.x workers. They cannot run the 0.4.0 plan.
 
-This run covers 1,617 trials across seven benchmark rows. A trial can end
-without a successful action. Missing provider responses caused by transport
-or quota errors have no score. A complete model response that hits its
-output limit stays in the results.
+## Reproducing earlier releases
 
-| Benchmark | Trials | Input and budget |
-| --- | ---: | --- |
-| MiniWoB++ | 260 | 130 tasks each with text and speech, 600 output tokens per turn, 16 turns, 60 seconds |
-| macOSWorld | 217 | One clean clone per task, 4,096 tokens, 25 turns, 100 seconds |
-| OSWorld v2.1 | 108 | Linux target, 16,384 tokens, 200 turns, 600 seconds per phase |
-| Game Bench | 50 | Chinese page, seed 1, upstream 4,096-token budget and game clock |
-| Cekura | 84 | GPT-Realtime 2.1, 39 interruptions and 45 acknowledgements |
-| Full-Duplex-Bench actions | 498 | GPT-Realtime 2.1, 400 interruptions and 98 acknowledgements |
-| Full-Duplex-Bench audio | 400 | Gemini 4 Live, recorded loopback and provider events |
-
-The table describes **lex-freefall** on [Freefall 0.3.2](https://github.com/walidboulanouar/freefall/releases/tag/v0.3.2).
-Both desktop models use GPT-6 Luna. The two click tests use GPT-Realtime 2.1
-to keep acting during speech. The speech stop test retains Gemini 4 Live,
-which stopped on 291 of 400 clips in the previous round. The click tests
-also honor requested waits and run with exclusive desktop access.
-These changes affect the whole configuration. They do not isolate a model effect.
-
-**Freefall** in the comparison is the [0.3.1 profile](https://github.com/lexmount/livestage/blob/v0.6.1/docs/freefall.md)
-with Gemini 4 Live across all three voice tests. To repeat it, check out
-LiveStage v0.6.1 in a separate directory. LiveStage measured both releases.
-The initial Lexmount settings appear in the report as the first lex-freefall
-configuration. The historical Game Bench result came from the benchmark publisher.
-
-The desktop budgets allow longer action sequences. Earlier runs hit the
-600-token ceiling on both operating systems. In the timed game, animations
-cancelled 19 of 20 plans before the agent could act. The game profile disables
-mid-turn replanning and keeps safety checks on. These choices come from the
-[pilot recordings](freefall-pilot.json). They do not establish a score gain.
+The [published comparison](https://github.com/lexmount/livestage/blob/v0.6.1/docs/freefall.md)
+uses Freefall 0.3.1 with Gemini 4 Live across the three voice benchmarks.
+Use LiveStage v0.6.1 to reproduce it. The 0.3.2 runner below uses Luna for
+planning and decisions. Keep results from different releases separate.
 
 Install the environments below. Set INPUTS to a directory containing mini,
 wob, macosworld, benchmark_files, BenchmarkApp, fdb, realtime-action and game
@@ -52,7 +26,7 @@ round web
 round mac --tart "$TART" --machines "$MACHINES" --base "$BASE" --office "$OFFICE" --ssh "$SSH_HELPER"
 # Copy the local Ubuntu run directory into "$OUT/ubuntu" before export.
 round actions --route openai-realtime:gpt-realtime-2.1
-LIVESTAGE_FOREGROUND=1 round audio --route gemini-live:gemini-4-live
+LIVESTAGE_FOREGROUND=1 round audio --route openai-realtime:gpt-realtime-2.1
 round game
 ```
 
@@ -95,7 +69,7 @@ the evidence and checksum in the published site checkout.
 ## Pilot and component tests
 
 
-Use these commands for a **new cohort**. Keep pilots in separate directories.
+These component checks use the 0.3.x worker. Keep pilots in separate directories.
 A pilot checks the product path and scoring on a few cases. It does not replace a leaderboard row.
 
 [Freefall's own evaluation](https://github.com/walidboulanouar/freefall/blob/v0.3.1/BENCHMARKS.md)
@@ -117,7 +91,7 @@ chat session participates. Use a fresh output directory for this profile.
 
 Use a dedicated Mac with Chrome. Install the controller and a separate Python 3.13
 worker in the same checkout. Set OPENAI_API_KEY in the environment and add
-GEMINI_API_KEY for voice sessions. Only use inputs cleared for the selected
+GEMINI_API_KEY only for the Gemini profile. Only use inputs cleared for the selected
 providers. Keep recordings private. Run one desktop agent at a time.
 
 ```sh
@@ -192,8 +166,10 @@ submit a form, the guest checks its accessibility tree twice. Only a visible
 tab, navigation button or address field in the browser toolbar can pass.
 The guest rejects page content and cancels the click if the tree changes.
 Named payment, credential and system prompts remain blocked. Task 050
-permits action snapshots only. The controlled budget is 600 seconds per phase,
-200 actions and up to 16,384 output tokens per turn. These are study settings.
+permits action snapshots only. The local launcher sets a shared limit of 3,600 seconds and 500 model turns per task. A model turn may issue several desktop actions. Setup and grading time are excluded. Each turn allows up to 16,384 output tokens.
+The tuned 0.3.2 worker also reminds the planner to keep notes, change strategy
+when navigation repeats and verify the saved result. Both versions use GUI
+controls. Neither receives a shell API, direct file access or grader feedback.
 A timeout includes unfinished work and does not imply completion.
 
 Review a partial run without replaying tasks with
@@ -205,7 +181,7 @@ It leaves the official scores unchanged.
 ## Voice
 
 ```sh
-LIVE=gemini-live:gemini-live-1
+LIVE=openai-realtime:gpt-realtime-2.1
 "$C" -I -m livestage.interruption "$CEKURA" "$OUT/cekura" freefall --suite cekura --case NB-21-x1-f-us --route "$LIVE" --worker "$W"
 "$C" -I -m livestage.interruption "$FDB" "$OUT/actions" freefall --suite fdb --case synthetic_user_interruption-1 --route "$LIVE" --worker "$W"
 "$C" -I -m livestage.playback run user_interruption "$OUT/audio" --ids 1 --worker "$W" --audio "$FDB" --route "$LIVE"
@@ -219,8 +195,7 @@ selects the historical unversioned recordings only.
 "$C" -I -m livestage.playback score user_interruption "$OUT/audio" --ids 1 --route "$LIVE"
 ```
 
-Use `gemini-duplex:gemini-live-duplex-1` in separate directories for the
-Duplex comparison. Both routes consume 24 kHz audio through LiveAgent.
+LiveAgent consumes 24 kHz input.
 Direct and delegated tasks share the same two-button page. Only single left clicks and waits can change the interaction. Target resolution uses button geometry first, then the configured Gemini 3.5 Flash Lite grounder. The trace counts actual calls.
 A trial needs blue activity within 1.5 seconds before the caller speaks.
 The playback test has no desktop. It needs a dedicated BlackHole 2ch loopback
@@ -231,7 +206,7 @@ after overlap. A verified stop also requires a matching interruption signal.
 
 Check out [Game Bench](https://github.com/waple0820/skydive-game-bench/tree/41527ffbd3991bb4e8936b626d0ff83b599c741d)
 at the linked revision. The launcher checks both file hashes, runs the Chinese
-page in isolated Chrome, records video and blocks external page requests.
+page in isolated Chrome, saves the final screen and blocks external page requests. Pass `--record-video` to the game lane for a demonstration.
 
 ```sh
 "$W" -I scripts/freefall-games.py "$GAME" "$OUT/game" --pilot

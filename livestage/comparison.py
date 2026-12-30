@@ -11,8 +11,7 @@ from .freefall_profile import GEMINI_FALLBACK, LUNA, REALTIME, REV
 from .studies import Study
 
 LEGACY_REV = "88520b21c6afdb85ad616d3486ca6cf988a40eeb"
-HYBRID = {"actions": REALTIME, "audio": GEMINI_FALLBACK}
-REVIEWED_LEX: str | None = None
+VOICE_BY_REVISION = {LEGACY_REV: GEMINI_FALLBACK, REV: REALTIME}
 REVIEWED = "036c0176e702e50027a42161d90d69b99847794b291ba21cdce2d6883ad74964"
 
 FILES = {
@@ -104,7 +103,7 @@ def compare(study, section, *, revision=LEGACY_REV):
         elif kind == "playback":
             validate(
                 record["id"] == key
-                and record["backend"] == "gemini-live:gemini-4-live"
+                and record["backend"] == VOICE_BY_REVISION[revision]
                 and record["revision"] == revision,
                 "Different playback source",
             )
@@ -183,7 +182,7 @@ def load(paths, file):
     validate(
         data["revision"] in (LEGACY_REV, REV)
         and data["planner"] == LUNA
-        and data["live"] == (HYBRID if data["revision"] == REV else GEMINI_FALLBACK),
+        and data["live"] == VOICE_BY_REVISION[data["revision"]],
         "Unknown release",
     )
     sections = data["studies"]
@@ -204,4 +203,12 @@ def load(paths, file):
         result = compare(study, section, revision=data["revision"])
         result["inputSha256"] = input_digest(study)
         result["comparisonSha256"] = hashlib.sha256(raw).hexdigest()
+        if result["comparisonSha256"] == REVIEWED:
+            from .run_settings import settings_for
+
+            glide = study.data.get("glide_build")
+            if study.kind == "browser":
+                glide = study.data["profiles"]["glide"]["typed"]["build"]
+            game = study.data["runs"]["glide"] if study.kind == "games" else None
+            result["settings"] = settings_for(path.stem, glide, game)
         yield study, section, result

@@ -55,6 +55,37 @@ sh scripts/macarena/make_template.sh finish out/macarena-work
 
 `make_template.sh` creates an APFS copy at `out/macarena-work/templates/LiveStageMacArena.utm` with a fresh UUID and MAC address, `ClipboardSharing=false`, `DynamicResolution=false` (`1920 × 1200`), and a dedicated `out/macarena-work/guest_key`. Keep the sealed template stopped during evaluation.
 
+## Lex-Freefall pilot
+
+Use a clean Freefall checkout at `e2644207c196d70f737a4a4260e30a34baefe470`.
+Keep the adapter runtime, runner checkout, MacArena checkout, template and results
+in separate directories. The runtime contains a 1920 × 1200 guest helper and
+an isolated Python 3.13 environment. Only the guest runs the Swift helper.
+
+```sh
+bash scripts/macarena/setup-lex.sh "$FREEFALL" "$RUNTIME"
+export LEX_MAC_GUEST="$RUNTIME/livestage-macarena-guest"
+sh scripts/macarena/make_template.sh "$SOURCE_VM" "$WORK"
+```
+
+Authorize the guest key and grant Accessibility and Screen Recording to
+`~/livestage-macarena-guest` inside the guest. Seal the template as above.
+Set `TOKEN_VA_BASE_URL` and `TOKEN_VA_API_KEY` on the controller only. The
+sandbox receives a temporary loopback token. The controller accepts only
+GPT-6.1 Terra Responses and GPT-6 Luna Decisions at the pinned TLS service.
+
+```sh
+.venv/bin/python -I scripts/macarena/run.py "$MACARENA" "$WORK" "$RESULTS" \
+  --product lex-freefall --adapter-cmd "$RUNTIME/adapter" \
+  --ids dcd13aac-8c9a-4bff-b182-b5e2045b4d39
+```
+
+Start with the archive task. After verifying the first trial, omit `--ids`
+to resume the three-task pilot. For the complete inventory, replace the
+`--ids` option and its value with `--all-macpaw`. This schedules all 49
+MacPaw tasks and reuses valid results in the same output directory.
+Each task has 1,800 seconds. Lex-Freefall stops after at most 60 turns.
+
 ## Tested harness configurations
 
 In the published `macarena-1` comparison, all four harnesses used `deepseek-v4.1-flash-1214` (`reasoning_effort="high"`), up to `60` model turns and `1800` seconds per task:
@@ -74,14 +105,14 @@ An adapter executable must reside in its own directory outside the `livestage`, 
 export LIVESTAGE_MODEL_API_KEY="..."
 export LIVESTAGE_MODEL_BASE_URL="https://api.deepseek.com/v1"
 
-# Bounded single-task smoke check before a full run:
+# New runs use deepseek-flash at high effort. Existing profiles retain their recorded model.
 .venv/bin/python -I scripts/macarena/run.py out/MacArena out/macarena-work out/macarena-runs \
   --product openjiuwen \
   --product-name "openJiuwen" \
   --product-revision 41f28a14943074793dea3c267b9be704c22058ad \
   --product-repo https://github.com/openJiuwen-ai/computer-use \
   --adapter-cmd /path/to/openjiuwen-adapter \
-  --ids 0963f66e-d57d-4eb3-a393-19925431c317
+  --ids dcd13aac-8c9a-4bff-b182-b5e2045b4d39
 
 # Full 49-task run (resumes missing or infra_failed cases only; preserves completed failures):
 .venv/bin/python -I scripts/macarena/run.py out/MacArena out/macarena-work out/macarena-runs \

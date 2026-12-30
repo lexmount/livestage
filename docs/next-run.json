@@ -1,0 +1,218 @@
+{
+  "status": "running",
+  "upstream": {
+    "version": "0.4.0",
+    "revision": "e2644207c196d70f737a4a4260e30a34baefe470",
+    "config": {
+      "provider": "openrouter:openai/gpt-6.1-terra",
+      "decider": "openai:gpt-6-luna",
+      "live_provider": "gemini-live:gemini-live-1",
+      "stt": "openai:gpt-4o-mini-transcribe",
+      "grounder": "gemini-computer-use:gemini-3.5-flash-lite",
+      "max_tokens": 600,
+      "fps": 4,
+      "frames_per_turn": 1,
+      "max_edge": 1280,
+      "jpeg_quality": 70,
+      "heartbeat_s": 2,
+      "max_seconds": 120,
+      "max_turns": 0,
+      "risk_fast_path": true,
+      "confirmations": true,
+      "dry_run": true
+    },
+    "python_sha256": "d8b9faa67fd7d5b9a66cf148db57a6619877118b2a7af2fc43947d678203ea71"
+  },
+  "routes": {
+    "decider": {
+      "api": "decisions",
+      "provider": "token_va",
+      "model": "lex-openai/gpt-6-luna",
+      "deadline_seconds": 30
+    },
+    "stt": {
+      "provider": "openai",
+      "model": "gpt-4o-mini-transcribe"
+    },
+    "fallback": false,
+    "simulator": {
+      "model": "deepseek-flash",
+      "thinking": {
+        "type": "enabled"
+      },
+      "reasoning_effort": "high"
+    },
+    "judge": {
+      "model": "deepseek-flash",
+      "thinking": {
+        "type": "enabled"
+      },
+      "reasoning_effort": "low"
+    }
+  },
+  "methods": {
+    "skydive": {
+      "build": null,
+      "models": "internal"
+    },
+    "glide": {
+      "build": null
+    },
+    "lex-freefall": {
+      "tuned_by": "Lexmount",
+      "selected": "A",
+      "overrides": {
+        "dry_run": false,
+        "confirmations": false,
+        "live_provider": "openai-realtime:gpt-realtime-2.1"
+      },
+      "candidates": {
+        "B": {
+          "api": "chat/completions",
+          "provider": "deepseek",
+          "model": "deepseek-flash",
+          "thinking": {
+            "type": "enabled"
+          },
+          "reasoning_effort": "high"
+        },
+        "A": {
+          "api": "responses",
+          "provider": "token_va",
+          "model": "lex-openai/gpt-6.1-terra"
+        }
+      }
+    }
+  },
+  "benchmarks": {
+    "osworld-v21": {
+      "tasks": 108,
+      "seconds_per_task": 1800,
+      "no_live_capture": [
+        "050"
+      ],
+      "inputs_per_task": 500,
+      "freefall_turns": 500,
+      "lex_freefall": {
+        "requirements": true,
+        "frames_per_turn": 3,
+        "review_first_done": true
+      },
+      "freefall_max_tokens": 4096,
+      "selection": [
+        "013",
+        "038",
+        "044",
+        "052",
+        "015",
+        "048",
+        "001",
+        "076",
+        "090",
+        "009",
+        "033",
+        "095"
+      ],
+      "online": [
+        "006",
+        "009",
+        "011",
+        "014",
+        "016",
+        "017",
+        "023",
+        "027",
+        "032",
+        "033",
+        "036",
+        "037",
+        "039",
+        "041",
+        "055",
+        "062",
+        "071",
+        "074",
+        "075",
+        "078",
+        "083",
+        "086",
+        "095",
+        "096",
+        "097",
+        "099"
+      ],
+      "holdout": "remaining 96",
+      "ranking": [
+        "mean",
+        "full_credit_rate"
+      ],
+      "reuse": "first complete valid trial for the winning configuration only",
+      "plan_sha256": "d9e037f1d068189f3451f6d02edfe2416dcf7b852bb858adfa8cbb9e4d5d4f92"
+    },
+    "macarena": {
+      "tasks": 49,
+      "seconds_per_task": 1800,
+      "freefall_max_tokens": 4096,
+      "revision": "dcdc7d366da12641578ab90f085d69db91651c58",
+      "pilot": [
+        "dcd13aac-8c9a-4bff-b182-b5e2045b4d39",
+        "4f0d1950-473a-4aa8-b2e1-8bfe4a944e5c",
+        "e7480f08-f2f3-486d-a507-63749992b401"
+      ],
+      "freefall_turns": 60
+    },
+    "miniwob": {
+      "trials": 260,
+      "seconds_per_task": 65,
+      "freefall_turns": 16,
+      "freefall_max_tokens": 600,
+      "freefall_seconds": 60,
+      "seed": 1,
+      "arms": [
+        "typed",
+        "audio"
+      ]
+    },
+    "game-bench": {
+      "tasks": 50,
+      "seed": 1,
+      "language": "en",
+      "deadline": "game",
+      "freefall_max_tokens": 4096,
+      "session_seconds": 14400,
+      "level_seconds": {
+        "1-20": 180,
+        "21-28": 240,
+        "29-40": 300,
+        "41-49": 240,
+        "50": 600
+      }
+    },
+    "cekura": {
+      "trials": 84,
+      "route": "live_provider",
+      "start_wait_seconds": 10,
+      "after_clip_seconds": 6
+    },
+    "fdb-action": {
+      "trials": 498,
+      "route": "live_provider",
+      "start_wait_seconds": 10,
+      "after_clip_seconds": 6
+    },
+    "fdb-acoustic": {
+      "trials": 400,
+      "route": "live_provider",
+      "silence_ms": 250,
+      "observation_after_clip_seconds": 3
+    }
+  },
+  "evidence": {
+    "video": false,
+    "screenshots": [
+      "terminal",
+      "error"
+    ],
+    "keep_grading_evidence": true
+  }
+}

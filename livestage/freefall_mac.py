@@ -289,7 +289,7 @@ def consent(cmd, verdict, field, recording=False, query=None):
     }
 
 
-async def drive(task, grab, send, focus, stats, *, recording=False):
+async def drive(task, grab, send, focus, stats, *, recording=False, macarena=False):
     from freefall.act.executor import Executor
     from freefall.act.quartz import DryRunBackend
     from freefall.brain import Brain, BrainConfig
@@ -299,7 +299,20 @@ async def drive(task, grab, send, focus, stats, *, recording=False):
     from freefall.safety.gate import SafetyGate
     from freefall.safety.killswitch import KillSwitch
 
-    cfg = settings(desktop=True)
+    if macarena:
+        from freefall.brain import loop
+        from freefall.config import Config
+
+        from .macarena import LEX_PLANNER
+
+        cfg = Config()
+        if (cfg.fps, cfg.max_edge, cfg.frames_per_turn) != (4, 1280, 1):
+            raise ValueError("Unexpected MacArena capture settings")
+        loop.DECIDE_TIMEOUT_S = 30
+        route = {"base_url": os.environ["OPENAI_BASE_URL"]}
+    else:
+        cfg = settings(desktop=True)
+        route = {}
     clock, ring, stop = SessionClock(), FrameRing(), KillSwitch()
     from freefall.decide.openai_decisions import OpenAIDecisions
 
@@ -313,11 +326,18 @@ async def drive(task, grab, send, focus, stats, *, recording=False):
                 stats.setdefault("decision_failures", []).append(fields)
 
     diagnostics = Diagnostics()
-    d = osworld_decider(OpenAIDecisions, diagnostics)()
+    d = osworld_decider(OpenAIDecisions, diagnostics)(**route)
     screens = Screens(grab, ring, clock, cfg)
     stats.update(capture=screens.stats, confirmations=[], unsupported=[])
 
     class GuestGate(SafetyGate):
+        async def _ask_risk(self, question, text, images):
+            if not macarena:
+                return await super()._ask_risk(question, text, images)
+            async with asyncio.timeout(self.timeout_s):
+                answers = await d.decide([question], text=text, images=images)
+            return answers, d.name
+
         async def assess(self, cmd, frame=None, context="", **kw):
             if cmd.verb in ("press", "type"):
                 target = await focus()
@@ -380,20 +400,33 @@ async def drive(task, grab, send, focus, stats, *, recording=False):
 
     brain = Brain(
         provider=osworld_planner(OpenAIResponses, diagnostics)(
-            LUNA, api_key=os.environ["OPENAI_API_KEY"]
+            LEX_PLANNER if macarena else LUNA, api_key=os.environ["OPENAI_API_KEY"], **route
         ),
         decider=d,
         ring=ring,
         executor=GuestExecutor(DryRunBackend(), clock, stop, live=True),
-        gate=GuestGate(d, live=True, confirmations=False, confirm=confirm),
+        gate=GuestGate(
+            d,
+            live=True,
+            confirmations=False,
+            confirm=confirm,
+            **({"timeout_s": 30} if macarena else {}),
+        ),
         clock=clock,
         killswitch=stop,
-        config=BrainConfig(max_turns=25, max_seconds=100, max_tokens=4096, dry_run=False),
+        config=BrainConfig(
+            max_turns=60 if macarena else 25,
+            max_seconds=1800 if macarena else 100,
+            max_tokens=4096,
+            dry_run=False,
+        ),
         printer=lambda _: None,
     )
     async with screens.running():
         try:
-            result = await asyncio.wait_for(brain.run(task), 105)
+            result = await asyncio.wait_for(brain.run(task), 1800 if macarena else 105)
+            if macarena:
+                stats["turns"] = result.turns
         except TimeoutError:
             return "timeout"
         if result.status == "error":

@@ -33,7 +33,15 @@ for i in $(seq 1 100);do
  sleep 8
 done
 docker exec "$name" curl -fs --max-time 5 http://127.0.0.1:38921/-/readiness >/dev/null
-if ! test -s token; then
+# The fixture credential lasts seven days. Only a rejected token or a
+# missing file warrants replacement. A transport error must stop setup.
+status=401
+if test -s token; then
+ status=$(printf 'PRIVATE-TOKEN: %s\n' "$(cat token)" | curl --noproxy '*' -sS --max-time 15 \
+   -H @- -H "Host: $host:38921" -o /dev/null -w '%{http_code}' \
+   http://127.0.0.1:38921/api/v4/user)
+fi
+if [[ "$status" == 401 ]]; then
  docker exec livestage21-gitlab gitlab-rails runner '
   user = User.find_by_username("root")
   token = user.personal_access_tokens.create!(name: "osworld-fixture", scopes: [:api], expires_at: 7.days.from_now)
@@ -41,6 +49,9 @@ if ! test -s token; then
  ' >token.tmp
  grep -q '^glpat-' token.tmp
  mv token.tmp token
+elif [[ "$status" != 200 ]]; then
+ echo "GitLab fixture health check returned HTTP $status" >&2
+ exit 1
 fi
 python3 - <<'PY'
 from pathlib import Path

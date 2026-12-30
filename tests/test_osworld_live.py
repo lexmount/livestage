@@ -81,10 +81,12 @@ class LiveTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.05)
 
         producer = asyncio.create_task(frames())
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
         try:
             with patch("livestage.osworld_live.video_sync", return_value=("-vsync", "vfr")), patch("asyncio.create_subprocess_exec", return_value=encoder):
                 with self.assertRaises(ExceptionGroup) as error:
-                    async with feed.capture(page, Path("unused"), "ffmpeg", clips):
+                    async with feed.capture(page, Path(directory.name) / "unused.mp4", "ffmpeg", clips):
                         await asyncio.sleep(1)
                         self.fail("The agent kept running after losing the encoder")
                 self.assertIsInstance(error.exception.exceptions[0], BrokenPipeError)

@@ -354,3 +354,18 @@ class RecoveryTests(unittest.TestCase):
                     activity_path=out / "silent",
                     stderr=subprocess.DEVNULL,
                 )
+
+
+class BillingFailure(unittest.TestCase):
+    def test_no_second_call_or_next_task_after_credit_exhaustion(self):
+        for msg in (
+            "ConnectionClosedError: received 1013 insufficient_quota.credit_balance_exhausted",
+            "Freefall planner request failed: You have no credits remaining",
+        ):
+            with tempfile.TemporaryDirectory() as folder, patch.dict(
+                runner["run"].__globals__, backoff=Mock()
+            ) as scope:
+                with self.assertRaisesRegex(RuntimeError, "credits"):
+                    runner["run"](Path(folder), "audio",
+                                  [sys.executable, "-c", f"raise SystemExit({msg!r})"], retry=True)
+                self.assertEqual(scope["backoff"].call_count, 1)

@@ -23,9 +23,11 @@ import time
 from pathlib import Path
 
 root = Path.cwd()
+simulating = False
 
 
 def model_request(**data):
+    data["role"] = "simulator" if simulating else "judge"
     reply({"model_request": data})
     response = json.loads(sys.stdin.readline())
     if not isinstance(response, str) or not response.strip():
@@ -174,11 +176,30 @@ def install_flatpak(execute, command, *args, **kwargs):
             time.sleep(2)
 
 
-def clean_browser_launch(command):
+# Only inside a disposable pilot VM. Chrome started from the dock must expose
+# the same AT-SPI controls as Chrome started by a task fixture.
+CHROME_LAUNCHER = r"""
+from pathlib import Path
+source = Path("/usr/share/applications/google-chrome.desktop")
+target = Path.home() / ".local/share/applications" / source.name
+if source.exists() and not target.exists():
+    target.parent.mkdir(parents=True, exist_ok=True)
+    launcher = source.read_text()
+    binary = "Exec=/usr/bin/google-chrome-stable "
+    if binary not in launcher:
+        raise RuntimeError("Unknown guest Chrome launcher")
+    target.write_text(launcher.replace(binary, binary + "--force-renderer-accessibility --hide-crash-restore-bubble "))
+"""
+
+
+def clean_browser_launch(command, *, accessible=False):
     # The VM snapshot was taken with Chrome running. Its restore popup covers
     # task controls and can reopen tabs unrelated to the benchmark.
     if isinstance(command, list) and command[:1] == ["google-chrome"]:
-        return [*command, "--hide-crash-restore-bubble"]
+        flags = ["--hide-crash-restore-bubble"]
+        if accessible and "--force-renderer-accessibility" not in command:
+            flags.append("--force-renderer-accessibility")
+        return [*command, *flags]
     return command
 
 
@@ -217,6 +238,7 @@ def serve(cid, port, web_port, caddy, task_id, cache):
             return server.server_address[1]
 
         upstream = relay(web_port)
+        relay_ports = [upstream]
 
         def execute(source):
             import requests
@@ -252,6 +274,9 @@ def serve(cid, port, web_port, caddy, task_id, cache):
             return
         stack.enter_context(reserve_sites(root, source, sites))
         execute(GUEST_SPACE)
+        mode = os.getenv("LEX_NETWORK")
+        if mode:
+            execute(CHROME_LAUNCHER)
         names = stack.enter_context(loopback_sites(sites))
         execute(guest_hosts(names))
         if task_id == "082":
@@ -267,6 +292,7 @@ assert r.status_code==200,r.status_code
         if task_id in {"026", "041"}:
             for local in (38921, 38922):
                 dest = relay(local)
+                relay_ports.append(dest)
                 execute(f"""import subprocess,time
 p=subprocess.Popen(['socat','TCP-LISTEN:{local},bind=127.0.0.1,reuseaddr,fork','TCP:{guest["Gateway"]}:{dest}'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
 time.sleep(.4)
@@ -312,7 +338,9 @@ assert p.poll() is None""")
         original_launch = env.setup_controller.launch
 
         def launch_clean(command, shell=False):
-            return original_launch(clean_browser_launch(command), shell=shell)
+            return original_launch(
+                clean_browser_launch(command, accessible=bool(mode)), shell=shell
+            )
 
         env.setup_controller.launch = launch_clean
         if task_id == "035":
@@ -391,6 +419,10 @@ test -x "$HOME/.local/bin/Slicer"
 subprocess.run(["git","clone","--bare","-b","{branch}","/tmp/LIBERO.bundle","/tmp/LIBERO.git"],check=True)
 subprocess.run(["git","config","--global","url.file:///tmp/LIBERO.git.insteadOf","https://github.com/{owner}/LIBERO.git"],check=True)
 """)
+        # Task 048 restricts sudo during setup. Apply the same guest rules
+        # before that transition, without changing the resulting permissions.
+        if mode and task_id == "048":
+            execute(network_policy(mode, guest["Gateway"], *relay_ports))
         if not env._setup_task(task, False)[0]:
             raise RuntimeError("Setup failed")
         if task_id == "035":
@@ -446,7 +478,17 @@ shutil.rmtree("/tmp/LIBERO.git")
             return base64.b64encode(data.getvalue()).decode()
 
         # Verify input readiness without clicking or changing the task desktop.
-        execute("import pyautogui as g; assert tuple(g.size()) == (1920, 1080)")
+        keys = sorted({key for cmd in GUEST_KEYS for key in x11_keys(cmd)})
+        execute(
+            "import pyautogui as g; assert tuple(g.size()) == (1920, 1080); "
+            f"missing = [k for k in {keys!r} if not g.platformModule.keyboardMapping.get(k)]; "
+            "assert not missing, missing"
+        )
+        if mode and task_id != "048":
+            execute(network_policy(mode, guest["Gateway"], *relay_ports))
+        if mode and task_id in {"026", "041"}:
+            # Confirm a new connection still works after closing setup egress.
+            execute(f"import requests;assert requests.get('{url}/users/sign_in',timeout=8).ok")
         if os.getenv("OSWORLD_LIVE") == "1":
             if not env.controller.recording_enabled or getattr(task, "disable_recording", False):
                 raise ValueError("Task prohibits recording")
@@ -484,6 +526,77 @@ GUEST_KEYS = (
         if (modifier, key) != ("alt", "f2")
     }
 )
+
+
+def network_policy(mode, gateway, *ports):
+    import ipaddress
+
+    if mode not in {"offline", "online"}:
+        raise ValueError("Unexpected pilot network")
+    # Applied inside the disposable guest. Keep the controller
+    # return path and the benchmark web relay, never expose the host LAN.
+    rules = [
+        "-A OUTPUT -o lo -j ACCEPT",
+        # Only replies to inbound controller and fixture connections may
+        # outlive setup. Guest-initiated connections must match the new rules.
+        "-A OUTPUT -p tcp -m multiport --sports 5000,9222,8080,3000 "
+        "-m conntrack --ctstate ESTABLISHED --ctdir REPLY -j ACCEPT",
+        *[
+            f"-A OUTPUT -p tcp -d {ipaddress.IPv4Address(gateway)} --dport {int(port)} -j ACCEPT"
+            for port in ports
+        ],
+    ]
+    if mode == "online":
+        rules += [
+            f"-A OUTPUT -p {proto} -d RESOLVER --dport 53 -j ACCEPT" for proto in ("udp", "tcp")
+        ]
+        rules += [
+            f"-A OUTPUT -d {cidr} -j REJECT"
+            for cidr in (
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "169.254.0.0/16",
+                "100.64.0.0/10",
+            )
+        ]
+        rules += ["-A OUTPUT -p tcp -m multiport --dports 80,443 -j ACCEPT"]
+    rules.append("-A OUTPUT -j REJECT")
+    commands = ["iptables -N LEX_EGRESS"]
+    commands += ["iptables " + rule.replace("-A OUTPUT", "-A LEX_EGRESS") for rule in rules]
+    commands.append("iptables -I OUTPUT 1 -j LEX_EGRESS")
+    # Traffic exiting a nested Docker bridge bypasses OUTPUT. Keep traffic
+    # to fixture bridges under Docker's own rules, including published ports.
+    commands += [
+        "iptables -N LEX_FORWARD",
+        "iptables -A LEX_FORWARD -o docker+ -j RETURN",
+        "iptables -A LEX_FORWARD -o br-+ -j RETURN",
+        "iptables -A LEX_FORWARD -p tcp -m conntrack --ctstate ESTABLISHED "
+        "--ctdir REPLY --ctorigdstport 3000 -j RETURN",
+        "iptables -A LEX_FORWARD -j LEX_EGRESS",
+        "iptables -I FORWARD 1 -j LEX_FORWARD",
+        "ip6tables -I OUTPUT 1 ! -o lo -j REJECT",
+        "ip6tables -I FORWARD 1 -j REJECT",
+    ]
+    return f"""import subprocess, ipaddress
+from pathlib import Path
+script = {chr(10).join(commands)!r}
+if "RESOLVER" in script:
+    for path in (Path("/etc/resolv.conf"), Path("/run/systemd/resolve/resolv.conf")):
+        if not path.is_file():
+            continue
+        for line in path.read_text().splitlines():
+            fields = line.split()
+            if fields[:1] == ["nameserver"] and len(fields) >= 2 and ":" not in fields[1]:
+                address = ipaddress.IPv4Address(fields[1])
+                if not address.is_loopback:
+                    script = script.replace("RESOLVER", str(address))
+                    break
+        if "RESOLVER" not in script:
+            break
+    if "RESOLVER" in script:
+        raise RuntimeError("Missing guest DNS resolver")
+subprocess.run(["sudo","-S","bash","-ec",script],input="osworld-public-evaluation"+chr(10),text=True,check=True)"""
 
 
 def interact(task, env, snap, execute):
@@ -525,9 +638,26 @@ def interact(task, env, snap, execute):
                 print("Target unavailable", type(exc).__name__, file=sys.stderr, flush=True)
                 return None
 
+        def read_focus():
+            try:
+                return json.loads(execute(focus_source() + "\nprint(json.dumps(read()))"))
+            except Exception as exc:
+                print("Focus unavailable", type(exc).__name__, file=sys.stderr, flush=True)
+                return None
+
         checked = None
         for line in sys.stdin:
             cmd = json.loads(line)
+            if cmd == "focus":
+                reply(dict(focus=read_focus()))
+                continue
+            stamp = None
+            if isinstance(cmd, dict) and set(cmd) == {"key", "stamp"}:
+                stamp, cmd = cmd["stamp"], cmd["key"]
+                if not isinstance(stamp, str) or not re.fullmatch("[0-9a-f]{64}", stamp):
+                    raise ValueError("Invalid focus identity")
+                if cmd not in GUEST_KEYS and not cmd.startswith(("write ", "text ", "key ")):
+                    raise ValueError("Unexpected focus-bound key")
             if isinstance(cmd, str) and cmd.startswith("inspect "):
                 _, x, y = cmd.split()
                 target = inspect_target(x, y)
@@ -542,7 +672,12 @@ def interact(task, env, snap, execute):
             if isinstance(cmd, str) and cmd.startswith("ask "):
                 if simulator is None or not cmd[4:].strip() or len(cmd) > 4100:
                     raise ValueError("Unexpected simulator question")
-                answer = simulator.respond(cmd[4:])
+                global simulating
+                simulating = True
+                try:
+                    answer = simulator.respond(cmd[4:])
+                finally:
+                    simulating = False
                 reply(dict(answer=answer, frame=snap()))
                 continue
             if cmd == "grade":
@@ -556,7 +691,10 @@ def interact(task, env, snap, execute):
                 break
             if cmd != "screen":
                 print("GUI", cmd.split()[0], file=sys.stderr, flush=True)
-                code = send_action(cmd, execute)
+                code = send_action(cmd, execute, stamp)
+                if code is None:
+                    reply(dict(changed=True))
+                    continue
                 env.action_history.append(code)
                 time.sleep(0.4)
             reply(dict(frame=snap()))
@@ -659,9 +797,26 @@ def navigation_target(xml, x, y):
     return hits[0] if len(hits) == 1 else None
 
 
-def send_action(cmd, execute):
+def focus_source():
+    return Path(__file__).with_name("osworld-focus.py").read_text()
+
+
+def send_action(cmd, execute, stamp=None):
     code = action(cmd)
     prefix = "import pyautogui as g\n"
+    if stamp:
+        if len(code.encode()) >= 100000:
+            return None
+        guarded = (
+            focus_source()
+            + f"""
+focus = read()
+if focus and focus['stamp'] == {stamp!r}:
+    {code}
+    print("sent")
+"""
+        )
+        return code if execute(prefix + guarded).strip() == "sent" else None
     if len(code.encode()) < 100000:
         execute(prefix + code)
         return code
@@ -688,6 +843,11 @@ def paste(value):
         f"input={value},stdout=subprocess.DEVNULL,"
         "stderr=subprocess.DEVNULL,check=True,timeout=5); g.hotkey('ctrl','v')"
     )
+
+
+def x11_keys(cmd):
+    # X11 calls Super_L "winleft". PyAutoGUI silently ignores "super".
+    return ["winleft"] if cmd == "super" else cmd.split("+")
 
 
 def action(cmd):
@@ -727,7 +887,7 @@ def action(cmd):
             return paste("b'<'")
         return f"g.press({cmd[-1]!r})"
     if cmd in GUEST_KEYS:
-        return f"g.hotkey(*{cmd.split('+')!r})"
+        return f"g.hotkey(*{x11_keys(cmd)!r})"
     op, *pts = cmd.split()
     coords = list(map(int, pts))
     if len(coords) != (4 if op == "drag" else 2) or any(
@@ -763,17 +923,36 @@ def stream_desktop(controller, stop, frame_requests):
                 with contextlib.suppress(queue.Empty):
                     frame_requests.get_nowait().put(frame)
             elif event and event["type"] == "stream_error":
-                raise RuntimeError("Desktop stream lost")
+                raise RuntimeError(f"Desktop stream lost: {str(event.get('error'))[:180]}")
 
 
 @contextlib.contextmanager
 def watch_controller():
     """Interrupt blocked setup when the SSH controller closes its input pipe."""
     done = threading.Event()
-    poll = select.poll()
-    poll.register(sys.stdin.fileno(), select.POLLHUP | getattr(select, "POLLRDHUP", 0))
+    fd = sys.stdin.fileno()
 
     def watch():
+        # Darwin poll can miss a closed writer with unread data. Observe
+        # EOF without consuming messages reserved for the controller.
+        if sys.platform == "darwin":
+            with contextlib.closing(select.kqueue()) as queue_fd:
+                changes = [
+                    select.kevent(
+                        fd,
+                        filter=select.KQ_FILTER_READ,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                    )
+                ]
+                while not done.is_set():
+                    events = queue_fd.control(changes, 1, 0.25)
+                    changes = []
+                    if any(e.flags & select.KQ_EV_EOF for e in events) and not done.is_set():
+                        os.kill(os.getpid(), signal.SIGINT)
+                        return
+            return
+        poll = select.poll()
+        poll.register(fd, select.POLLHUP | getattr(select, "POLLRDHUP", 0))
         while not done.is_set():
             if poll.poll(250) and not done.is_set():
                 os.kill(os.getpid(), signal.SIGINT)
