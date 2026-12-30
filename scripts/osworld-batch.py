@@ -97,6 +97,8 @@ def main():
             "--launcher",
             out / "build/launcher",
         ]
+        if args.skydive_only:
+            cmd.extend(["--seconds", "1800"])
         if args.live and ids != ["050"]:
             cmd.extend(["--live", args.live.resolve(strict=True)])
             if args.record_video:

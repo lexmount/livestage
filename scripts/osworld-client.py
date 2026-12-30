@@ -96,6 +96,13 @@ def guest_pixels(cmd):
     return " ".join([match[1], *pixels])
 
 
+def panel_budget(seconds, elapsed, steps, offset):
+    if seconds == 1800:
+        used = sum(cmd != "screen" for _, cmd, _ in steps)
+        return max(0, seconds - elapsed), max(0, 500 - used)
+    return 605, max(0, 200 - (len(steps) - offset))
+
+
 def panel(live=False):
     template = (here / "desktop/remote.html").read_text()
     events = (
@@ -272,7 +279,26 @@ async def run(a, uid, gate, prepare, released):
 
     pilot = getattr(a, "pilot", None)
     plan = json.loads(a.plan.read_bytes())
-    if not os.getenv("OPENAI_API_KEY"):
+    shared = a.product == "skydive" and getattr(a, "seconds", 600) == 1800
+    rules = None
+    if shared:
+        manifest = json.loads((here.parent / "docs/next-run.json").read_bytes())
+        b = manifest["benchmarks"]["osworld-v21"]
+        if (
+            a.seconds != b["seconds_per_task"]
+            or b["inputs_per_task"] != 500
+            or bool(a.live) == (uid in b["no_live_capture"])
+        ):
+            raise ValueError("Unexpected desktop budget or display policy")
+        rules = dict(
+            task_seconds=a.seconds,
+            task_inputs=500,
+            network="online" if uid in b["online"] else "offline",
+            routes={role: manifest["routes"][role] for role in ("simulator", "judge")},
+        )
+        if not os.getenv("DEEPSEEK_API_KEY"):
+            raise RuntimeError("Set DEEPSEEK_API_KEY for the shared evaluation protocol")
+    elif not os.getenv("OPENAI_API_KEY"):
         raise RuntimeError("Set OPENAI_API_KEY for the OSWorld evaluator")
     trial = next(t for t in plan["trials"] if t["id"] == uid and t["product"] == a.product)
     if not (uid.isascii() and uid.isdigit() and len(uid) == 3):
@@ -324,6 +350,8 @@ async def run(a, uid, gate, prepare, released):
         env.update(flags)
         env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
     else:
+        if shared:
+            flags["LEX_NETWORK"] = rules["network"]
         assignments = " ".join(f"{k}={v}" for k, v in flags.items())
         command = [
             "ssh",
@@ -360,10 +388,12 @@ async def run(a, uid, gate, prepare, released):
             if "model_request" not in response:
                 return response
             request = response["model_request"]
-            if pilot:
+            if pilot or shared:
                 from livestage.lex_pilot import backend
 
-                answer = await asyncio.to_thread(backend, request)
+                answer = await asyncio.to_thread(
+                    backend, request, routes=rules["routes"] if shared else None
+                )
             else:
                 answer = await asyncio.to_thread(judge, a, request)
             print(uid, "official model", request["kind"], flush=True)
@@ -417,25 +447,31 @@ async def run(a, uid, gate, prepare, released):
                     if a.live
                     else contextlib.nullcontext()
                 )
-                async with capture:
-                    start = time.monotonic()
-                    status = await drive(
-                        first,
-                        feed,
-                        rpc,
-                        work,
-                        steps,
-                        offset,
-                        total,
-                        observations,
-                        approvals,
-                        decisions,
-                        a.tokens,
-                        uid,
-                        bool(a.live),
-                        a.seconds,
-                        **({"pilot": pilot} if pilot else {}),
-                    )
+                # The VM launcher already inherited the host environment.
+                # Only the single-guest pilot process uses a private home.
+                from livestage.lex_pilot import guest_home
+
+                home = guest_home(work) if pilot else contextlib.nullcontext()
+                with home:
+                    async with capture:
+                        start = time.monotonic()
+                        status = await drive(
+                            first,
+                            feed,
+                            rpc,
+                            work,
+                            steps,
+                            offset,
+                            total,
+                            observations,
+                            approvals,
+                            decisions,
+                            a.tokens,
+                            uid,
+                            bool(a.live),
+                            a.seconds,
+                            **({"pilot": pilot} if pilot else {}),
+                        )
                     return status, time.monotonic() - start
             failure = []
             async with async_playwright() as pw:
@@ -460,7 +496,10 @@ async def run(a, uid, gate, prepare, released):
                             or page.context.pages != [page]
                         ):
                             raise ValueError("Left page")
-                        if time.monotonic() >= deadline or len(steps) - offset >= 200:
+                        if (
+                            time.monotonic() >= deadline
+                            or not panel_budget(a.seconds, total, steps, offset)[1]
+                        ):
                             return None
                         cmd = guest_pixels(cmd)
                         if modifiers and cmd.split()[0] in {
@@ -532,7 +571,8 @@ async def run(a, uid, gate, prepare, released):
                 try:
                     async with capture:
                         start = time.monotonic()
-                        deadline = start + 605
+                        limit = panel_budget(a.seconds, total, steps, offset)[0]
+                        deadline = start + limit
                         if sky:
                             if launch("remote") != "submitted":
                                 raise RuntimeError("Not submitted")
@@ -541,12 +581,15 @@ async def run(a, uid, gate, prepare, released):
                                 end = SessionEnd()
                                 stopped = False
                                 observed = None
-                                for tick in range(605):
+                                for tick in range(int(limit) + 1):
                                     if failure:
                                         raise failure[0]
                                     if await page.evaluate("window.done"):
                                         break
-                                    if len(steps) - offset >= 200 or time.monotonic() > deadline:
+                                    if (
+                                        not panel_budget(a.seconds, total, steps, offset)[1]
+                                        or time.monotonic() > deadline
+                                    ):
                                         break
                                     if tick % 5 == 0:
                                         try:
@@ -584,7 +627,7 @@ async def run(a, uid, gate, prepare, released):
                                     status = "finish"
                                 elif stopped:
                                     status = "stopped"
-                                elif len(steps) - offset >= 200:
+                                elif not panel_budget(a.seconds, total, steps, offset)[1]:
                                     status = "step_limit"
                                 else:
                                     status = "timeout"
@@ -673,6 +716,15 @@ async def run(a, uid, gate, prepare, released):
 
         while True:
             started = time.time()
+            if shared:
+                left, inputs = panel_budget(a.seconds, total, steps, len(steps))
+                if not left or not inputs:
+                    status = "timeout" if not left else "step_limit"
+                    score = await rpc("grade")
+                    if "score" in score:
+                        break
+                    first = score
+                    continue
             offset = len(steps)
             status, elapsed = await run_phase(first)
             (work / "steps.json").write_text(json.dumps(steps))
@@ -705,6 +757,8 @@ async def run(a, uid, gate, prepare, released):
             release=plan["release"],
             trace=work.name,
         )
+        if shared:
+            result.update(rules)
         if a.live:
             result["recordings"] = recordings
             if not sky:
@@ -714,8 +768,8 @@ async def run(a, uid, gate, prepare, released):
             if a.official:
                 result["decision_policy"] = "brain-deadline"
                 result["interface"] = DIRECT_INTERFACE
-                if a.seconds == 3600:
-                    result.update(task_seconds=3600, task_turns=500)
+                if pilot or a.seconds == 3600:
+                    result.update(task_seconds=a.seconds, task_turns=500)
                 else:
                     result["phase_seconds"] = a.seconds
                 result["execution_host"] = "local" if a.host == "local" else "ssh"
@@ -828,7 +882,13 @@ if __name__ == "__main__":
     ):
         raise ValueError("Use the official endpoint or a local credential relay")
     for name in tuple(os.environ):
-        if name not in {"OPENAI_API_KEY", "OPENAI_BASE_URL", "LIVESTAGE_FOREGROUND", "HOME"}:
+        if name not in {
+            "OPENAI_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "OPENAI_BASE_URL",
+            "LIVESTAGE_FOREGROUND",
+            "HOME",
+        }:
             del os.environ[name]
     os.environ["PATH"] = os.defpath
     parser = argparse.ArgumentParser()
@@ -851,8 +911,11 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.record_video and (not args.live or "050" in args.ids):
         parser.error("Video requires a recording-eligible live task")
-    if not args.official and (not args.launcher or args.seconds != 600):
-        parser.error("The panel requires a launcher and a 600-second budget")
+    if not args.official and (
+        not args.launcher
+        or args.seconds not in ((600, 1800) if args.product == "skydive" else (600,))
+    ):
+        parser.error("Unsupported panel budget or missing launcher")
     if args.tokens and not args.official:
         parser.error("--tokens requires --official")
     if args.official and not args.tokens:

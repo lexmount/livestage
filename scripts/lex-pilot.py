@@ -58,6 +58,27 @@ def connection(provider):
     return url, os.environ["TOKEN_VA_API_KEY"]
 
 
+def open_stream(stack, client, url, body, key, record):
+    import httpx
+
+    for attempt in range(3):
+        try:
+            response = stack.enter_context(
+                client.stream("POST", url, json=body, headers={"Authorization": "Bearer " + key})
+            )
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            if attempt == 2:
+                raise
+            reason = type(exc).__name__
+        else:
+            if response.status_code not in {500, 502, 503, 504} or attempt == 2:
+                return response
+            reason = response.status_code
+            response.close()
+        record.setdefault("retries", []).append(reason)
+        time.sleep(2**attempt)
+
+
 def handler(config, token, client):
     audit = []
 
@@ -105,21 +126,7 @@ def handler(config, token, client):
             data = bytearray()
             try:
                 with ExitStack() as stack:
-                    for attempt in range(3):
-                        response = stack.enter_context(
-                            client.stream(
-                                "POST",
-                                url + "/" + api,
-                                json=body,
-                                headers={"Authorization": "Bearer " + key},
-                            )
-                        )
-                        if response.status_code not in {500, 502, 503, 504} or attempt == 2:
-                            break
-                        # A failure before any delta is safe to retry on the same route.
-                        record.setdefault("retries", []).append(response.status_code)
-                        response.close()
-                        time.sleep(2**attempt)
+                    response = open_stream(stack, client, url + "/" + api, body, key, record)
                     record["status"] = response.status_code
                     self.send_response(response.status_code)
                     self.send_header(
@@ -179,7 +186,7 @@ def worker(args, config):
     )
     config["assets_sha256"] = digest(checkout.parent / "asset-hashes.json")
     if (
-        config["budget"]["seconds_per_task"] != 3600
+        config["budget"]["seconds_per_task"] != 1800
         or config["budget"]["freefall_max_tokens"] != 4096
         or config["budget"]["freefall_turns"] != 500
     ):
@@ -207,10 +214,10 @@ def worker(args, config):
             checkout=checkout,
             output=out,
             plan=plan,
-            live="/usr/bin/ffmpeg",
+            live="/usr/bin/ffmpeg" if config["live"] else None,
             record_video=False,
             tokens=4096,
-            seconds=3600,
+            seconds=config["budget"]["seconds_per_task"],
         )
         if asyncio.run(client.pipeline([args.task], lambda *job: client.run(opts, *job))):
             raise RuntimeError("Interrupted trial")
@@ -254,7 +261,7 @@ def main():
         port = server.server_port
         command = (
             "set -eu; umask 077; cd acttempo/osworld-v21/direct-pilot/lex040; "
-            "env -i HOME=$HOME PATH=/usr/bin:/bin env/bin/python -I runner/scripts/lex-pilot.py "
+            "env -i HOME=$HOME PATH=/usr/bin:/bin env/bin/python -I runner-desktop/scripts/lex-pilot.py "
             f"{args.candidate} {args.task} --port {port}"
         )
         if args.official_openai:

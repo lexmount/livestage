@@ -78,7 +78,11 @@ if [[ "$runs" != runs && "$*" != "050" ]]; then
   ffmpeg=$(command -v "${OSWORLD_FFMPEG:-ffmpeg}") || { echo "Install FFmpeg" >&2; exit 2; }
   "$ffmpeg" -hide_banner -encoders 2>/dev/null | grep ' libx264 ' >/dev/null
 fi
-: "${OPENAI_API_KEY:?Set OPENAI_API_KEY for the evaluator and Freefall}"
+if [[ "$runs" == skydive-live ]]; then
+  : "${DEEPSEEK_API_KEY:?Set DEEPSEEK_API_KEY for the judge and simulator}"
+else
+  : "${OPENAI_API_KEY:?Set OPENAI_API_KEY for the evaluator and Freefall}"
+fi
 "$worker" -I "$base/scripts/osworld-fetch.py" "$checkout" "$out"
 unset HF_TOKEN
 if [[ ! -x "$out/judge/bin/python" ]]; then uv venv --python 3.13 "$out/judge"; fi

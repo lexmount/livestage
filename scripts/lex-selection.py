@@ -83,13 +83,15 @@ def read_trial(host, location, candidate, uid, *, official_openai=False):
         or result["sha256"] != config["task_sha256"]
         or result["decision_failures"]
         or not 0 <= result["score"] <= 1
-        or not result["recordings"]
+        or (config["live"] and not result.get("recordings"))
+        or result["task_seconds"] != config["budget"]["seconds_per_task"]
         or result["task_turns"] != 500
         or result["actions"] > 500
         or sum(o["turns"] for o in result["observations"]) != result["turns"]
         or any(not 0 < o["kept"] <= o["grabs"] for o in result["observations"])
         or any(
-            clip["sha256"] != result["evidence"].get(clip["file"]) for clip in result["recordings"]
+            clip["sha256"] != result["evidence"].get(clip["file"])
+            for clip in result.get("recordings", [])
         )
     ):
         raise ValueError("Trial does not match this worker and protocol")

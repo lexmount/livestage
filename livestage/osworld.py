@@ -116,6 +116,12 @@ def pending(plan, root, product, ids, *, confirm_guest=False):
             todo.append(uid)
             continue
         result = json.loads(file.read_bytes())
+        if (
+            root.name == "skydive-live"
+            and product == "skydive"
+            and (result.get("task_seconds") != 1800 or result.get("task_inputs") != 500)
+        ):
+            raise ValueError("Use a new output for the shared desktop budget")
         if any(result.get(k) != v for k, v in dict(trials[uid], release=RELEASE).items()):
             raise ValueError(f"Result mismatch for {product} {uid}")
         numeric_score(result["score"])

@@ -3,8 +3,23 @@
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 
 REVISION = "e2644207c196d70f737a4a4260e30a34baefe470"
+
+
+@contextmanager
+def guest_home(directory):
+    """Each isolated guest has its own Freefall process and desktop lock."""
+    previous = os.environ.get("HOME")
+    try:
+        os.environ["HOME"] = str(directory)
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = previous
 
 
 def digest(path):
@@ -15,7 +30,12 @@ def digest(path):
 def protocol(root, candidate, uid, *, official_openai=False):
     plan = json.loads((root / "docs/next-run.json").read_bytes())
     budget = plan["benchmarks"]["osworld-v21"]
-    if uid not in budget["selection"] or plan["upstream"]["revision"] != REVISION:
+    if budget["inputs_per_task"] != 500:
+        raise ValueError("Unsupported desktop input budget")
+    full = candidate == plan["methods"]["lex-freefall"]["selected"] and official_openai
+    if (uid not in budget["selection"] and not full) or not (
+        uid in {f"{i:03}" for i in range(1, 109)} and plan["upstream"]["revision"] == REVISION
+    ):
         raise ValueError("Outside the locked pilot")
     method = plan["methods"]["lex-freefall"]
     if official_openai:
@@ -47,6 +67,7 @@ def protocol(root, candidate, uid, *, official_openai=False):
             k: budget[k]
             for k in ("plan_sha256", "seconds_per_task", "freefall_turns", "freefall_max_tokens")
         },
+        live=uid not in budget["no_live_capture"],
         network="online" if uid in budget["online"] else "offline",
         grading="osworld-v2.1-upstream",
         sources={p: digest(root / p) for p in sources},
@@ -76,7 +97,7 @@ def planner(config, endpoint, telemetry):
     return osworld_planner(Flash, telemetry)(route["model"], os.environ["OPENAI_API_KEY"], endpoint)
 
 
-def backend(request):
+def backend(request, *, routes=None):
     import httpx
 
     if request["kind"] == "chat":
@@ -101,12 +122,19 @@ def backend(request):
         or request.get("default_max_tokens")
         or 4096
     )
+    # Hidden reasoning shares the allowance. Check visible output separately.
+    body = {"messages": messages, "max_tokens": max(limit, 4096)}
+    if routes is not None:
+        url = "https://api.deepseek.com/chat/completions"
+        key = os.environ["DEEPSEEK_API_KEY"]
+        body.update(routes[request["role"]])
+    else:
+        url = os.environ["OPENAI_BASE_URL"] + "/" + request["role"]
+        key = os.environ["OPENAI_API_KEY"]
     response = httpx.post(
-        os.environ["OPENAI_BASE_URL"] + "/" + request["role"],
-        headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
-        # DeepSeek charges hidden reasoning to the same output allowance.
-        # Enforce the upstream visible limit independently below.
-        json={"messages": messages, "max_tokens": max(limit, 4096)},
+        url,
+        headers={"Authorization": "Bearer " + key},
+        json=body,
         timeout=240,
     )
     response.raise_for_status()
@@ -138,7 +166,7 @@ def cached(path, config):
         result["protocol"] != config
         or not path.samefile(trace / "result.json")
         or result["evidence"] != evidence(trace)
-        or not result["recordings"]
+        or (config["live"] and not result.get("recordings"))
         or not result["requests"]
         or result["decision_failures"]
     ):

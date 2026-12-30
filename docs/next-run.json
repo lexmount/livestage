@@ -1,5 +1,5 @@
 {
-  "status": "proposed",
+  "status": "running",
   "upstream": {
     "version": "0.4.0",
     "revision": "e2644207c196d70f737a4a4260e30a34baefe470",
@@ -87,10 +87,11 @@
   "benchmarks": {
     "osworld-v21": {
       "tasks": 108,
-      "seconds_per_task": 3600,
+      "seconds_per_task": 1800,
       "no_live_capture": [
         "050"
       ],
+      "inputs_per_task": 500,
       "freefall_turns": 500,
       "lex_freefall": {
         "requirements": true,
@@ -113,9 +114,32 @@
         "095"
       ],
       "online": [
+        "006",
         "009",
+        "011",
+        "014",
+        "016",
+        "017",
+        "023",
+        "027",
+        "032",
         "033",
-        "095"
+        "036",
+        "037",
+        "039",
+        "041",
+        "055",
+        "062",
+        "071",
+        "074",
+        "075",
+        "078",
+        "083",
+        "086",
+        "095",
+        "096",
+        "097",
+        "099"
       ],
       "holdout": "remaining 96",
       "ranking": [
@@ -134,32 +158,53 @@
         "dcd13aac-8c9a-4bff-b182-b5e2045b4d39",
         "4f0d1950-473a-4aa8-b2e1-8bfe4a944e5c",
         "e7480f08-f2f3-486d-a507-63749992b401"
-      ]
+      ],
+      "freefall_turns": 60
     },
     "miniwob": {
       "trials": 260,
-      "seconds_per_task": 60,
+      "seconds_per_task": 65,
       "freefall_turns": 16,
-      "freefall_max_tokens": 600
+      "freefall_max_tokens": 600,
+      "freefall_seconds": 60,
+      "seed": 1,
+      "arms": [
+        "typed",
+        "audio"
+      ]
     },
     "game-bench": {
       "tasks": 50,
       "seed": 1,
       "language": "en",
       "deadline": "game",
-      "freefall_max_tokens": 4096
+      "freefall_max_tokens": 4096,
+      "session_seconds": 14400,
+      "level_seconds": {
+        "1-20": 180,
+        "21-28": 240,
+        "29-40": 300,
+        "41-49": 240,
+        "50": 600
+      }
     },
     "cekura": {
       "trials": 84,
-      "route": "live_provider"
+      "route": "live_provider",
+      "start_wait_seconds": 10,
+      "after_clip_seconds": 6
     },
     "fdb-action": {
       "trials": 498,
-      "route": "live_provider"
+      "route": "live_provider",
+      "start_wait_seconds": 10,
+      "after_clip_seconds": 6
     },
     "fdb-acoustic": {
       "trials": 400,
-      "route": "live_provider"
+      "route": "live_provider",
+      "silence_ms": 250,
+      "observation_after_clip_seconds": 3
     }
   },
   "evidence": {

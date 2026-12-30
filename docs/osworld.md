@@ -103,8 +103,10 @@ traces stay on disk.
 
 Request access to both the [tasks](https://huggingface.co/datasets/xlangai/osworld_v2_tasks)
 and [assets](https://huggingface.co/datasets/xlangai/osworld_v2_assets_gated).
-Set HF_TOKEN and OPENAI_API_KEY in the shell. The controller uses the API for
-Freefall and for tasks that require a model judge or simulated user. Run from
+Set HF_TOKEN and DEEPSEEK_API_KEY for the Skydive comparison. Unset any
+custom OPENAI_BASE_URL. Both desktop agents use DeepSeek Flash for the
+simulated user (high effort) and model judges (low effort). Programmatic
+checks stay with the upstream task. The legacy panel needs OPENAI_API_KEY. Run from
 the LiveStage repository, replacing HOST with the SSH destination.
 
 ```sh
@@ -116,7 +118,9 @@ bash scripts/run-osworld.sh "$root/v21" "$root/v21-web" "$root/private" HOST 052
 bash scripts/run-osworld.sh "$root/v21" "$root/v21-web" "$root/private" HOST
 ```
 
-The default command runs Skydive alone and saves private evidence under
+The default command gives Skydive 1,800 seconds and 500 inputs per task
+across phases. Refreshes do not count as inputs. Use a fresh output
+directory for this protocol. The default command saves private evidence under
 `skydive-live`. Install FFmpeg with libx264 on the Mac. Task 050 uses only
 action snapshots. Review the run with
 `python scripts/osworld-progress.py "$root/private" --skydive-only --review`.

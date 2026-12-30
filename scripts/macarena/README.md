@@ -81,8 +81,10 @@ GPT-6.1 Terra Responses and GPT-6 Luna Decisions at the pinned TLS service.
 ```
 
 Start with the archive task. After verifying the first trial, omit `--ids`
-to resume the three-task pilot. This product accepts only the three IDs
-in `docs/next-run.json`. Each trial has 60 turns and 1,800 seconds.
+to resume the three-task pilot. For the complete inventory, replace the
+`--ids` option and its value with `--all-macpaw`. This schedules all 49
+MacPaw tasks and reuses valid results in the same output directory.
+Each task has 1,800 seconds. Lex-Freefall stops after at most 60 turns.
 
 ## Tested harness configurations
 

@@ -18,6 +18,24 @@ GUEST = runpy.run_path(str(ROOT / "scripts/osworld-guest.py"))
 
 
 class PilotTests(unittest.TestCase):
+    def test_full_desktop_budget_and_inventory(self):
+        from livestage.osworld_direct import remaining_budget
+
+        benchmarks = json.loads((ROOT / "docs/next-run.json").read_bytes())["benchmarks"]
+        configs = [protocol(ROOT, "A", f"{i:03}", official_openai=True) for i in range(1, 109)]
+        self.assertEqual({c["budget"]["seconds_per_task"] for c in configs}, {1800})
+        self.assertEqual(benchmarks["macarena"]["seconds_per_task"], 1800)
+        self.assertEqual(sum(c["network"] == "online" for c in configs), 26)
+        self.assertEqual([c["task"] for c in configs if not c["live"]], ["050"])
+        for invalid in ("000", "109", "1", "00/"):
+            with self.assertRaises(ValueError):
+                protocol(ROOT, "A", invalid, official_openai=True)
+        for elapsed, left in [(1700, 100), (1801, 0)]:
+            self.assertEqual(
+                remaining_budget(1800, elapsed, [{"turns": 160}], pilot=True), (left, 340)
+            )
+        self.assertEqual(remaining_budget(1800, 1700, []), (1800, 200))
+
     def test_bounded_inventory_and_roles(self):
         data = json.loads((ROOT / "docs/next-run.json").read_bytes())
         self.assertEqual(set(data["methods"]), {"lex-freefall", "glide", "skydive"})
@@ -52,6 +70,42 @@ class PilotTests(unittest.TestCase):
                 ),
                 protocol(ROOT, "B", "013"),
             )
+
+    def test_relay_recovers_before_connection_but_never_replays_read_errors(self):
+        try:
+            import httpx
+        except ImportError:
+            self.skipTest("Requires the pilot HTTP client")
+        from contextlib import ExitStack
+
+        for failure in (httpx.ConnectError("reset"), httpx.ReadError("lost stream")):
+            attempts = []
+
+            def transport(request, attempts=attempts, failure=failure):
+                attempts.append(request.url)
+                if len(attempts) == 1:
+                    raise failure
+                return httpx.Response(200, json={"ok": True})
+
+            with (
+                httpx.Client(transport=httpx.MockTransport(transport)) as client,
+                ExitStack() as stack,
+            ):
+                record = {}
+
+                def send(client=client, stack=stack, record=record):
+                    return CLI["open_stream"](
+                        stack, client, "https://example.invalid/v1/decisions", {}, "fixture", record
+                    )
+
+                if isinstance(failure, httpx.ReadError):
+                    with self.assertRaises(httpx.ReadError):
+                        send()
+                    self.assertEqual(len(attempts), 1)
+                else:
+                    self.assertEqual(send().status_code, 200)
+                    self.assertEqual(record["retries"], ["ConnectError"])
+                    self.assertEqual(attempts, [attempts[0]] * 2)
 
     def test_direct_openai_is_distinct_and_never_changes_deepseek(self):
         direct = protocol(ROOT, "A", "013", official_openai=True)
@@ -142,6 +196,30 @@ class PilotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 cached(index, config)
 
+    def test_shared_panel_uses_the_same_judge_and_simulator(self):
+        import sys
+
+        from livestage.lex_pilot import backend
+
+        routes = protocol(ROOT, "A", "007", official_openai=True)["routes"]
+        client = Mock()
+        client.post.return_value.json.return_value = dict(
+            choices=[dict(finish_reason="stop", message=dict(content="OK"))],
+            usage=dict(completion_tokens=11, completion_tokens_details=dict(reasoning_tokens=10)),
+        )
+        with (
+            patch.dict(sys.modules, httpx=client),
+            patch.dict(os.environ, DEEPSEEK_API_KEY="fixture", clear=True),
+        ):
+            for role, effort in (("judge", "low"), ("simulator", "high")):
+                self.assertEqual(
+                    backend(dict(kind="chat", messages=[], role=role), routes=routes), "OK"
+                )
+                self.assertEqual(
+                    client.post.call_args.args[0], "https://api.deepseek.com/chat/completions"
+                )
+                self.assertEqual(client.post.call_args.kwargs["json"]["reasoning_effort"], effort)
+
     def test_short_model_answers_keep_their_visible_budget(self):
         import sys
 
@@ -186,7 +264,48 @@ class PilotTests(unittest.TestCase):
 
 
 class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
+    def test_guest_lock_only_excludes_the_same_desktop(self):
+        try:
+            from freefall.safety.acting import AgentActing, acting
+        except ImportError:
+            self.skipTest("Requires Freefall 0.4.0")
+        from livestage.lex_pilot import guest_home
+
+        original = Path.home()
+        with tempfile.TemporaryDirectory() as tmp:
+            with guest_home(Path(tmp) / "vm1"), acting():
+                with guest_home(Path(tmp) / "vm2"), acting():
+                    self.assertNotEqual(Path.home(), original)
+                with self.assertRaises(AgentActing), acting():
+                    pass
+        self.assertEqual(Path.home(), original)
+
+    async def test_unknown_return_after_a_prior_send_still_allows_inspection(self):
+        try:
+            from freefall.brain import Brain
+        except ImportError:
+            self.skipTest("Requires Freefall 0.4.0")
+        from dataclasses import replace
+
+        original = Brain._resend_verdict
+
+        def with_previous_send(brain, cmd, v, sends):
+            if v.reason == "the focused element is unknown":
+                return replace(v, reason=v.reason + "; sends again: " + warning)
+            return original(brain, cmd, v, sends)
+
+        with patch.object(Brain, "_resend_verdict", with_previous_send):
+            for warning, recover in [
+                ("a message was already sent in turn 1 of this task", True),
+                ("the same message to the same place was already sent in turn 1", False),
+            ]:
+                with self.subTest(warning=warning):
+                    await self.exercise_return(previous_send=True, recover=recover)
+
     async def test_return_requires_fresh_guest_focus(self):
+        await self.exercise_return()
+
+    async def exercise_return(self, previous_send=False, recover=True):
         try:
             from freefall import __version__
         except ImportError:
@@ -229,6 +348,8 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
             ([None, None, None, field], False, 0),
             ([None, "navigate", None, "navigate", None, field], False, 1),
         ]:
+            if previous_send and fields != [None]:
+                continue
             sent = []
             feed = SimpleNamespace(latest=frame)
             states = iter(fields)
@@ -298,6 +419,8 @@ class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
                     3600,
                     pilot=protocol(ROOT, "A", "013"),
                 )
+                if previous_send and fields == [None]:
+                    self.assertEqual("finished" in active, recover)
                 self.assertEqual(sent, [dict(key="enter", stamp="X")] * (expected + int(changed)))
                 self.assertEqual(sum(step[1] == "enter" for step in steps), expected)
 

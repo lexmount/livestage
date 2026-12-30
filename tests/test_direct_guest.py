@@ -208,6 +208,20 @@ class GuardedDispatch(unittest.TestCase):
 
 
 class SkydiveLaunch(unittest.TestCase):
+    def test_desktop_budget_across_phases_excludes_display_refreshes(self):
+        import runpy
+        from pathlib import Path
+
+        panel = runpy.run_path(
+            str(Path(__file__).resolve().parents[1] / "scripts/osworld-client.py")
+        )
+        budget = panel["panel_budget"]
+        steps = [[0, "click 1 2", ""]] * 498 + [[0, "screen", ""], [0, "ask help", ""]]
+        self.assertEqual(budget(1800, 1725, steps, 499), (75, 1))
+        self.assertEqual(budget(1800, 1810, steps, 499), (0, 1))
+        self.assertEqual(budget(1800, 1725, steps + [[0, "enter", ""]], 499), (75, 0))
+        self.assertEqual(budget(600, 1725, steps, 500), (605, 200))
+
     def test_no_second_agent_or_recording_on_restricted_case(self):
         import runpy
         import tempfile
@@ -227,6 +241,7 @@ class SkydiveLaunch(unittest.TestCase):
 
             def invoke(cmd, **kw):
                 self.assertIn("skydive", cmd)
+                self.assertEqual(cmd[cmd.index("--seconds") + 1], "1800")
                 self.assertNotIn("freefall", cmd)
                 ids = cmd[cmd.index(root / "skydive-live") + 1 : cmd.index("skydive")]
                 saved.update(ids)

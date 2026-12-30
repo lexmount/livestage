@@ -6357,12 +6357,18 @@ def configure_lex_pilot(args):
         or (args.ids is not None and (not set(args.ids) <= set(ids) or not args.ids))
     ):
         raise ValueError("Outside the locked MacArena pilot")
+    if getattr(args, "all_macpaw", False):
+        if args.ids is not None:
+            raise ValueError("Select the full inventory or a pilot subset")
+        ids = [row["id"] for row in macarena.inventory()]
+        if len(set(ids)) != pilot["tasks"] or len(ids) != 49:
+            raise ValueError("Unexpected MacPaw inventory")
     args.ids = args.ids or ids
     for key, value in dict(
         model=macarena.LEX_PLANNER,
         reasoning_effort=macarena.LEX_EFFORT,
         timeout_s=pilot["seconds_per_task"],
-        max_turns=60,
+        max_turns=pilot["freefall_turns"],
         product_revision=REVISION,
         product_name="Lex-Freefall",
     ).items():
@@ -6387,6 +6393,9 @@ def main(argv: list[str] | None = None):
         type=Path,
         default=[],
         help="Additional read-only runtime directory exposed inside the adapter sandbox",
+    )
+    parser.add_argument(
+        "--all-macpaw", action="store_true", help="Run all 49 MacPaw tasks with Lex-Freefall"
     )
     parser.add_argument("--template", default=DEFAULT_TEMPLATE, help="Prepared stopped UTM name")
     parser.add_argument("--ids", nargs="+", help="Optional subset of task UUIDs to run")
@@ -6427,6 +6436,8 @@ def main(argv: list[str] | None = None):
                 print(text, end="")
             return
 
+        if args.all_macpaw and args.product != "lex-freefall":
+            parser.error("--all-macpaw requires --product lex-freefall")
         if args.product == "lex-freefall":
             configure_lex_pilot(args)
             if os.environ.get("TOKEN_VA_BASE_URL", "").rstrip("/") != LEX_API or not os.environ.get(

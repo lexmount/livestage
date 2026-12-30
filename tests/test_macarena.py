@@ -304,6 +304,27 @@ class MacArenaInventoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             configure(Namespace(**{**vars(args), "model": "deepseek-flash"}))
 
+    def test_explicit_macpaw_run_covers_only_the_original_inventory(self):
+        from argparse import Namespace
+
+        configure = _load_runner().configure_lex_pilot
+        args = Namespace(
+            ids=None,
+            all_macpaw=True,
+            model=None,
+            reasoning_effort=None,
+            timeout_s=None,
+            max_turns=None,
+            product_revision=None,
+            product_name=None,
+        )
+        configure(args)
+        self.assertEqual(args.ids, [t["id"] for t in macarena.inventory()])
+        self.assertEqual(len(set(args.ids)), 49)
+        self.assertEqual(args.timeout_s, 1800)
+        with self.assertRaises(ValueError):
+            configure(Namespace(**{**vars(args), "ids": ["unknown"]}))
+
     def test_lex_coordinates_and_multiline_input(self):
         import runpy
 

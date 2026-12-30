@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import time
 
 from .freefall_profile import LUNA, REV, Screens, desktop_revision, settings, terminal_outcome
@@ -82,9 +83,9 @@ async def deliver(send, action):
         raise
 
 
-def remaining_budget(seconds, elapsed, phases):
+def remaining_budget(seconds, elapsed, phases, *, pilot=False):
     """The extended run shares model turns and acting time across all phases."""
-    if seconds == 3600:
+    if pilot or seconds == 3600:
         return max(0, seconds - elapsed), max(0, 500 - sum(p["turns"] for p in phases))
     return seconds, 200
 
@@ -116,8 +117,8 @@ async def drive(
     from freefall.safety.gate import SafetyGate
     from freefall.safety.killswitch import KillSwitch
 
-    extended = seconds == 3600
-    seconds, turns = remaining_budget(seconds, total, observations)
+    extended = bool(pilot) or seconds == 3600
+    seconds, turns = remaining_budget(seconds, total, observations, pilot=bool(pilot))
     if not seconds:
         return "timeout"
     if not turns:
@@ -187,7 +188,17 @@ async def drive(
 
     async def confirm(cmd, v):
         nonlocal unknown_focus
-        unknown_focus = cmd if v.reason == "the focused element is unknown" else None
+        # A previous send can add a second warning to an unfocused Return.
+        # Keep the denial, but allow inspection. An exact duplicate or any
+        # other safety reason still stops execution.
+        unknown_focus = (
+            cmd
+            if re.fullmatch(
+                r"the focused element is unknown(?:; sends again: a message was already sent in turn [0-9]+ of this task)?",
+                v.reason,
+            )
+            else None
+        )
         # Only the blind-click fallback can request independent target verification.
         target = None
         if (
@@ -309,12 +320,19 @@ async def drive(
 
         def _stop_on_refused(self, cmd, why):
             nonlocal focus_retries
-            if pilot and cmd is unknown_focus and why == "press denied" and focus_retries < 2:
+            if (
+                pilot
+                and cmd is unknown_focus
+                and cmd.verb == "press"
+                and why
+                in {"press denied", "not sent again: the user did not confirm a second send"}
+                and focus_retries < 2
+            ):
                 focus_retries += 1
                 self._refused_turn = True
                 self.feedback.append(
                     "Key not sent. Keyboard focus could not be verified. "
-                    "Inspect the screen and choose a visible control instead."
+                    "Inspect the screen. Do not retry a send or bypass a refusal. Continue only with safe independent actions."
                 )
                 return
             super()._stop_on_refused(cmd, why)

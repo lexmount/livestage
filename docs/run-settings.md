@@ -8,11 +8,42 @@ records both configurations of the same participant. The selected planner
 is GPT-6.1 Terra with GPT-6 Luna for Decisions. DeepSeek Flash remains in
 the manifest to reproduce the selection comparison.
 
+## Shared limits for the next comparison
+
+Every method gets the same task revision, starting state, input channel,
+network access, deadline and grader within a benchmark. Start the desktop
+clock when the instruction and first usable frame reach the agent. Count
+planning, model latency, actions and verification across all phases. Exclude
+guest provisioning and grading. Stop at the first applicable limit.
+Keep the first valid result, including zeroes and timeouts.
+
+| Benchmark | Shared time limit and inputs |
+| --- | --- |
+| OSWorld v2.1 | 108 tasks, 30 minutes and 500 inputs per isolated Ubuntu guest. Questions count as inputs. Refreshes do not. Use the same simulator, judge and original programmatic checks. |
+| MacArena | 49 MacPaw tasks, 30 minutes per fresh macOS guest. Report both original and corrected checks. |
+| MiniWoB++ | 65 seconds per episode, seed 1. Report 130 typed and 130 audio trials separately. |
+| Game Bench | English, seed 1, one continuous session of up to 4 hours. Levels 1–20 get 180 seconds each, 29–40 get 300, level 50 gets 600 and all others get 240. |
+| Cekura and Full-Duplex-Bench actions | 84 and 498 clips. Wait up to 10 seconds after the start cue for activity, play the clip at its assigned offset and observe through 6 seconds after playback. |
+| Full-Duplex-Bench audio | 400 clips at original speed plus 3 seconds of observation. Measure stops using 250 ms of continuous silence. |
+
+LiveStage counts individual OSWorld inputs. The [OSWorld paper](https://arxiv.org/abs/2606.29537)
+counts steps and allows multiple tool calls per step in batched runs.
+The [v2.1 guide](https://github.com/xlang-ai/OSWorld-V2/blob/3d778a3c9a34a079316f70df023b166700445792/docs/PUBLIC_EVALUATION_GUIDELINE_v2.1.md#L280-L322)
+shows examples with 200 and 500 steps. The 30-minute deadline belongs
+to this LiveStage comparison.
+
+Methods may choose their model, prompt, memory, self-checks and lower
+internal limits. Count turns and actions separately. A model turn can issue
+several inputs. Do not treat model turns as interchangeable across methods.
+For GUI comparisons, restrict agents to the guest display and input devices.
+Report programmatic access separately. Never use a changed task budget to
+relabel an earlier score.
+
 ## MacArena pilot
 
 Use the three MacPaw task IDs in `benchmarks.macarena.pilot` for archive
 extraction, a Notes checklist and a Contacts entry. Each task gets a fresh
-isolated macOS guest and 1,800 seconds. The 49-task inventory is for input
+isolated macOS guest and 1,800 seconds. Use `--all-macpaw` for the full 49-task run after input
 verification. Its four published harness results keep their original models.
 Build the [Lex-Freefall adapter](../scripts/macarena/README.md#lex-freefall-pilot)
 for the 1920 × 1200 guest. It uses the selected planner and decider, with
@@ -57,13 +88,19 @@ the target changed.
 Each phase starts with a checklist from the same planner. When the planner
 first reports completion and has time and turns left, it gets another turn
 to check the result and correct omissions. Planning and review count toward
-the same 500 turns and 3,600 seconds across phases. The limits remain 500
+the same 500 turns and 1,800 seconds across phases. The limits remain 500
 input receipts and 4,096 output tokens per request. The selection summary counts completed turns
 from the hashed turn log. It also reports planning attempts, including plans
 cancelled before execution. Requests without usage data contribute no tokens
 to the recorded subtotal and are counted separately. A denied key stays
 blocked. Two consecutive focus failures allow replanning. A successful
 input turn resets the count. Luna checks have a 30-second deadline.
+
+The full run uses the selected planner with direct OpenAI access. Run
+`python -I scripts/lex-pilot.py A 002 --host HOST --official-openai`
+with each ID from 001 through 108. Task 050 uses action snapshots only.
+Report the 12 selection tasks separately from the other 96. Earlier
+one-hour trials have a different cache key.
 
 ### Reproduce the pilot
 
@@ -106,7 +143,7 @@ tools and the unit behind each step count.
 Before a full run, verify the task and asset hashes, guest image, instruction
 delivery, application dependencies, simulator, network policy (82 offline and
 26 online) and grader revisions. Check both successful and failed fixtures.
-Verify the one-hour deadline across phases. Count planner turns and delivered
+Verify the 30-minute deadline across phases. Count planner turns and delivered
 actions separately. A turn can contain several actions. Freefall should run
 on the Ubuntu host with direct guest input. Check live display delivery on
 both products, except task 050. Record the Skydive build. A pass on a fixture
