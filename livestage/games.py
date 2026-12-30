@@ -24,7 +24,7 @@ PAIRED = "game-bench-2"
 COMMIT = "41527ffbd3991bb4e8936b626d0ff83b599c741d"
 RESULTS = f"https://github.com/waple0820/skydive-game-bench/tree/{COMMIT}/results"
 LABELS = {"skydive": "Skydive", "freefall": "Freefall", "glide": "Glide"}
-REVISION = "ver_6ae7cf61dd534c2e8d6b52e01330c273"
+REVISION = "ver_36278e59323f4bf8b3e7ad676ec7a763"
 RULES = "93c02aa7d1a62e77f7f8d765b0a6f10a1df6e1f12644d06f61c13fa725c362e8"
 SHOWN = 65  # The page continues with 15 3D games. LiveStage scores the first 50.
 
