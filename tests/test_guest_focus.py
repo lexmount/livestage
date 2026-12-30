@@ -1,0 +1,51 @@
+import io
+import json
+import runpy
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+SCRIPTS = Path(__file__).parents[1] / "scripts"
+GUEST = runpy.run_path(str(SCRIPTS / "osworld-guest.py"))
+
+
+class FocusTests(unittest.TestCase):
+    def test_calc_editor_and_ambiguous_focus(self):
+        choose = runpy.run_path(str(SCRIPTS / "osworld-focus.py"))["choose"]
+        editor, sheet = ("paragraph",), ("sheet",)
+        self.assertEqual(choose([sheet, editor]), editor)
+        self.assertEqual(choose([sheet]), sheet)
+        for hits in [[], [editor, editor], [sheet, ("text",)]]:
+            self.assertIsNone(choose(hits))
+
+    def test_recheck_before_posting_enter(self):
+        interact = GUEST["interact"]
+        task = SimpleNamespace(id="001", instruction="Search")
+        stamp = "a" * 64
+        for second, expected in [({"stamp": stamp}, 1), ({"stamp": "b" * 64}, 0), (None, 0)]:
+            with self.subTest(second=second):
+                gui = Mock()
+                replies = []
+                env = SimpleNamespace(action_history=[], evaluate=lambda: 0)
+                messages = ["focus", dict(key="enter", stamp=stamp), "grade"]
+                source = io.StringIO("".join(json.dumps(v) + "\n" for v in messages))
+                states = iter([{"stamp": stamp}, second])
+
+                def execute(code, states=states):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        exec(code, {"read": lambda: next(states), "json": json})
+                    return out.getvalue()
+
+                with (
+                    patch("sys.stdin", source),
+                    patch("time.sleep"),
+                    patch.dict("sys.modules", pyautogui=gui),
+                    patch.dict(interact.__globals__, reply=replies.append, focus_source=lambda: ""),
+                ):
+                    interact(task, env, lambda: "image", execute)
+                self.assertEqual(len(gui.mock_calls), expected)
+                self.assertEqual(replies[-1]["actions"], expected)
+                self.assertEqual(replies[1]["focus"]["stamp"], stamp)

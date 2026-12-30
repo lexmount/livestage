@@ -22,6 +22,7 @@ def protocol(root, candidate, uid):
         "scripts/osworld-client.py",
         "scripts/osworld-host.sh",
         "scripts/osworld-guest.py",
+        "scripts/osworld-focus.py",
         "scripts/lex-pilot.py",
         "livestage/osworld_live.py",
         "livestage/osworld_direct.py",

@@ -138,6 +138,79 @@ class PilotTests(unittest.TestCase):
 
 
 class PilotWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_return_requires_fresh_guest_focus(self):
+        try:
+            from freefall import __version__
+        except ImportError:
+            self.skipTest("Requires Freefall 0.4.0")
+        if __version__ != "0.4.0":
+            self.skipTest("Requires Freefall 0.4.0")
+        from freefall.decide.base import Answer
+        from freefall.providers.openai_responses import OpenAIResponses, StreamTiming
+        from PIL import Image
+
+        from livestage.osworld_direct import drive
+
+        buf = io.BytesIO()
+        Image.new("RGB", (1920, 1080), "white").save(buf, "JPEG")
+        frame = base64.b64encode(buf.getvalue()).decode()
+        field = dict(
+            app="Google Chrome", element=dict(role="AXTextField", title="Search"), stamp="X"
+        )
+
+        async def decide(self, questions, **kw):
+            return [
+                Answer(q.name, q.kind, probability=float(q.name == "step_done"), score=0)
+                for q in questions
+            ]
+
+        for focus, changed, expected in [(None, False, 0), (field, True, 0), (field, False, 1)]:
+            sent = []
+            replies = iter(["press return\n", 'done "Finished"\n'])
+
+            async def stream(self, messages, *, images, replies=replies, **kw):
+                self.timing = StreamTiming()
+                self.timing.output_tokens = 1
+                yield next(replies, 'done "Finished"\n')
+
+            async def rpc(action, focus=focus, sent=sent, changed=changed):
+                if action == "focus":
+                    return dict(focus=focus)
+                sent.append(action)
+                return dict(changed=True) if changed else dict(frame=frame)
+
+            with (
+                self.subTest(focus=focus, changed=changed),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.dict(os.environ, {"OPENAI_API_KEY": "fixture", "HOME": tmp}),
+                patch.object(OpenAIResponses, "stream", stream),
+                patch("freefall.decide.openai_decisions.OpenAIDecisions.decide", decide),
+            ):
+                steps = []
+                await drive(
+                    dict(
+                        frame=frame,
+                        instruction="Run the search in the search field.",
+                        keyboard=["enter"],
+                    ),
+                    SimpleNamespace(latest=frame),
+                    rpc,
+                    Path(tmp),
+                    steps,
+                    0,
+                    0,
+                    [],
+                    [],
+                    Mock(),
+                    4096,
+                    "fixture",
+                    True,
+                    3600,
+                    pilot=protocol(ROOT, "A", "013"),
+                )
+                self.assertEqual(sent, [dict(key="enter", stamp="X")] if focus else [])
+                self.assertEqual(len(steps), expected)
+
     async def test_queue_zoom_notes_empty_turn_and_acknowledged_click(self):
         try:
             from freefall import __version__

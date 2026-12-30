@@ -157,9 +157,11 @@ async def drive(
     screens.stats["turns"] = 0
     observations.append(screens.stats)
 
-    async def send(action):
+    async def send(action, stamp=None):
         nonlocal latest, count
-        response = await rpc(action)
+        response = await rpc(action if stamp is None else dict(key=action, stamp=stamp))
+        if response.get("changed"):
+            return False
         latest = response["frame"]
         frame = base64.b64decode(latest, validate=True)
         (work / f"{len(steps):03}.jpg").write_bytes(frame)
@@ -245,7 +247,10 @@ async def drive(
                 res.error = UNMAPPED_KEY
             else:
                 try:
-                    await deliver(send, action)
+                    stamp = (cmd.args.get("expect_focus") or {}).get("stamp")
+                    if await deliver(lambda key: send(key, stamp), action) is False:
+                        res.error = "Guest keyboard focus changed. Inspect the current window."
+                        res.injected = False
                 except Exception as exc:
                     failure.append(exc)
                     raise
@@ -256,6 +261,20 @@ async def drive(
 
     class TaskBrain(osworld_brain(Brain)):
         focus_retries = 0
+
+        async def read_focus_now(self):
+            if not pilot:
+                return None
+            self._read_raw = None
+            focus = (await deliver(rpc, "focus"))["focus"]
+            with (work / "focus.jsonl").open("a") as log:
+                role = focus["element"]["role"] if focus else None
+                print(json.dumps([len(steps), role]), file=log)
+            if not focus:
+                return None
+            # Freefall carries the read through confirmation and command copies.
+            self._read_raw = {"role": role, "stamp": focus["stamp"]}
+            return focus["element"], focus["app"]
 
         def _stop_on_refused(self, cmd, why):
             if pilot and cmd is unknown_focus and why == "press denied" and self.focus_retries < 2:

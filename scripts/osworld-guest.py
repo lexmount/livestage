@@ -568,9 +568,26 @@ def interact(task, env, snap, execute):
                 print("Target unavailable", type(exc).__name__, file=sys.stderr, flush=True)
                 return None
 
+        def read_focus():
+            try:
+                return json.loads(execute(focus_source() + "\nprint(json.dumps(read()))"))
+            except Exception as exc:
+                print("Focus unavailable", type(exc).__name__, file=sys.stderr, flush=True)
+                return None
+
         checked = None
         for line in sys.stdin:
             cmd = json.loads(line)
+            if cmd == "focus":
+                reply(dict(focus=read_focus()))
+                continue
+            stamp = None
+            if isinstance(cmd, dict) and set(cmd) == {"key", "stamp"}:
+                stamp, cmd = cmd["stamp"], cmd["key"]
+                if not isinstance(stamp, str) or not re.fullmatch("[0-9a-f]{64}", stamp):
+                    raise ValueError("Invalid focus identity")
+                if cmd not in GUEST_KEYS and not cmd.startswith(("write ", "text ", "key ")):
+                    raise ValueError("Unexpected focus-bound key")
             if isinstance(cmd, str) and cmd.startswith("inspect "):
                 _, x, y = cmd.split()
                 target = inspect_target(x, y)
@@ -604,7 +621,10 @@ def interact(task, env, snap, execute):
                 break
             if cmd != "screen":
                 print("GUI", cmd.split()[0], file=sys.stderr, flush=True)
-                code = send_action(cmd, execute)
+                code = send_action(cmd, execute, stamp)
+                if code is None:
+                    reply(dict(changed=True))
+                    continue
                 env.action_history.append(code)
                 time.sleep(0.4)
             reply(dict(frame=snap()))
@@ -707,9 +727,23 @@ def navigation_target(xml, x, y):
     return hits[0] if len(hits) == 1 else None
 
 
-def send_action(cmd, execute):
+def focus_source():
+    return Path(__file__).with_name("osworld-focus.py").read_text()
+
+
+def send_action(cmd, execute, stamp=None):
     code = action(cmd)
     prefix = "import pyautogui as g\n"
+    if stamp:
+        if len(code.encode()) >= 100000:
+            return None
+        guarded = focus_source() + f"""
+focus = read()
+if focus and focus['stamp'] == {stamp!r}:
+    {code}
+    print("sent")
+"""
+        return code if execute(prefix + guarded).strip() == "sent" else None
     if len(code.encode()) < 100000:
         execute(prefix + code)
         return code
