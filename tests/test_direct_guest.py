@@ -208,6 +208,20 @@ class GuardedDispatch(unittest.TestCase):
 
 
 class SkydiveLaunch(unittest.TestCase):
+    def test_desktop_budget_across_phases_excludes_display_refreshes(self):
+        import runpy
+        from pathlib import Path
+
+        panel = runpy.run_path(
+            str(Path(__file__).resolve().parents[1] / "scripts/osworld-client.py")
+        )
+        budget = panel["panel_budget"]
+        steps = [[0, "click 1 2", ""]] * 498 + [[0, "screen", ""], [0, "ask help", ""]]
+        self.assertEqual(budget(1800, 1725, steps, 499), (75, 1))
+        self.assertEqual(budget(1800, 1810, steps, 499), (0, 1))
+        self.assertEqual(budget(1800, 1725, steps + [[0, "enter", ""]], 499), (75, 0))
+        self.assertEqual(budget(600, 1725, steps, 500), (605, 200))
+
     def test_no_second_agent_or_recording_on_restricted_case(self):
         import runpy
         import tempfile
@@ -227,6 +241,7 @@ class SkydiveLaunch(unittest.TestCase):
 
             def invoke(cmd, **kw):
                 self.assertIn("skydive", cmd)
+                self.assertEqual(cmd[cmd.index("--seconds") + 1], "1800")
                 self.assertNotIn("freefall", cmd)
                 ids = cmd[cmd.index(root / "skydive-live") + 1 : cmd.index("skydive")]
                 saved.update(ids)
@@ -268,6 +283,10 @@ class GuestSetup(unittest.TestCase):
         )["clean_browser_launch"]
         args = ["google-chrome", "--remote-debugging-port=1337"]
         self.assertEqual(clean(args), [*args, "--hide-crash-restore-bubble"])
+        self.assertEqual(
+            clean(args, accessible=True),
+            [*args, "--hide-crash-restore-bubble", "--force-renderer-accessibility"],
+        )
         self.assertEqual(len(args), 2)
         self.assertEqual(clean(["socat", "tcp:localhost:1337"]), ["socat", "tcp:localhost:1337"])
 
@@ -298,13 +317,22 @@ class DesktopControls(unittest.TestCase):
         action = runpy.run_path(
             str(Path(__file__).resolve().parents[1] / "scripts/osworld-guest.py")
         )["action"]
-        for delta in (-50, 21, 78):
+        for delta in (-200, -166, -50, -12, -1, 1, 12, 21, 78, 101, 125, 199, 200):
             result = Obj(command=Obj(verb="scroll"), events=[Obj(x=400, y=360, dx=0, dy=delta)])
             gui = Mock()
             exec(action(wire(result, [], [])), {"g": gui})
             parts = [x.args[0] for x in gui.scroll.call_args_list]
-            self.assertEqual(sum(parts), delta)
+            self.assertLessEqual(abs(sum(parts) * 120 - delta * 40 * 1.5), 60)
+            self.assertGreater(sum(parts) * delta, 0)
             self.assertLessEqual(max(map(abs, parts)), 20)
+        for dx, dy in ((201, -1000), (-600, 500)):
+            result = Obj(command=Obj(verb="scroll"), events=[Obj(x=400, y=360, dx=dx, dy=dy)])
+            gui = Mock()
+            exec(action(wire(result, [], [])), {"g": gui})
+            for method, delta in ((gui.hscroll, -dx), (gui.scroll, dy)):
+                parts = [call.args[0] for call in method.call_args_list]
+                self.assertEqual(sum(parts), 100 if delta > 0 else -100)
+                self.assertLessEqual(max(map(abs, parts)), 20)
         with self.assertRaises(ValueError):
             action("wheel-lines 100 100 0 1000000")
 
@@ -328,3 +356,14 @@ class DesktopControls(unittest.TestCase):
         ]:
             self.assertIsNone(target(xml.replace('name="Home"', link), 120, 150))
         self.assertIsNone(target(xml, 489, 719))
+
+
+class TaskBudget(unittest.TestCase):
+    def test_model_turns_are_shared_across_phases_not_counted_as_clicks(self):
+        from livestage.osworld_direct import remaining_budget
+
+        phases = [{"turns": 110, "actions": 321}, {"turns": 42, "actions": 90}]
+        self.assertEqual(remaining_budget(3600, 799, phases), (2801, 348))
+        self.assertEqual(remaining_budget(3600, 3601, phases), (0, 348))
+        self.assertEqual(remaining_budget(3600, 3, [{"turns": 500}]), (3597, 0))
+        self.assertEqual(remaining_budget(600, 510, phases), (600, 200))

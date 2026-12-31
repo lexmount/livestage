@@ -103,8 +103,10 @@ traces stay on disk.
 
 Request access to both the [tasks](https://huggingface.co/datasets/xlangai/osworld_v2_tasks)
 and [assets](https://huggingface.co/datasets/xlangai/osworld_v2_assets_gated).
-Set HF_TOKEN and OPENAI_API_KEY in the shell. The controller uses the API for
-Freefall and for tasks that require a model judge or simulated user. Run from
+Set HF_TOKEN and DEEPSEEK_API_KEY for the Skydive comparison. Unset any
+custom OPENAI_BASE_URL. Both desktop agents use DeepSeek Flash for the
+simulated user (high effort) and model judges (low effort). Programmatic
+checks stay with the upstream task. The legacy panel needs OPENAI_API_KEY. Run from
 the LiveStage repository, replacing HOST with the SSH destination.
 
 ```sh
@@ -116,7 +118,9 @@ bash scripts/run-osworld.sh "$root/v21" "$root/v21-web" "$root/private" HOST 052
 bash scripts/run-osworld.sh "$root/v21" "$root/v21-web" "$root/private" HOST
 ```
 
-The default command runs Skydive alone and saves private evidence under
+The default command gives Skydive 1,800 seconds and 500 inputs per task
+across phases. Refreshes do not count as inputs. Use a fresh output
+directory for this protocol. The default command saves private evidence under
 `skydive-live`. Install FFmpeg with libx264 on the Mac. Task 050 uses only
 action snapshots. Review the run with
 `python scripts/osworld-progress.py "$root/private" --skydive-only --review`.
@@ -132,13 +136,13 @@ on the Mac. Use the same setup and environment variables as above. Set
 `OSWORLD_FFMPEG` if the executable is outside PATH. Supply task IDs explicitly.
 
 ```sh
-OSWORLD_LEGACY_PANEL=1 OSWORLD_LIVE=1 bash scripts/run-osworld.sh "$root/v21" "$root/v21-web" "$root/private" HOST 044 020 051
+OSWORLD_RECORD_VIDEO=1 OSWORLD_LEGACY_PANEL=1 OSWORLD_LIVE=1 bash scripts/run-osworld.sh "$root/v21" "$root/v21-web" "$root/private" HOST 044 020 051
 open "$root/private/comparison.html"
 ```
 
 The VM sends JPEG frames through OSWorld's WebSocket at a target of 10 fps.
 SSH carries the frames and command replies. Screen updates continue while the
-agent waits. The recorder encodes the displayed guest feed as H.264 using
+agent waits. By default each live phase saves a final JPEG on completion, including a failing grade. On interruption the runner tries to save the last frame as an error JPEG. It keeps the initial and action images for grading checks. Set `OSWORLD_RECORD_VIDEO=1` for selected examples in a new directory on either host. In this mode the recorder encodes the displayed guest feed as H.264 using
 arrival times. It excludes the Mac desktop, microphone and browser controls.
 Task 050 disables recording. The runner rejects it in live mode.
 The [pilot manifest](osworld-live-samples.json) lists task and video hashes for

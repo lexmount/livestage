@@ -75,13 +75,14 @@ class DesktopFeed:
                 }""",
                         frame,
                     )
-                encoder.write(base64.b64decode(frame, validate=True))
-                await encoder.drain()
+                if encoder is not None:
+                    encoder.write(base64.b64decode(frame, validate=True))
+                    await encoder.drain()
             times.append(time.monotonic())
 
     @asynccontextmanager
     async def capture(self, page, path, ffmpeg, recordings):
-        proc = await asyncio.create_subprocess_exec(
+        proc = None if ffmpeg is None else await asyncio.create_subprocess_exec(
             ffmpeg,
             "-nostdin",
             "-loglevel",
@@ -116,7 +117,7 @@ class DesktopFeed:
         self.updated.clear()
         try:
             async with asyncio.TaskGroup() as tasks:
-                task = tasks.create_task(self.paint(page, proc.stdin, times))
+                task = tasks.create_task(self.paint(page, proc.stdin if proc else None, times))
                 async with asyncio.timeout(12):
                     while len(times) < 2:
                         await asyncio.sleep(0.02)
@@ -124,22 +125,36 @@ class DesktopFeed:
                 yield
                 end = time.monotonic()
                 task.cancel()
+        except BaseException:
+            if self.latest:
+                try:
+                    path.with_name(path.stem + "-error.jpg").write_bytes(
+                        base64.b64decode(self.latest, validate=True)
+                    )
+                except (OSError, ValueError):
+                    pass  # Preserve the primary failure.
+            raise
         finally:
-            proc.stdin.close()
-            try:
-                await asyncio.wait_for(proc.wait(), 30)
-            finally:
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
+            if proc:
+                proc.stdin.close()
+                try:
+                    await asyncio.wait_for(proc.wait(), 30)
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+        if not proc:
+            path = path.with_suffix(".jpg")
+            path.write_bytes(base64.b64decode(self.latest, validate=True))
         gap = max(b - a for a, b in zip(times, times[1:] + [end], strict=True))
-        if proc.returncode or gap > 5 or not path.stat().st_size:
+        if (proc and proc.returncode) or gap > 5 or not path.stat().st_size:
             raise RuntimeError("Interrupted OSWorld recording")
         with path.open("rb") as source:
             digest = hashlib.file_digest(source, "sha256").hexdigest()
         recordings.append(
             dict(
                 file=path.name,
+                kind="video" if proc else "final-frame",
                 frames=len(times),
                 seconds=end - start,
                 offset=start - times[0],
@@ -162,7 +177,11 @@ def verify_recordings(trace, result):
         ):
             raise ValueError("Missing Freefall observations")
     for i, (clip, phase) in enumerate(zip(files, expected, strict=True)):
-        path = trace / f"desktop-{i}.mp4"
+        kind = clip.get("kind", "video")
+        if kind not in ("video", "final-frame"):
+            raise ValueError("Unknown capture type")
+        suffix = "mp4" if kind == "video" else "jpg"
+        path = trace / f"desktop-{i}.{suffix}"
         if (
             clip["file"] != path.name
             or path.is_symlink()
@@ -263,7 +282,11 @@ def guest_keyboard(events, allowed, held=()):
         if 0 < len(text) <= 256 and text.isascii() and text.isprintable():
             return "write " + text
         return "text " + text
-    keys = [_KEY_NAMES.get(e.key, e.key) for e in events if e.kind == "key_down"]
+    pressed = [e.key for e in events if e.kind == "key_down"]
+    # Freefall normalizes Linux win/super to cmd. A lone Super opens app search.
+    if not held and pressed == ["cmd"] and "super" in allowed:
+        return "super"
+    keys = [_KEY_NAMES.get(key, key) for key in pressed]
     keys.extend(held)
     modifiers = ("ctrl", "alt", "shift")
     keys = [k for k in modifiers if k in keys] + [k for k in keys if k not in modifiers]
@@ -398,6 +421,14 @@ def osworld_planner(provider, telemetry=None, *, recover_empty=True):
                                     chunk = prefix
                                 yield chunk
                     except Exception as exc:
+                        from livestage.provider_errors import exhausted
+
+                        if exhausted(str(exc)):
+                            import sys
+
+                            # Brain replaces provider details with a generic terminal error.
+                            print("credit_balance_exhausted", file=sys.stderr, flush=True)
+                            raise
                         # The pinned Responses providers expose this reason only in the error.
                         if (
                             started

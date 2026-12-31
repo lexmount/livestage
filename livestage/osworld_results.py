@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .osworld import DIRECT_INTERFACE, RELEASE, numeric_score, pending
 
-INPUT_MODES = {"live-guest-v1", "direct-v1", DIRECT_INTERFACE}
+INPUT_MODES = {"live-guest-v1", "direct-v1", "direct-v3", DIRECT_INTERFACE}
 PRODUCTS = ("skydive", "freefall")
 IDS = [f"{i:03}" for i in range(1, 109)]
 STOPS = {

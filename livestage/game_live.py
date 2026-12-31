@@ -55,7 +55,9 @@ async def observe(page, frame, output, mode):
                 ):
                     raise ValueError("Unexpected game transition")
                 if lines[-2] in ("Passed", "Time up", "Gave up"):
-                    rows.append(dict(id=i, name=name, result=text))
+                    image = output / f"{i:02}.jpg"
+                    await page.screenshot(path=image, type="jpeg", timeout=3000)
+                    rows.append(dict(id=i, name=name, result=text, screenshot=digest(image)))
                     (output / f"{i:02}.txt").write_text(text, encoding="utf-8")
                     break
                 await asyncio.sleep(0.12)
@@ -64,7 +66,7 @@ async def observe(page, frame, output, mode):
     return rows
 
 
-async def run(output, mode, launcher=None, build=None):
+async def run(output, mode, launcher=None, build=None, record_video=False):
     from playwright.async_api import async_playwright
 
     from .worker import require_vm
@@ -84,7 +86,7 @@ async def run(output, mode, launcher=None, build=None):
             locale="en-US",
             accept_downloads=False,
             service_workers="block",
-            record_video_dir=output,
+            record_video_dir=output if record_video else None,
         )
         from livestage.skydive_review import Review
 
@@ -130,6 +132,13 @@ async def run(output, mode, launcher=None, build=None):
             if not check:
                 await review.start(page, command)
             rows = await observe(page, frame, output, mode)
+        except BaseException:
+            try:
+                if page.url == games.SOURCE:
+                    await page.screenshot(path=output / "error.jpg", timeout=3000)
+            except Exception:
+                pass
+            raise
         finally:
             try:
                 await review.finish()
@@ -139,10 +148,13 @@ async def run(output, mode, launcher=None, build=None):
                     Path("skydive.active").unlink()
             await context.close()
             await browser.close()
-        video = await page.video.path()
-        if not video.stat().st_size:
-            raise RuntimeError("Missing video")
-        video.rename(output / "session.webm")
+        evidence = {"screenshots": True}
+        if record_video:
+            video = await page.video.path()
+            if not video.stat().st_size:
+                raise RuntimeError("Missing video")
+            video.rename(output / "session.webm")
+            evidence["video"] = digest(output / "session.webm")
         return dict(
             edition=games.LIVE,
             source=games.SOURCE,
@@ -154,7 +166,7 @@ async def run(output, mode, launcher=None, build=None):
             build=build,
             runner=runner_id(),
             rules=games.RULES,
-            video=digest(output / "session.webm"),
+            **evidence,
             rows=rows,
         )
 
@@ -165,7 +177,8 @@ def verify(output, mode, record):
         or record.get("runner") != runner_id()
         or record.get("revision") != games.REVISION
         or record.get("rules") != games.RULES
-        or record.get("video") != digest(output / "session.webm")
+        or ("video" not in record and record.get("screenshots") is not True)
+        or ("video" in record and record["video"] != digest(output / "session.webm"))
     ):
         raise ValueError("Stale session or changed recording")
     if (
@@ -178,6 +191,8 @@ def verify(output, mode, record):
     if len(rows) != (50 if mode == "test" else 1):
         raise ValueError("Incomplete Game Bench session")
     for i, row in enumerate(rows, 1):
+        if record.get("screenshots") and row.get("screenshot") != digest(output / f"{i:02}.jpg"):
+            raise ValueError("Changed game screenshot")
         if row["result"] != (output / f"{i:02}.txt").read_text(encoding="utf-8"):
             raise ValueError("Changed game evidence")
     if mode != "test":
@@ -218,6 +233,7 @@ def check_system():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--record-video", action="store_true")
     parser.add_argument("output", type=Path)
     parser.add_argument("--worker", type=Path, default=Path(".venv/worker/bin/python"))
     modes = parser.add_mutually_exclusive_group(required=True)
@@ -248,7 +264,7 @@ def main():
             staging = Path(tmp)
             if args.check:
                 output.mkdir(parents=True)
-                record = invoke(args.worker, "games", mode=mode, output=output)
+                record = invoke(args.worker, "games", mode=mode, output=output, record_video=args.record_video)
             else:
                 try:
                     check_system()
@@ -281,6 +297,7 @@ def main():
                         output=output,
                         launcher=launcher,
                         build=build,
+                        record_video=args.record_video,
                     )
         result = verify(output, mode, record)
         partial = target.with_suffix(".tmp")

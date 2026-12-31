@@ -34,7 +34,7 @@
 
 **[完整榜单、报告与逐题记录](https://livestage.lexmount.io/zh#overview-title)** · [《Freefall vs Skydive》](https://yours.lexmount.cn/artifact-site/s/yIKQMdPi634m)
 
-给智能体选工具时，可以在 [Webstone](https://webstone.lexmount.io/) 对比搜索服务、浏览器和浏览器智能体。
+[Webstone](https://webstone.lexmount.io/) · 为你的智能体找到合适的上网工具。
 
 ## 面向 Agent 的入口
 

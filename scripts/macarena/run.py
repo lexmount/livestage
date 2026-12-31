@@ -493,8 +493,15 @@ def validate_utm_template(bundle_dir: Path, *, allow_pre_seal_clipboard: bool = 
             raise ValueError("Invalid System section in UTM config.plist")
         sys_rest = dict(sys_cfg)
         if "MacPlatform" in sys_rest and sys_rest["MacPlatform"] is not None:
+            platform = sys_rest.pop("MacPlatform")
+            if isinstance(platform, dict) and "AuxiliaryStoragePath" in platform:
+                # MacPaw's Apple VM stores firmware state beside the guest disk.
+                platform = platform.copy()
+                aux = bundle_root / "Data" / "AuxiliaryStorage"
+                if platform.pop("AuxiliaryStoragePath") != aux.name or not aux.is_file():
+                    raise ValueError("Expected bundle-local Data/AuxiliaryStorage")
             _validate_platform_identity(
-                sys_rest.pop("MacPlatform"),
+                platform,
                 section="System.MacPlatform",
                 allowed_keys=frozenset({"HardwareModel", "MachineIdentifier"}),
             )
@@ -3777,6 +3784,31 @@ def validate_provider_inference_payload(
     """Validate that an inference JSON payload explicitly matches the profile model and effort."""
     req_model = payload.get("model")
     obs_model = req_model if isinstance(req_model, str) else None
+    if expected_model == macarena.LEX_PLANNER and expected_reasoning_effort == macarena.LEX_EFFORT:
+        inputs = payload.get("input")
+        valid = isinstance(inputs, list) and bool(inputs)
+        if endpoint_kind == "/decisions":
+            valid = (
+                valid
+                and obs_model in ("gpt-6-luna", macarena.LEX_DECIDER)
+                and set(payload) == {"model", "input", "questions"}
+                and isinstance(payload["questions"], list)
+                and bool(payload["questions"])
+            )
+        elif endpoint_kind == "/responses":
+            valid = (
+                valid
+                and obs_model == macarena.LEX_PLANNER
+                and set(payload) == {"model", "input", "max_output_tokens", "stream", "store"}
+                and payload["max_output_tokens"] == 4096
+                and payload["stream"] is True
+                and payload["store"] is False
+            )
+        else:
+            valid = False
+        if not valid:
+            return (False, "Unexpected Lex-Freefall request", obs_model, None)
+        return (True, "", macarena.lex_route("/v1" + endpoint_kind), macarena.LEX_EFFORT)
     if not isinstance(req_model, str) or req_model != expected_model:
         return (
             False,
@@ -3922,6 +3954,40 @@ def _decompress_bounded_response(
     return None, "Decompressed provider response exceeded limit or was truncated"
 
 
+def lex_usage(raw: bytes, endpoint: str, request: dict) -> dict:
+    """Require complete model output and account for usage reported to the gateway."""
+    if endpoint == "/decisions":
+        reply = json.loads(raw)
+        names = [q["name"] for q in request["questions"]]
+        actual = [a["name"] for a in reply["answers"]]
+        if len(names) != len(set(names)) or sorted(actual) != sorted(names):
+            raise ValueError("Mismatched Luna answers")
+    else:
+        reply = {}
+        for line in raw.splitlines():
+            if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                continue
+            event = json.loads(line[5:])
+            if event.get("type") == "response.completed":
+                reply = event["response"]
+        if reply.get("model") not in ("gpt-6.1-terra", macarena.LEX_PLANNER):
+            raise ValueError("Missing or incorrect Terra completion")
+    usage = reply["usage"]
+    values = dict(
+        input_tokens=usage.get("input_tokens", usage.get("prompt_tokens")),
+        cache_read_tokens=usage.get(
+            "input_tokens_details", usage.get("prompt_tokens_details", {})
+        ).get("cached_tokens", 0),
+        output_tokens=usage.get("output_tokens", usage.get("completion_tokens", 0)),
+    )
+    if (
+        any(type(v) is not int or v < 0 for v in values.values())
+        or values["cache_read_tokens"] > values["input_tokens"]
+    ):
+        raise ValueError("Invalid provider usage")
+    return values
+
+
 def validate_provider_inference_response(
     raw_bytes: bytes,
     *,
@@ -3952,6 +4018,16 @@ def validate_provider_inference_response(
             not isinstance(doc["model"], str) or not doc["model"].strip()
         ):
             return False, "Provider response contains invalid model field"
+        if endpoint_kind == "/decisions":
+            answers = doc.get("answers")
+            if (
+                doc.get("model") not in ("gpt-6-luna", macarena.LEX_DECIDER)
+                or not isinstance(answers, list)
+                or not answers
+                or not all(isinstance(a, dict) and a.get("name") for a in answers)
+            ):
+                return False, "Invalid Decisions response"
+            return True, ""
         if endpoint_kind == "/chat/completions":
             choices = doc.get("choices")
             if (
@@ -4092,6 +4168,9 @@ def _verify_gateway_auth(headers, expected_token: str) -> bool:
     return True
 
 
+LEX_API = "https://token-va.local.lexmount.net/v1"
+
+
 class _TrialGateway:
     """Loopback-only TCP/HTTP forwarder binding a trial solely to its guest VM and provider."""
 
@@ -4105,6 +4184,13 @@ class _TrialGateway:
         profile: dict | None = None,
         timeout_s: int = 1800,
     ):
+        self._lex_api = bool(profile and profile.get("model") == macarena.LEX_PLANNER)
+        if self._lex_api and (
+            profile.get("reasoning_effort") != macarena.LEX_EFFORT
+            or provider_url != LEX_API
+            or not api_key
+        ):
+            raise ValueError("Lex-Freefall requires the pinned Token VA service")
         self._guest_ip = guest_ip
         self._timeout_s = max(60, int(timeout_s))
         self._closed = False
@@ -4278,6 +4364,7 @@ class _TrialGateway:
         status_code: int,
         response_sha256: str | None = None,
         error: str = "",
+        usage: dict | None = None,
     ) -> dict:
         with self._cond:
             self._in_flight_requests = max(0, self._in_flight_requests - 1)
@@ -4298,6 +4385,8 @@ class _TrialGateway:
                 response_sha256=response_sha256,
                 error=error,
             )
+            if usage is not None:
+                entry["usage"] = usage
             self._provider_requests.append(entry)
             if self._in_flight_requests == 0:
                 self._cond.notify_all()
@@ -4422,7 +4511,8 @@ class _TrialGateway:
             ipaddress.IPv4Network(c.strip(), strict=False)
             for c in (*DEFAULT_PRIVATE_IPV4_CIDRS, *discover_host_blocked_cidrs())
         )
-        _ = _resolve_provider_ip(host, blocked_nets)
+        if not self._lex_api:
+            _ = _resolve_provider_ip(host, blocked_nets)
         base_path = parsed.path.rstrip("/") or ""
         self._provider_base_path = base_path
         use_tls = parsed.scheme == "https"
@@ -4531,9 +4621,12 @@ class _TrialGateway:
                     )
                     self.send_error(405, "Only POST inference requests are permitted")
                     return
-                endpoint_kind = macarena.classify_inference_endpoint(
-                    req_path, base_path=base_path
-                )
+                if gateway._lex_api:
+                    endpoint_kind = req_path[3:] if macarena.lex_route(req_path) else None
+                else:
+                    endpoint_kind = macarena.classify_inference_endpoint(
+                        req_path, base_path=base_path
+                    )
                 if endpoint_kind is None:
                     gateway._record_provider_request(
                         method=self.command,
@@ -4607,10 +4700,20 @@ class _TrialGateway:
                 conn_cls = (
                     _ValidatedHTTPSConnection if use_tls else _ValidatedHTTPConnection
                 )
+                if gateway._lex_api:
+                    # The controller owns this fixed TLS destination and both paths.
+                    # Forward no adapter-selected headers or URL components.
+                    body = json.dumps({**decoded_req, "model": obs_model}).encode()
+                    fwd_headers = {
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    }
+                    conn_cls = http.client.HTTPSConnection
                 conn = conn_cls(host, port, timeout=gateway._timeout_s)
                 req_accepted = False
                 obs_status = 502
                 err_reason = "Upstream provider connection failed"
+                usage = None
                 resp_sha256: str | None = None
                 headers_sent = False
                 slot_completed = False
@@ -4630,6 +4733,7 @@ class _TrialGateway:
                         status_code=obs_status,
                         response_sha256=resp_sha256,
                         error=err_reason,
+                        usage=usage,
                     )
 
                 try:
@@ -4723,6 +4827,14 @@ class _TrialGateway:
                                 content_type=resp_ctype,
                                 endpoint_kind=endpoint_kind,
                             )
+                            if resp_ok and gateway._lex_api:
+                                try:
+                                    usage = lex_usage(decomp_bytes, endpoint_kind, decoded_req)
+                                except (KeyError, TypeError, ValueError, AttributeError):
+                                    resp_ok, resp_err = (
+                                        False,
+                                        "Incomplete Lex-Freefall model response",
+                                    )
                             if not resp_ok:
                                 err_reason = resp_err
                                 _finish_slot()
@@ -5013,6 +5125,11 @@ def invoke_adapter(
         "https://api.deepseek.com/v1" if raw_api_key else ""
     )
 
+    if model == macarena.LEX_PLANNER:
+        if product != "lex-freefall":
+            raise ValueError("Dual model route requires Lex-Freefall")
+        provider_url = os.environ.get("TOKEN_VA_BASE_URL", "").rstrip("/")
+        raw_api_key = os.environ.get("TOKEN_VA_API_KEY", "")
     request_copy = trace_dir / "adapter_request.json"
     provider_file = trace_dir / "provider_requests.json"
     output_file = trace_dir / "agent_result.json"
@@ -5098,6 +5215,7 @@ def invoke_adapter(
             env = {
                 "HOME": str(sbox_home),
                 "TMPDIR": str(sbox_tmp),
+                "PYTHONDONTWRITEBYTECODE": "1",
                 "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
                 "LANG": "en_US.UTF-8",
                 "LIVESTAGE_ADAPTER_REQUEST": str(staged_req),
@@ -5225,6 +5343,11 @@ def invoke_adapter(
             loaded = json.loads(staged_bytes)
             if isinstance(loaded, dict):
                 decoded_dict = loaded
+    if model == macarena.LEX_PLANNER and decoded_dict is not None:
+        for field in ("input_tokens", "cache_read_tokens", "output_tokens"):
+            decoded_dict[field] = sum(
+                r.get("usage", {}).get(field, 0) for r in provider_doc["requests"]
+            )
     salvaged: dict = decoded_dict or {}
 
     profile_violation: str | None = None
@@ -5845,6 +5968,24 @@ def _run_single_trial_locked(
                 timeout=120,
             )
 
+            if product == "lex-freefall":
+                # Check the helper and display before establishing a scored attempt.
+                probe = subprocess.run(
+                    [
+                        "/usr/bin/ssh",
+                        "-T",
+                        *ssh_opts,
+                        f"admin@{ip}",
+                        "exec ~/livestage-macarena-guest",
+                    ],
+                    input=b"screen\n",
+                    stdout=subprocess.PIPE,
+                    timeout=20,
+                    check=True,
+                )
+                if not probe.stdout.startswith(b"/9j/"):
+                    raise InfraBootstrapError("MacArena guest capture unavailable")
+
             # Upload task fixtures and run pre_command (with reviewed override if applicable).
             for upload in task_def.get("pre_upload_files") or []:
                 rel = str(upload["local_path"]).lstrip("/")
@@ -6142,7 +6283,7 @@ def resolve_profile(
         return saved
     created = macarena.check_profile(
         dict(
-            model="deepseek-v4.1-flash-1214" if model is None else model,
+            model="deepseek-flash" if model is None else model,
             reasoning_effort="high" if reasoning_effort is None else reasoning_effort,
             max_turns=60 if max_turns is None else max_turns,
             timeout_s=1800 if timeout_s is None else timeout_s,
@@ -6198,6 +6339,44 @@ def resolve_product(
     return entry
 
 
+def configure_lex_pilot(args):
+    """Limit this integration to the selected model and the locked MacPaw subset."""
+    from livestage.lex_pilot import REVISION
+
+    plan = json.loads((ROOT / "docs/next-run.json").read_bytes())
+    method = plan["methods"]["lex-freefall"]
+    pilot = plan["benchmarks"]["macarena"]
+    ids = pilot["pilot"]
+    if (
+        method["candidates"][method["selected"]]["model"] != macarena.LEX_PLANNER
+        or plan["routes"]["decider"]["model"] != macarena.LEX_DECIDER
+        or plan["upstream"]["revision"] != REVISION
+        or pilot["revision"] != macarena.REVISION
+        or len(set(ids)) != 3
+        or len(ids) != 3
+        or (args.ids is not None and (not set(args.ids) <= set(ids) or not args.ids))
+    ):
+        raise ValueError("Outside the locked MacArena pilot")
+    if getattr(args, "all_macpaw", False):
+        if args.ids is not None:
+            raise ValueError("Select the full inventory or a pilot subset")
+        ids = [row["id"] for row in macarena.inventory()]
+        if len(set(ids)) != pilot["tasks"] or len(ids) != 49:
+            raise ValueError("Unexpected MacPaw inventory")
+    args.ids = args.ids or ids
+    for key, value in dict(
+        model=macarena.LEX_PLANNER,
+        reasoning_effort=macarena.LEX_EFFORT,
+        timeout_s=pilot["seconds_per_task"],
+        max_turns=pilot["freefall_turns"],
+        product_revision=REVISION,
+        product_name="Lex-Freefall",
+    ).items():
+        if getattr(args, key) not in (None, value):
+            raise ValueError(f"Unexpected Lex-Freefall {key}")
+        setattr(args, key, value)
+
+
 def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream", type=Path, help="Clean MacPaw/MacArena checkout at dcdc7d3")
@@ -6215,9 +6394,12 @@ def main(argv: list[str] | None = None):
         default=[],
         help="Additional read-only runtime directory exposed inside the adapter sandbox",
     )
+    parser.add_argument(
+        "--all-macpaw", action="store_true", help="Run all 49 MacPaw tasks with Lex-Freefall"
+    )
     parser.add_argument("--template", default=DEFAULT_TEMPLATE, help="Prepared stopped UTM name")
     parser.add_argument("--ids", nargs="+", help="Optional subset of task UUIDs to run")
-    parser.add_argument("--model", help="Model name (defaults to deepseek-v4.1-flash-1214 on init)")
+    parser.add_argument("--model", help="Model name (defaults to deepseek-flash on init)")
     parser.add_argument("--reasoning-effort", help="Reasoning effort (defaults to high on init)")
     parser.add_argument("--max-turns", type=int, help="Turn budget (defaults to 60 on init)")
     parser.add_argument("--timeout-s", type=int, help="Timeout in seconds (defaults to 1800)")
@@ -6254,6 +6436,14 @@ def main(argv: list[str] | None = None):
                 print(text, end="")
             return
 
+        if args.all_macpaw and args.product != "lex-freefall":
+            parser.error("--all-macpaw requires --product lex-freefall")
+        if args.product == "lex-freefall":
+            configure_lex_pilot(args)
+            if os.environ.get("TOKEN_VA_BASE_URL", "").rstrip("/") != LEX_API or not os.environ.get(
+                "TOKEN_VA_API_KEY"
+            ):
+                parser.error("Set the Token VA controller credentials before booting a guest")
         if not args.adapter_cmd:
             parser.error("--adapter-cmd is required for live execution (or pass --offline)")
         found_cmd = shutil.which(args.adapter_cmd)

@@ -20,4 +20,4 @@ if [[ " $* " == *" 105 "* || " $* " == *" 106 "* ]]; then
 fi
 rsync -rt --checksum --exclude='*.part' "$out/assets/" "$target/assets/"
 rsync -rt --checksum "$out"/tasks/task_*.py "$target/v21/evaluation_examples/task_class/"
-rsync -rt --checksum "$base/scripts/osworld-guest.py" "$base/scripts/osworld-host.sh" "$target/"
+rsync -rt --checksum "$base/scripts/osworld-guest.py" "$base/scripts/osworld-host.sh" "$base/scripts/osworld-focus.py" "$target/"

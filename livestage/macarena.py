@@ -397,6 +397,15 @@ def reconcile_agent_evidence(
         raise ValueError("Turn-capped trial below max_turns cannot claim task credit")
 
 
+LEX_PLANNER = "lex-openai/gpt-6.1-terra"
+LEX_DECIDER = "lex-openai/gpt-6-luna"
+LEX_EFFORT = "provider-default"
+
+
+def lex_route(path):
+    return {"/v1/responses": LEX_PLANNER, "/v1/decisions": LEX_DECIDER}.get(path)
+
+
 INFERENCE_ENDPOINTS = ("/chat/completions", "/responses", "/messages")
 
 
@@ -513,6 +522,9 @@ def reconcile_provider_evidence(
         or len(reqs) != acc_count + (rej_count - trunc_rej) + up_err_count
     ):
         raise ValueError("Inconsistent request counts in provider request evidence")
+    lex = product == "lex-freefall" and exp_model == LEX_PLANNER
+    if lex and (exp_effort != LEX_EFFORT or not proxy_cfg or prov_base_path != "/v1"):
+        raise ValueError("Wrong Lex-Freefall gateway profile")
     actual_acc = 0
     actual_rej = 0
     actual_up_err = 0
@@ -529,6 +541,12 @@ def reconcile_provider_evidence(
             or type(entry.get("status_code")) is not int
         ):
             raise ValueError("Malformed entry in provider request evidence")
+        route_model = lex_route(entry["path"]) if lex else exp_model
+        endpoint = (
+            route_model
+            if lex
+            else classify_inference_endpoint(entry["path"], base_path=prov_base_path)
+        )
         raw_violation = entry.get("violation")
         if raw_violation is not None and not isinstance(raw_violation, bool):
             raise ValueError("Invalid violation flag in provider request evidence")
@@ -541,13 +559,13 @@ def reconcile_provider_evidence(
             actual_acc += 1
             if (
                 entry["method"] != "POST"
-                or entry.get("model") != exp_model
+                or entry.get("model") != route_model
                 or entry.get("reasoning_effort") != exp_effort
             ):
                 raise ValueError(
                     f"Provider request {idx} model or reasoning_effort violates profile"
                 )
-            if classify_inference_endpoint(entry["path"], base_path=prov_base_path) is None:
+            if endpoint is None:
                 raise ValueError(
                     f"Provider request {idx} path {entry['path']!r} is not an allowed inference endpoint"
                 )
@@ -570,10 +588,9 @@ def reconcile_provider_evidence(
             actual_up_err += 1
             if (
                 entry["method"] != "POST"
-                or entry.get("model") != exp_model
+                or entry.get("model") != route_model
                 or entry.get("reasoning_effort") != exp_effort
-                or classify_inference_endpoint(entry["path"], base_path=prov_base_path)
-                is None
+                or endpoint is None
             ):
                 raise ValueError(
                     f"Upstream-failed provider request {idx} violates execution profile or endpoint"

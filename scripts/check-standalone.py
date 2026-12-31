@@ -72,6 +72,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for tool in (
         "freefall-games.py",
         "freefall-round.py",
+        "lex-pilot.py",
+        "lex-selection.py",
         "export-freefall.py",
         "osworld-fetch.py",
         "osworld-client.py",
@@ -83,6 +85,7 @@ with tempfile.TemporaryDirectory() as tmp:
         "desktop/coverage.py",
         "desktop/inputs.py",
         "macarena/run.py",
+        "macarena/lex-adapter.py",
         "check-voice.py",
         "record-example.py",
         "render-comparisons.py",

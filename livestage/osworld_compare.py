@@ -38,6 +38,8 @@ def compare(root, ids, baseline=None):
             row[product] = trial
             if previous:
                 trial["previous"] = previous[uid][product]
+            if any(c.get("kind", "video") != "video" for c in record["recordings"]):
+                raise ValueError("Video comparison requires --record-video on both runs")
             clips.append(
                 [
                     dict(

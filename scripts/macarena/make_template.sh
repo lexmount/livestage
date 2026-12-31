@@ -153,6 +153,10 @@ fi
 utmctl start "$VM_UUID"
 guest_ip "$VM_UUID"
 echo "Started $NAME ($VM_UUID) at $IP; install $WORK/guest_key.pub for admin@$IP if not yet authorized."
+if [ -n "${LEX_MAC_GUEST:-}" ]; then
+  test -x "$LEX_MAC_GUEST"
+  ssh_guest 'set -eu; umask 077; cat > "$HOME/livestage-macarena-guest"; chmod 700 "$HOME/livestage-macarena-guest"' < "$LEX_MAC_GUEST"
+fi
 if [ -n "$HARNESS" ] && [ -d "$HARNESS" ]; then
   ssh_guest 'mkdir -p "$HOME/.lexmount/ui-harness/bin"'
   (cd "$HARNESS" && tar -cf - bin/ui-harness -C desktop/macos "UI Harness Mac Tools.app") | \

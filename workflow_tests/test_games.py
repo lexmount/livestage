@@ -2,12 +2,28 @@ import json
 import unittest
 from collections import Counter
 from copy import deepcopy
+from pathlib import Path
 
 from livestage.games import GAMES, PAIRED, RESULTS, SOURCE
 from livestage.studies import Study
 
 
 class GameBenchTests(unittest.TestCase):
+    def test_shared_game_deadlines_cover_the_official_levels(self):
+        from livestage.games import limit
+
+        b = json.loads((Path(__file__).resolve().parents[1] / "docs/next-run.json").read_bytes())[
+            "benchmarks"
+        ]
+        levels = []
+        for span, seconds in b["game-bench"]["level_seconds"].items():
+            ends = span.split("-")
+            levels.extend((i, seconds) for i in range(int(ends[0]), int(ends[-1]) + 1))
+        self.assertEqual(levels, [(i, limit(i)) for i in range(1, 51)])
+        self.assertLessEqual(sum(t for _, t in levels), b["game-bench"]["session_seconds"])
+        self.assertEqual(b["miniwob"]["seconds_per_task"], 65)
+        self.assertLessEqual(b["miniwob"]["freefall_seconds"], 65)
+
     def setUp(self):
         self.run = dict(
             edition="game-bench-1",
@@ -138,6 +154,25 @@ class LiveSessionTests(unittest.TestCase):
         )
         self.data["rows"][1]["result"] = "2 / 65\nFruit Slicer\nEnd test\nGave up\n60% done"
 
+    def test_screenshots_can_replace_video_and_must_match(self):
+        from tempfile import TemporaryDirectory
+
+        from livestage.game_live import digest, verify
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            del self.data["video"]
+            self.data["screenshots"] = True
+            for row in self.data["rows"]:
+                (root / f"{row['id']:02}.txt").write_text(row["result"])
+                image = root / f"{row['id']:02}.jpg"
+                image.write_bytes(str(row["id"]).encode())
+                row["screenshot"] = digest(image)
+            self.assertEqual(verify(root, "test", self.data)["passed"], 1)
+            image.write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "screenshot"):
+                verify(root, "test", self.data)
+
     def test_live_outputs_distinguish_clears_progress_and_timeout(self):
         study = Study(json.dumps(self.data).encode())
         self.assertEqual(study.snapshot()["points"], {"skydive": 2.6})
@@ -162,7 +197,6 @@ class LiveSessionTests(unittest.TestCase):
                 Study(json.dumps(run).encode())
 
     def test_completed_failures_replay_offline_and_corruption_stops_resume(self):
-        from pathlib import Path
         from tempfile import TemporaryDirectory
         from unittest.mock import patch
 

@@ -1,5 +1,6 @@
 """Render the paired release once for both the public report and the site."""
 
+import hashlib
 import json
 import shutil
 from html import escape
@@ -111,11 +112,23 @@ def details(s, section, r, t):
             t("Task", "题目"),
             "Skydive",
             t("Prior Freefall", "上轮 Freefall"),
-            "Freefall 0.3.1",
+            "Lex-Freefall 0.3.1",
             t("Trial detail", "本轮详情"),
         ],
         items,
     )
+
+
+def setup_table(settings, lang):
+    head = (["方法", "设置", "上游默认值", "实测值"] if lang == "zh"
+            else ["Method", "Setting", "Upstream default", "This run"])
+    rows = []
+    for method, data in settings.items():
+        label = method.title()
+        if data.get("source"):
+            label = f'<a href="{escape(data["source"])}">{label}</a>'
+        rows.extend([[label, *map(escape, row[lang])] for row in data["rows"]])
+    return table(head, rows)
 
 
 def build(site, out, inputs, digest):
@@ -136,6 +149,7 @@ def build(site, out, inputs, digest):
     for name, (s, section, r) in studies.items():
         comparison.validate(r["comparisonSha256"] == digest, "Comparison changed")
         summary[name] = dict(
+            settings=r["settings"],
             baseline=s.digest,
             trials=len(r["samples"]),
             metric="verified stops"
@@ -179,9 +193,9 @@ def build(site, out, inputs, digest):
             links=nav,
             switch=(other, t("zh", "en")),
         )
-        html = f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Skydive × Freefall 0.3.1 · LiveStage</title><link rel="stylesheet" href="report.css">{shell.HEAD_SCRIPT}</head><body>{header}<main>'
+        html = f'<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Skydive × Lex-Freefall 0.3.1 · LiveStage</title><link rel="stylesheet" href="report.css">{shell.HEAD_SCRIPT}</head><body>{header}<main>'
         html += (
-            "<small>LIVESTAGE　 /　 2026.12　 /　 1,617</small><h1>Skydive × Freefall 0.3.1</h1>"
+            "<small>LIVESTAGE　 /　 2026.12　 /　 1,617</small><h1>Skydive × Lex-Freefall 0.3.1</h1>"
         )
         html += (
             "<p>"
@@ -221,7 +235,7 @@ def build(site, out, inputs, digest):
                 "n",
                 "Skydive",
                 t("Prior Freefall", "上轮 Freefall"),
-                "Freefall 0.3.1",
+                "Lex-Freefall 0.3.1",
                 t("Change", "变化"),
             ],
             rows,
@@ -267,6 +281,9 @@ def build(site, out, inputs, digest):
         html += '<h2 id="setup">' + nav[2][1] + "</h2>"
         for line in studies["fdb-acoustic"][2]["observation"][lang]:
             html += f"<p>{escape(line)}</p>"
+        html += "<p>" + t("Defaults refer to the version tested. A dash means no matching default or published value.", "默认值以实测版本为准。横线表示没有对应默认值或未公开。") + "</p>"
+        for name, data in summary.items():
+            html += f'<details><summary>{NAMES[name]}</summary>{setup_table(data["settings"], lang)}</details>'
         for en, zh in NOTES:
             html += f"<p>{t(en, zh)}</p>"
         html += (
@@ -298,8 +315,8 @@ def build(site, out, inputs, digest):
 
 NOTES = [
     (
-        "Freefall 0.3.1 used GPT-6 Luna for planning and decisions, with fast safety checks and confirmation enabled. MiniWoB++ used 130 tasks twice, once typed and once with GPT-4o mini Transcribe. A turn could produce 600 tokens. Each task had 16 turns and 60 seconds.",
-        "Freefall 0.3.1 的规划和决策均使用 GPT-6 Luna，保留快速风险判断和操作确认。MiniWoB++ 的 130 题各测一次文字和语音，语音由 GPT-4o mini Transcribe 转写。每轮上限 600 个 token，每题最多 16 轮、60 秒。",
+        "Lex-Freefall 0.3.1 used GPT-6 Luna for planning and decisions, with fast safety checks and confirmation enabled. MiniWoB++ used 130 tasks twice, once typed and once with GPT-4o mini Transcribe. A turn could produce 600 tokens. Each task had 16 turns and 60 seconds.",
+        "Lex-Freefall 0.3.1 的规划和决策均使用 GPT-6 Luna，保留快速风险判断和操作确认。MiniWoB++ 的 130 题各测一次文字和语音，语音由 GPT-4o mini Transcribe 转写。每轮上限 600 个 token，每题最多 16 轮、60 秒。",
     ),
     (
         "Each Mac task started on a fresh local Tart clone. The two images cover 217 of 231 tasks. Each trial had 25 turns, 100 seconds and 4,096 tokens per turn. The runner confirmed a limited set of actions inside the guest. It withheld some requests in 83 tasks. Eight trials recorded an unsupported or undelivered command.",
@@ -352,7 +369,7 @@ def chapter(source, output, study, section, result):
         rows = [
             ["Skydive", tag(scoreset[0])],
             [t("Prior Freefall", "上轮 Freefall"), tag(scoreset[1])],
-            ["Freefall 0.3.1", tag(scoreset[2])],
+            ["Lex-Freefall 0.3.1", tag(scoreset[2])],
         ]
         if "glide" in result["samples"][0]:
             rows.append(["Glide", tag(fmean(x["glide"] for x in result["samples"]))])
@@ -378,6 +395,7 @@ def chapter(source, output, study, section, result):
         overview = table(
             [t("Method", "方法"), metric] + (["Points"] if study.kind == "games" else []), rows
         )
+        overview += setup_table(result["settings"], lang)
         overview += (
             f'<p>{t(*NOTES[methods[study.kind]])}</p><p><a href="tasks.html">{t("Compare every trial", "逐题对比")} →</a></p>'
             + note
@@ -401,7 +419,7 @@ def chapter(source, output, study, section, result):
             (
                 folder / (page + ".html")
             ).write_text(f'''<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} · {NAMES[name]}</title><link rel="stylesheet" href="../report.css">{shell.HEAD_SCRIPT}</head>
-<body>{header}<main><h1>{NAMES[name]}</h1>{body}<p><a href="paired.json">{t("Reference", "上轮")} JSON</a> · <a href="/results/freefall-031.json">Freefall 0.3.1 JSON</a></p></main></body></html>''')
+<body>{header}<main><h1>{NAMES[name]}</h1>{body}<p><a href="paired.json">{t("Reference", "上轮")} JSON</a> · <a href="/results/freefall-031.json">Lex-Freefall 0.3.1 JSON</a></p></main></body></html>''')
     with (output / "report.css").open("a") as f:
         f.write(CSS)
 
@@ -411,6 +429,14 @@ if __name__ == "__main__":
 
     source, output = map(Path, sys.argv[1:])
     comparison_file = source.with_name("freefall-031.json")
-    study = comparison.Study(source.read_bytes())
-    section = json.loads(comparison_file.read_bytes())["studies"][source.stem]
-    chapter(source, output, study, section, comparison.compare(study, section))
+    comparison.validate(
+        hashlib.sha256(comparison_file.read_bytes()).hexdigest() == comparison.REVIEWED,
+        "Unreviewed comparison",
+    )
+    paths = [source.with_name(name + ".json") for name in comparison.FILES]
+    for path, args in zip(paths, comparison.load(paths, comparison_file), strict=True):
+        if path == source:
+            chapter(source, output, *args)
+            break
+    else:
+        raise ValueError("Unknown benchmark")
