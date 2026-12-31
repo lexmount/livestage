@@ -4,10 +4,10 @@ description: Evaluate spoken computer-use agents and audit paired evidence for L
 ---
 
 Before starting or resuming a run, [check the benchmark notes](https://github.com/lexmount/livestage/blob/main/CONTRIBUTING.md#comparing-results).
-Save game clocks and early stops, audio eligibility or the OSWorld subset
-as applicable.
-In `## Comparability`, give final/expected counts per method including failures,
-link evidence and explain material differences. Keep partial runs unranked.
+Record the expected total and metric. In `## Comparability`, give the final
+count against that total per method, link evidence and explain material
+differences in the scored population or metric. Count a retried task once.
+Keep partial runs unranked.
 
 Use the [shared benchmark report skill](https://github.com/lexmount/webstone/blob/v0.12.0/.agents/skills/benchmark-report/SKILL.md) and its evaluation design, audit, presentation and release references. The local entry point below covers computer-use inputs. Webstone's browser CLI has no native Mac adapter.
 
