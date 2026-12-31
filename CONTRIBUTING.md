@@ -40,13 +40,21 @@ Use a short title such as `fix: count a spoken interruption once`. Describe what
 
 ## Comparing results
 
-Before submitting a new result or updating one, reconcile each method's run
-with the benchmark manifest. In the PR's `## Comparability` section, link
-public evidence and explain expected versus accounted cases, including
-failures, retries and exclusions. Identify the dataset split and revision,
-scoring rules and baseline. Explain any changes and how much they could
-affect the comparison. Group methods that share the same evidence.
+Before running or refreshing a result, note the benchmark's expected task
+count and the metric you plan to submit. For Game Bench, count games once.
+For speech stops, distinguish silence from a successful stop. For OSWorld,
+identify the subset and keep partial credit in the mean.
 
-A complete run can span machines, operators or days. Show how the batches
-fit together. Keep incomplete runs out of the ranking. The [reviewer and
-maintainer](docs/references/review-guidelines.md#result-comparability) check the evidence before approval.
+In the PR's `## Comparability` section, give the final and expected counts
+per method, link the evidence and explain any exclusions that affect the
+score. Group methods with the same coverage. For example, “Both methods covered 50/50 tasks, including
+two timeouts.”
+Match final task IDs to the inventory when available. Keep the original
+outcomes. A new evaluation of the same task can supply a later success
+for an updated result. Count the task once and include any failures that
+remain in the submitted set.
+Resuming a LiveStage run fills missing cases only. Run a fresh evaluation
+separately and link the evidence for the selected result.
+
+The [reviewer and maintainer](docs/references/review-guidelines.md#result-comparability)
+check the final results. Historical rows need no extra paperwork.
